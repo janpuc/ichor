@@ -708,7 +708,9 @@ int32_t ichor_ublk_close(uint64_t handle, int32_t delete_dev) {
         cmd.dev_id = d->dev_id;
         cmd.queue_id = (uint16_t)-1;
         if (ublk_ctrl_cmd(d->ctrl_fd, UBLK_U_CMD_DEL_DEV, &cmd) < 0) {
+#ifdef UBLK_U_CMD_DEL_DEV_ASYNC
             ublk_ctrl_cmd(d->ctrl_fd, UBLK_U_CMD_DEL_DEV_ASYNC, &cmd);
+#endif
         }
     }
 
