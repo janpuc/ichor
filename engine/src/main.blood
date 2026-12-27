@@ -81,30 +81,16 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
             }
         }
 
-        // Lane 2: Dedicated Unix IPC control-plane server
-        let ipc_task = fork {
-            let ifds: [i32; 1] = [ipc_fd.raw]
-            let iready: [u8; 1] = [0u8]
-            while !stop_flag.load(std.sync.Ordering.Acquire) && !stop_requested() {
-                iready[0u64] = 0u8
-                let _ = poll_fds(ifds, 100, mut iready)
-                if iready[0u64] != 0u8 {
-                    let iopt = unix_accept(ipc_fd, 0) catch { _ => .None }
-                    if iopt is .Some(cfd) {
-                        serve_ipc_concurrent(dm, cfd)
-                    }
-                }
-            }
-        }
-
-        // Lane 3: Concurrent inbound replication & remote-attach worker pool
+        // Lane 2: Concurrent inbound replication & remote-attach worker pool
         // Each accepted peer connection runs on its own worker so cyclic sync
         // writes (A -> B -> C -> A) never share a thread or deadlock.
         let repl_task = fork {
             run_repl_server_pool(dm, repl_fd)
         }
 
-        // Lane 4: ublk io_uring polling + periodic dirty flush, async replication, delta rebuild, and GC
+        // Lane 3 (main OS thread): ublk io_uring polling + Unix IPC control plane
+        // Keeping attach/recover/poll/commit/detach on the SAME OS thread satisfies
+        // Linux ublk_drv's strict `current == ubq->ubq_daemon` affinity invariant.
         let last_gc_ns = monotonic_ns()
         let last_dirty_ns = monotonic_ns()
         let last_rebuild_ns = monotonic_ns()
@@ -131,22 +117,28 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
                 (move list, busy)
             }
 
+            let poll_list: Vec<i32> = Vec.with_capacity<i32>(1u64 + entries.len())
+            let ready: Vec<u8> = Vec.with_capacity<u8>(1u64 + entries.len())
+            poll_list.push(ipc_fd.raw)
+            ready.push(0u8)
+            for e in entries {
+                poll_list.push(e.ring_fd)
+                ready.push(0u8)
+            }
+            let wait_ms: i32 = if has_work { 10 } else { 30 }
+            let _ = poll_fds(poll_list.view_of(), wait_ms, mut ready.view_of_mut())
+
             let ublk_handled: u64 = 0u64
-            if entries.is_empty() {
-                sleep_ms(25u64)
-            } else {
-                let poll_list: Vec<i32> = Vec.with_capacity<i32>(entries.len())
-                let ready: Vec<u8> = Vec.with_capacity<u8>(entries.len())
-                for e in entries {
-                    poll_list.push(e.ring_fd)
-                    ready.push(0u8)
+            for idx in 0u64..entries.len() {
+                if ready[1u64 + idx] != 0u8 {
+                    ublk_handled = ublk_handled + drain_ublk_entry_concurrent(dm, entries[idx], mut io_buf.view_of_mut())
                 }
-                let wait_ms: i32 = if has_work { 10 } else { 30 }
-                let _ = poll_fds(poll_list.view_of(), wait_ms, mut ready.view_of_mut())
-                for idx in 0u64..entries.len() {
-                    if ready[idx] != 0u8 {
-                        ublk_handled = ublk_handled + drain_ublk_entry_concurrent(dm, entries[idx], mut io_buf.view_of_mut())
-                    }
+            }
+
+            if ready[0u64] != 0u8 {
+                let iopt = unix_accept(ipc_fd, 0) catch { _ => .None }
+                if iopt is .Some(cfd) {
+                    serve_ipc_concurrent(dm, cfd)
                 }
             }
 
@@ -177,7 +169,6 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
         stop_flag.store(true, std.sync.Ordering.Release)
         dm.with { mut d => d.shutting_down = true }
         let _ = std.tasks.Task.join_ok(move metrics_task)
-        let _ = std.tasks.Task.join_ok(move ipc_task)
         let _ = std.tasks.Task.join_ok(move repl_task)
     }
 
