@@ -373,6 +373,11 @@ int32_t ichor_unix_accept(int32_t listen_fd, int32_t timeout_ms, int32_t *out_fd
         set_err("accept4 failed", errno);
         return -1;
     }
+    struct timeval rtv;
+    rtv.tv_sec = 5;
+    rtv.tv_usec = 0;
+    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+    setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &rtv, sizeof(rtv));
     *out_fd = cfd;
     return 0;
 }

@@ -1035,36 +1035,31 @@ pub fn serve_http_metrics_conn(d: EngineDaemon, client_fd: RawFd) needs { IchorS
     fd_close(client_fd)
 }
 
-/// Reads newline-delimited JSON-RPC commands on a single Unix IPC client connection.
+/// Reads one newline-delimited JSON-RPC command on a Unix IPC client,
+/// writes the JSON response, and closes immediately so no idle client can
+/// block the main event loop.
 pub fn serve_ipc_client(mut d: EngineDaemon, client_fd: RawFd) needs { IchorSys } {
     let buf = std.bytes.Bytes.new()
     let chunk: [u8; 4096] = [0; 4096]
-    let keep_open = true
-    while keep_open {
+    let handled = false
+    while !handled {
         let n = stream_read(client_fd, mut chunk) catch { _ => 0u64 }
         if n == 0u64 {
-            keep_open = false
-            continue
+            break
         }
         buf.push_bytes(chunk[0u64..n])
-        let scanning = true
-        while scanning {
-            let nl = buf.view_of().find_byte(0u64, buf.len(), 10u8)
-            if nl >= buf.len() {
-                scanning = false
-            } else {
-                let line = std.text.from_utf8_slice(buf.view_of()[0u64..nl]) catch { _ => "" }
-                buf.consume(nl + 1u64)
-                let trimmed = line.trim()
-                if !trimmed.is_empty() {
-                    let resp = d.handle_ipc_request(trimmed)
-                    let wr = try stream_write_all(client_fd, resp)
-                    if wr.is_err() {
-                        scanning = false
-                        keep_open = false
-                    }
-                }
+        let nl = buf.view_of().find_byte(0u64, buf.len(), 10u8)
+        if nl < buf.len() {
+            let line = std.text.from_utf8_slice(buf.view_of()[0u64..nl]) catch { _ => "" }
+            let trimmed = line.trim()
+            if !trimmed.is_empty() {
+                let resp = d.handle_ipc_request(trimmed)
+                let _ = try stream_write_all(client_fd, resp)
             }
+            handled = true
+        }
+        if buf.len() > 1048576u64 {
+            break
         }
     }
     fd_close(client_fd)
