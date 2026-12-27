@@ -246,3 +246,65 @@ test "raw block device pool mode roundtrip and reopen" {
         store2.close()
     }
 }
+
+test "raw block pool wraparound compaction preserves early live extents with zero scrub errors" {
+    provide { std.sys.Host, IchorSys } {
+        let tmp = std.r#test.TempDir.with_prefix("ichor-blk-wrap-")?
+        let root = tmp.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let img = "${root}/wrap.img"
+        // 4 MiB block device with 256 KiB segments (~11 segment slots after 1 MiB WAL)
+        let fd = fd_open(img, OPEN_RDWR | OPEN_CREAT | OPEN_TRUNC)?
+        fd_truncate(fd, 4194304u64)?
+        fd_close(fd)
+
+        let store = PoolStore.open_block(img, DEFAULT_EXTENT_SIZE, 262144u64)?
+        store.create_volume("anchor", 524288u64, REPL_LOCAL, false)?
+        store.create_volume("churn", 524288u64, REPL_LOCAL, false)?
+
+        // Write 3 pinned incompressible extents into seg 1 that must survive full wraparound
+        let anchor0 = make_pseudo_random(65536u64, 1001u64)
+        let anchor1 = make_pseudo_random(65536u64, 1002u64)
+        let anchor2 = make_pseudo_random(65536u64, 1003u64)
+        store.write_range("anchor", 0u64, anchor0.view_of(), false)?
+        store.write_range("anchor", 65536u64, anchor1.view_of(), false)?
+        store.write_range("anchor", 131072u64, anchor2.view_of(), true)?
+
+        // Overwrite churn volume ~120 times (~7.5 MiB written, >2.5x total block pool slots)
+        for iter in 0u64..120u64 {
+            let lba = iter % 4u64
+            let blk = make_pseudo_random(65536u64, 2000u64 + iter)
+            store.write_range("churn", lba * 65536u64, blk.view_of(), false)?
+        }
+        store.flush()?
+
+        let scrub = store.scrub_all()
+        assert scrub.errors_found == 0u64
+        assert scrub.extents_checked == 7u64
+
+        // Verify anchor extents intact before and after reopen
+        let buf: Vec<u8> = Vec.with_capacity<u8>(65536u64)
+        for _ in 0u64..65536u64 {
+            buf.push(0u8)
+        }
+        store.read_range("anchor", 0u64, mut buf.view_of_mut())?
+        assert data_xxh64(buf.view_of()) == data_xxh64(anchor0.view_of())
+        store.read_range("anchor", 65536u64, mut buf.view_of_mut())?
+        assert data_xxh64(buf.view_of()) == data_xxh64(anchor1.view_of())
+        store.read_range("anchor", 131072u64, mut buf.view_of_mut())?
+        assert data_xxh64(buf.view_of()) == data_xxh64(anchor2.view_of())
+        store.close()
+
+        let reopened = PoolStore.open_block(img, DEFAULT_EXTENT_SIZE, 262144u64)?
+        let scrub2 = reopened.scrub_all()
+        assert scrub2.errors_found == 0u64
+        assert scrub2.extents_checked == 7u64
+        reopened.read_range("anchor", 0u64, mut buf.view_of_mut())?
+        assert data_xxh64(buf.view_of()) == data_xxh64(anchor0.view_of())
+        reopened.read_range("anchor", 65536u64, mut buf.view_of_mut())?
+        assert data_xxh64(buf.view_of()) == data_xxh64(anchor1.view_of())
+        reopened.read_range("anchor", 131072u64, mut buf.view_of_mut())?
+        assert data_xxh64(buf.view_of()) == data_xxh64(anchor2.view_of())
+        reopened.close()
+    }
+}
