@@ -440,3 +440,119 @@ test "remote-attach sync write forwards to secondary, peers persist, and histogr
         }
     }
 }
+
+test "3-node simultaneous cyclic sync writes never deadlock" {
+    provide { std.sys.Host, std.tasks.PoolTasks, IchorSys } {
+        let tmp_a = std.r#test.TempDir.with_prefix("ichor-cyc-a-")?
+        let root_a = tmp_a.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move tmp_a) }
+
+        let tmp_b = std.r#test.TempDir.with_prefix("ichor-cyc-b-")?
+        let root_b = tmp_b.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move tmp_b) }
+
+        let tmp_c = std.r#test.TempDir.with_prefix("ichor-cyc-c-")?
+        let root_c = tmp_c.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move tmp_c) }
+
+        let (lfd_a, port_a) = tcp_listen("127.0.0.1", 0u16)?
+        let (lfd_b, port_b) = tcp_listen("127.0.0.1", 0u16)?
+        let (lfd_c, port_c) = tcp_listen("127.0.0.1", 0u16)?
+        defer {
+            fd_close(lfd_a)
+            fd_close(lfd_b)
+            fd_close(lfd_c)
+        }
+
+        let key_str = "ichor-cyclic-deadlock-regression-key"
+
+        let da = EngineDaemon.open("node-a", root_a, "dir", DEFAULT_EXTENT_SIZE, 262144u64)?
+        da.set_cluster_key(key_str)
+        da.store.create_volume("vol-ab", 262144u64, REPL_SYNC, true)?
+        da.set_peers("vol-ab", move [PeerEndpoint { host: "127.0.0.1", port: port_b }])
+
+        let db = EngineDaemon.open("node-b", root_b, "dir", DEFAULT_EXTENT_SIZE, 262144u64)?
+        db.set_cluster_key(key_str)
+        db.store.create_volume("vol-bc", 262144u64, REPL_SYNC, true)?
+        db.set_peers("vol-bc", move [PeerEndpoint { host: "127.0.0.1", port: port_c }])
+
+        let dc = EngineDaemon.open("node-c", root_c, "dir", DEFAULT_EXTENT_SIZE, 262144u64)?
+        dc.set_cluster_key(key_str)
+        dc.store.create_volume("vol-ca", 262144u64, REPL_SYNC, true)?
+        dc.set_peers("vol-ca", move [PeerEndpoint { host: "127.0.0.1", port: port_a }])
+
+        let ma = std.sync.Mutex.new(move da)
+        let mb = std.sync.Mutex.new(move db)
+        let mc = std.sync.Mutex.new(move dc)
+        let stop = std.sync.Atomic.new(false)
+
+        let p_ab = make_pattern(16384u64, 11u8)
+        let p_bc = make_pattern(16384u64, 22u8)
+        let p_ca = make_pattern(16384u64, 33u8)
+
+        let results = scope {
+            // 3 concurrent inbound replication worker pools
+            let srv_a = fork { run_repl_server_pool(ma, lfd_a) }
+            let srv_b = fork { run_repl_server_pool(mb, lfd_b) }
+            let srv_c = fork { run_repl_server_pool(mc, lfd_c) }
+
+            // Fire 12 simultaneous cyclic sync writes + flushes: A->B, B->C, C->A!
+            let w_a = fork {
+                for i in 0u64..12u64 {
+                    write_volume_concurrent(ma, "vol-ab", (i % 4u64) * 16384u64, p_ab.view_of(), true)?
+                    flush_volume_concurrent(ma, "vol-ab")?
+                }
+            }
+            let w_b = fork {
+                for i in 0u64..12u64 {
+                    write_volume_concurrent(mb, "vol-bc", (i % 4u64) * 16384u64, p_bc.view_of(), true)?
+                    flush_volume_concurrent(mb, "vol-bc")?
+                }
+            }
+            let w_c = fork {
+                for i in 0u64..12u64 {
+                    write_volume_concurrent(mc, "vol-ca", (i % 4u64) * 16384u64, p_ca.view_of(), true)?
+                    flush_volume_concurrent(mc, "vol-ca")?
+                }
+            }
+
+            let ra = std.tasks.Task.join(move w_a)
+            let rb = std.tasks.Task.join(move w_b)
+            let rc = std.tasks.Task.join(move w_c)
+            stop.store(true, std.sync.Ordering.Release)
+            ma.with { mut d => d.shutting_down = true }
+            mb.with { mut d => d.shutting_down = true }
+            mc.with { mut d => d.shutting_down = true }
+            let _ = std.tasks.Task.join_ok(move srv_a)
+            let _ = std.tasks.Task.join_ok(move srv_b)
+            let _ = std.tasks.Task.join_ok(move srv_c)
+            (ra, rb, rc)
+        }
+
+        // Consume linear Mutexes first so even error exit paths stay clean
+        let da_end = std.sync.Mutex.into_inner(move ma)
+        let db_end = std.sync.Mutex.into_inner(move mb)
+        let dc_end = std.sync.Mutex.into_inner(move mc)
+        defer {
+            da_end.store.close()
+            db_end.store.close()
+            dc_end.store.close()
+        }
+
+        match results.0 { .Ok(_) => {}, .Err(e) => fail e }
+        match results.1 { .Ok(_) => {}, .Err(e) => fail e }
+        match results.2 { .Ok(_) => {}, .Err(e) => fail e }
+
+        let v_ab = make_zero_vec(16384u64)
+        db_end.store.read_range("vol-ab", 0u64, mut v_ab.view_of_mut())?
+        assert data_xxh64(v_ab.view_of()) == data_xxh64(p_ab.view_of())
+
+        let v_bc = make_zero_vec(16384u64)
+        dc_end.store.read_range("vol-bc", 0u64, mut v_bc.view_of_mut())?
+        assert data_xxh64(v_bc.view_of()) == data_xxh64(p_bc.view_of())
+
+        let v_ca = make_zero_vec(16384u64)
+        da_end.store.read_range("vol-ca", 0u64, mut v_ca.view_of_mut())?
+        assert data_xxh64(v_ca.view_of()) == data_xxh64(p_ca.view_of())
+    }
+}

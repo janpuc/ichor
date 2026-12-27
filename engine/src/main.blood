@@ -25,7 +25,7 @@ priv fn arg_value(args: [str], flag: str, fallback: str) -> str {
     fallback.clone()
 }
 
-priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio } fails { EngineError } {
+priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { EngineError } {
     let pool_path = arg_value(args, "--pool", "/var/lib/ichor/pool")
     let pool_mode = arg_value(args, "--pool-mode", "auto")
     let sock_path = arg_value(args, "--sock", "/var/run/ichor/engine.sock")
@@ -61,121 +61,130 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio } fa
     let enc_enabled = daemon.cluster_key.len() == 32u64
     print_out("ichor-engine daemon started: node=${node_name} pool=${pool_path} extent=${daemon.store.extent_size}B crypto=${enc_enabled} sock=${sock_path} repl=${rhost}:${bound_rport} metrics=${mhost}:${bound_mport} ublk=${ublk_available()} recovered=${daemon.ublk_recoveries}\n")
 
-    let last_gc_ns = monotonic_ns()
-    let last_dirty_ns = monotonic_ns()
-    let last_rebuild_ns = monotonic_ns()
-    let repl_clients: Vec<RawFd> = []
-    let io_buf = make_zero_vec(262144u64)
+    let dm = std.sync.Mutex.new(move daemon)
+    let stop_flag = std.sync.Atomic.new(false)
 
-    while !stop_requested() {
-        // Unified single-syscall poll across IPC, repl listener, metrics listener,
-        // persistent inbound repl clients, and every attached ublk io_uring fd.
-        let poll_list: Vec<i32> = [ipc_fd.raw, repl_fd.raw, metrics_fd.raw]
-        let repl_start = poll_list.len()
-        for cfd in repl_clients {
-            poll_list.push(cfd.raw)
-        }
-        let ublk_start = poll_list.len()
-        let ublk_vids: Vec<str> = []
-        for vid in daemon.ublk_devices.keys_view() {
-            if daemon.ublk_devices.get_view(vid) is .Some(dev) {
-                let rfd = ublk_ring_fd(dev.handle)
-                if rfd >= 0 {
-                    poll_list.push(rfd)
-                    ublk_vids.push(vid.clone())
+    scope {
+        // Lane 1: Dedicated /healthz (lock-free!) and /metrics HTTP listener
+        let metrics_task = fork {
+            let mfds: [i32; 1] = [metrics_fd.raw]
+            let mready: [u8; 1] = [0u8]
+            while !stop_flag.load(std.sync.Ordering.Acquire) && !stop_requested() {
+                mready[0u64] = 0u8
+                let _ = poll_fds(mfds, 150, mut mready)
+                if mready[0u64] != 0u8 {
+                    let mopt = tcp_accept(metrics_fd, 0) catch { _ => .None }
+                    if mopt is .Some(mfd) {
+                        serve_http_metrics_concurrent(dm, mfd)
+                    }
                 }
             }
         }
 
-        let ready: Vec<u8> = Vec.with_capacity<u8>(poll_list.len())
-        for _ in 0u64..poll_list.len() {
-            ready.push(0u8)
-        }
-        let wait_ms: i32 = if !daemon.async_queue.is_empty() || daemon.store.dirty_count > 0u64 { 10 } else { 50 }
-        let _ = poll_fds(poll_list.view_of(), wait_ms, mut ready.view_of_mut())
-
-        // 1. Service every ready ublk ring immediately (zero cross-device sleep)
-        let ublk_handled: u64 = 0u64
-        for idx in 0u64..ublk_vids.len() {
-            if ready[ublk_start + idx] != 0u8 {
-                ublk_handled = ublk_handled + daemon.drain_ublk_volume(ublk_vids[idx], mut io_buf.view_of_mut())
+        // Lane 2: Dedicated Unix IPC control-plane server
+        let ipc_task = fork {
+            let ifds: [i32; 1] = [ipc_fd.raw]
+            let iready: [u8; 1] = [0u8]
+            while !stop_flag.load(std.sync.Ordering.Acquire) && !stop_requested() {
+                iready[0u64] = 0u8
+                let _ = poll_fds(ifds, 100, mut iready)
+                if iready[0u64] != 0u8 {
+                    let iopt = unix_accept(ipc_fd, 0) catch { _ => .None }
+                    if iopt is .Some(cfd) {
+                        serve_ipc_concurrent(dm, cfd)
+                    }
+                }
             }
         }
 
-        // 2. Accept control plane Unix IPC connections
-        if ready[0u64] != 0u8 {
-            if unix_accept(ipc_fd, 0)? is .Some(cfd) {
-                serve_ipc_client(mut daemon, cfd)
-            }
+        // Lane 3: Concurrent inbound replication & remote-attach worker pool
+        // Each accepted peer connection runs on its own worker so cyclic sync
+        // writes (A -> B -> C -> A) never share a thread or deadlock.
+        let repl_task = fork {
+            run_repl_server_pool(dm, repl_fd)
         }
 
-        // 3. Service one frame on each ready persistent replication peer BEFORE accepting new ones
-        if repl_clients.len() > 0u64 {
-            let next_clients: Vec<RawFd> = []
-            for idx in 0u64..repl_clients.len() {
-                let cfd = repl_clients[idx]
-                if ready[repl_start + idx] != 0u8 {
-                    let fopt = read_repl_frame_keyed(cfd, daemon.cluster_key.view_of()) catch { _ => .None }
-                    match fopt {
-                        .Some(frame) => {
-                            let hr = try daemon.handle_inbound_repl(cfd, frame)
-                            if hr.is_ok() {
-                                next_clients.push(cfd)
-                            } else {
-                                fd_close(cfd)
-                            }
-                        }
-                        .None => {
-                            fd_close(cfd)
+        // Lane 4: ublk io_uring polling + periodic dirty flush, async replication, delta rebuild, and GC
+        let last_gc_ns = monotonic_ns()
+        let last_dirty_ns = monotonic_ns()
+        let last_rebuild_ns = monotonic_ns()
+        let io_buf = make_zero_vec(262144u64)
+
+        while !stop_requested() {
+            let (entries, has_work) = dm.with { mut d =>
+                let list: Vec<UblkPollEntry> = []
+                for vid in d.ublk_devices.keys_view() {
+                    if d.ublk_devices.get_view(vid) is .Some(dev) {
+                        let rfd = ublk_ring_fd(dev.handle)
+                        if rfd >= 0 {
+                            list.push(UblkPollEntry {
+                                vol_id: vid.clone(),
+                                ring_fd: rfd,
+                                handle: dev.handle,
+                                remote_host: dev.remote_host.clone(),
+                                remote_port: dev.remote_port,
+                            })
                         }
                     }
-                } else {
-                    next_clients.push(cfd)
+                }
+                let busy = !d.async_queue.is_empty() || d.store.dirty_count > 0u64
+                (move list, busy)
+            }
+
+            let ublk_handled: u64 = 0u64
+            if entries.is_empty() {
+                sleep_ms(25u64)
+            } else {
+                let poll_list: Vec<i32> = Vec.with_capacity<i32>(entries.len())
+                let ready: Vec<u8> = Vec.with_capacity<u8>(entries.len())
+                for e in entries {
+                    poll_list.push(e.ring_fd)
+                    ready.push(0u8)
+                }
+                let wait_ms: i32 = if has_work { 10 } else { 30 }
+                let _ = poll_fds(poll_list.view_of(), wait_ms, mut ready.view_of_mut())
+                for idx in 0u64..entries.len() {
+                    if ready[idx] != 0u8 {
+                        ublk_handled = ublk_handled + drain_ublk_entry_concurrent(dm, entries[idx], mut io_buf.view_of_mut())
+                    }
                 }
             }
-            repl_clients = move next_clients
-        }
 
-        // 4. Accept new persistent peer replication connections
-        if ready[1u64] != 0u8 {
-            if tcp_accept(repl_fd, 0)? is .Some(rfd) {
-                repl_clients.push(rfd)
+            let now = monotonic_ns()
+            if ublk_handled == 0u64 || now - last_dirty_ns > 50000000u64 {
+                let need_flush = dm.with { mut d => d.store.dirty_count > 0u64 }
+                if need_flush {
+                    let _ = dm.with { mut d => try d.store.flush_all_dirty() }
+                    last_dirty_ns = now
+                }
+            }
+            let _ = try flush_async_queue_concurrent(dm, false)
+
+            if now - last_rebuild_ns > 3000000000u64 {
+                let has_dirty = dm.with { mut d => !d.dirty_peers.is_empty() }
+                if has_dirty {
+                    let _ = reconcile_dirty_peers_concurrent(dm)
+                }
+                last_rebuild_ns = now
+            }
+
+            if now - last_gc_ns > 60000000000u64 {
+                let _ = dm.with { mut d => try d.store.compact_gc(50u64) }
+                last_gc_ns = now
             }
         }
 
-        // 5. Accept Prometheus /metrics and /healthz HTTP requests
-        if ready[2u64] != 0u8 {
-            if tcp_accept(metrics_fd, 0)? is .Some(mfd) {
-                serve_http_metrics_conn(daemon, mfd)
-            }
-        }
-
-        // 6. Flush dirty write-back extents every 50ms when idle and ship batched async replication
-        let now = monotonic_ns()
-        if daemon.store.dirty_count > 0u64 && (ublk_handled == 0u64 || now - last_dirty_ns > 50000000u64) {
-            let _ = try daemon.store.flush_all_dirty()
-            last_dirty_ns = now
-        }
-        let _ = try daemon.flush_async_queue(false)
-
-        // 7. Automatic dirty-peer delta rebuild every 3s
-        if !daemon.dirty_peers.is_empty() && now - last_rebuild_ns > 3000000000u64 {
-            let _ = daemon.reconcile_dirty_peers()
-            last_rebuild_ns = now
-        }
-
-        // 8. Periodic background online GC compaction every 60s
-        if now - last_gc_ns > 60000000000u64 {
-            let _ = try daemon.store.compact_gc(50u64)
-            last_gc_ns = now
-        }
+        stop_flag.store(true, std.sync.Ordering.Release)
+        dm.with { mut d => d.shutting_down = true }
+        let _ = std.tasks.Task.join_ok(move metrics_task)
+        let _ = std.tasks.Task.join_ok(move ipc_task)
+        let _ = std.tasks.Task.join_ok(move repl_task)
     }
 
     print_out("ichor-engine shutting down gracefully (quiescing ublk devices for recovery)\n")
-    for cfd in repl_clients {
-        fd_close(cfd)
-    }
-    daemon.shutdown_for_upgrade()
+    let _ = try flush_async_queue_concurrent(dm, true)
+    let final_daemon = std.sync.Mutex.into_inner(move dm)
+    final_daemon.shutdown_for_upgrade()
     fd_close(ipc_fd)
     fd_close(repl_fd)
     fd_close(metrics_fd)
@@ -260,7 +269,7 @@ priv fn run_bench(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio } fai
 }
 
 pub fn main() {
-    provide { std.sys.Host, IchorSys } {
+    provide { std.sys.Host, IchorSys, std.tasks.PoolTasks } {
         let args = std.os.args()
         if args.len() == 0u64 || args[0u64] == "--help" || args[0u64] == "-h" {
             print_out("usage: ichor-engine <daemon|bench|scrub|inspect|--version> [flags]\n")

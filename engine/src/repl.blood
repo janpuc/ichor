@@ -368,6 +368,16 @@ pub fn ReplClient.list_lba_hashes(mut c: ReplClient, vol_id: str) -> Map<u64, u6
     out
 }
 
+/// Sends a pre-packed batch frame of compressed extents/discards in one TCP RTT.
+pub fn ReplClient.send_raw_batch_bytes(
+    mut c: ReplClient,
+    batch_bytes: [u8],
+    flush_after: bool,
+) needs { IchorSys } fails { EngineError } {
+    let fl = if flush_after { REPL_FLAG_FUA } else { 0u16 }
+    let _ = c.rpc(REPL_OP_SYNC_BATCH, fl, 0u64, batch_bytes)?
+}
+
 /// Sends a batch of compressed extents from `store` in a single TCP RPC frame.
 pub fn ReplClient.send_batch(
     mut c: ReplClient,

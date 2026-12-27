@@ -56,6 +56,7 @@ pub struct EngineDaemon {
     pub async_queue: Vec<AsyncPendingExtent>
     pub ublk_recoveries: u64
     pub last_async_flush_ns: u64
+    pub shutting_down: bool
 }
 
 pub fn EngineDaemon.open(
@@ -108,6 +109,7 @@ pub fn EngineDaemon.open(
         async_queue: [],
         ublk_recoveries: 0u64,
         last_async_flush_ns: monotonic_ns(),
+        shutting_down: false,
     }
 
     // Restore persisted replication peers and schedule a delta check on startup
