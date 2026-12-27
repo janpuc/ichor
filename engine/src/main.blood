@@ -33,19 +33,39 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio } fa
     let metrics_addr = arg_value(args, "--metrics-addr", "0.0.0.0:9420")
     let node_name = arg_value(args, "--node-name", "local")
     let seg_mb = std.num.parse_u64(arg_value(args, "--segment-mb", "64")) catch { _ => 64u64 }
+    let extent_kb = std.num.parse_u64(arg_value(args, "--extent-kb", "16")) catch { _ => 16u64 }
+    let repl_key_file = arg_value(args, "--repl-key-file", "")
+    let extent_bytes: u32 = if extent_kb == 4u64 || extent_kb == 8u64 || extent_kb == 16u64 || extent_kb == 32u64 || extent_kb == 64u64 {
+        (extent_kb * 1024u64).to_u32()
+    } else {
+        DEFAULT_EXTENT_SIZE
+    }
 
     install_signals()?
-    let daemon = EngineDaemon.open(node_name, pool_path, pool_mode, DEFAULT_EXTENT_SIZE, seg_mb * 1048576u64)?
+    let daemon = EngineDaemon.open(node_name, pool_path, pool_mode, extent_bytes, seg_mb * 1048576u64)?
+    if !repl_key_file.is_empty() {
+        let raw_key = std.sys.Fs.read_text(repl_key_file) catch {
+            _ => fail EngineError { code: "crypto", message: "failed to read cluster key file ${repl_key_file}" }
+        }
+        let trimmed_key = raw_key.trim()
+        if !trimmed_key.is_empty() {
+            daemon.set_cluster_key(trimmed_key)
+        }
+    }
     let ipc_fd = unix_listen(sock_path)?
     let (rhost, rport) = split_host_port(repl_addr, 7420u16)
     let (repl_fd, bound_rport) = tcp_listen(rhost, rport)?
     let (mhost, mport) = split_host_port(metrics_addr, 9420u16)
     let (metrics_fd, bound_mport) = tcp_listen(mhost, mport)?
 
-    print_out("ichor-engine daemon started: node=${node_name} pool=${pool_path} sock=${sock_path} repl=${rhost}:${bound_rport} metrics=${mhost}:${bound_mport} ublk=${ublk_available()} recovered=${daemon.ublk_recoveries}\n")
+    let enc_enabled = daemon.cluster_key.len() == 32u64
+    print_out("ichor-engine daemon started: node=${node_name} pool=${pool_path} extent=${daemon.store.extent_size}B crypto=${enc_enabled} sock=${sock_path} repl=${rhost}:${bound_rport} metrics=${mhost}:${bound_mport} ublk=${ublk_available()} recovered=${daemon.ublk_recoveries}\n")
 
     let last_gc_ns = monotonic_ns()
+    let last_dirty_ns = monotonic_ns()
+    let last_rebuild_ns = monotonic_ns()
     let repl_clients: Vec<RawFd> = []
+    let io_buf = make_zero_vec(DEFAULT_UBLK_MAX_IO_BYTES.to_u64())
 
     while !stop_requested() {
         // Unified single-syscall poll across IPC, repl listener, metrics listener,
@@ -71,13 +91,14 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio } fa
         for _ in 0u64..poll_list.len() {
             ready.push(0u8)
         }
-        let wait_ms: i32 = if !daemon.async_queue.is_empty() { 10 } else { 50 }
+        let wait_ms: i32 = if !daemon.async_queue.is_empty() || daemon.store.dirty_count > 0u64 { 10 } else { 50 }
         let _ = poll_fds(poll_list.view_of(), wait_ms, mut ready.view_of_mut())
 
         // 1. Service every ready ublk ring immediately (zero cross-device sleep)
+        let ublk_handled: u64 = 0u64
         for idx in 0u64..ublk_vids.len() {
             if ready[ublk_start + idx] != 0u8 {
-                let _ = daemon.drain_ublk_volume(ublk_vids[idx])
+                ublk_handled = ublk_handled + daemon.drain_ublk_volume(ublk_vids[idx], mut io_buf.view_of_mut())
             }
         }
 
@@ -94,10 +115,16 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio } fa
             for idx in 0u64..repl_clients.len() {
                 let cfd = repl_clients[idx]
                 if ready[repl_start + idx] != 0u8 {
-                    let fopt = read_repl_frame(cfd) catch { _ => .None }
+                    let fopt = read_repl_frame_keyed(cfd, daemon.cluster_key.view_of()) catch { _ => .None }
                     match fopt {
                         .Some(frame) => {
-                            let hr = try handle_repl_frame(mut daemon.store, mut daemon.repl_metrics, cfd, frame)
+                            let hr = try handle_repl_frame_keyed(
+                                mut daemon.store,
+                                mut daemon.repl_metrics,
+                                cfd,
+                                frame,
+                                daemon.cluster_key.view_of(),
+                            )
                             if hr.is_ok() {
                                 next_clients.push(cfd)
                             } else {
@@ -129,11 +156,21 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio } fa
             }
         }
 
-        // 6. Flush batched async replication every 50ms or 16 extents
+        // 6. Flush dirty write-back extents every 50ms when idle and ship batched async replication
+        let now = monotonic_ns()
+        if daemon.store.dirty_count > 0u64 && (ublk_handled == 0u64 || now - last_dirty_ns > 50000000u64) {
+            let _ = try daemon.store.flush_all_dirty()
+            last_dirty_ns = now
+        }
         let _ = try daemon.flush_async_queue(false)
 
-        // 7. Periodic background online GC compaction every 60s
-        let now = monotonic_ns()
+        // 7. Automatic dirty-peer delta rebuild every 3s
+        if !daemon.dirty_peers.is_empty() && now - last_rebuild_ns > 3000000000u64 {
+            let _ = daemon.reconcile_dirty_peers()
+            last_rebuild_ns = now
+        }
+
+        // 8. Periodic background online GC compaction every 60s
         if now - last_gc_ns > 60000000000u64 {
             let _ = try daemon.store.compact_gc(50u64)
             last_gc_ns = now

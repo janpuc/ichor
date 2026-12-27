@@ -20,7 +20,7 @@ COPY engine/ engine/
 RUN blood check && \
     blood build ichor_engine.main --release -o /out/ichor-engine
 
-FROM --platform=$BUILDPLATFORM golang:1.24-bookworm AS go-builder
+FROM --platform=$BUILDPLATFORM golang:1.25-bookworm AS go-builder
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
 
@@ -42,7 +42,7 @@ LABEL org.opencontainers.image.description="Crash-isolated Kubernetes CSI block 
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates e2fsprogs xfsprogs util-linux mount \
+      ca-certificates e2fsprogs xfsprogs util-linux mount libzstd1 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=blood-builder /out/ichor-engine /usr/local/bin/ichor-engine

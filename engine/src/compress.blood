@@ -1,5 +1,6 @@
-/// Inline extent compression using native Blood Zstandard with automatic
-/// incompressible block bypass and zero-extent fast path.
+/// Inline extent compression using SIMD libzstd (level 1) with automatic
+/// fallback to native Blood Zstandard, incompressible block bypass, and
+/// zero-extent fast path.
 namespace ichor_engine
 
 pub const CODEC_RAW: u8 = 0u8
@@ -7,7 +8,7 @@ pub const CODEC_ZSTD: u8 = 1u8
 pub const CODEC_ZERO: u8 = 2u8
 
 /// Minimum byte savings required to prefer zstd over raw storage.
-pub const MIN_COMPRESSION_SAVINGS: u64 = 256u64
+pub const MIN_COMPRESSION_SAVINGS: u64 = 128u64
 
 pub struct CompressedExtent {
     pub codec: u8
@@ -18,61 +19,90 @@ pub struct CodecScratch {
     pub comp: std.compress.zstd.CompressScratch
     pub decomp: std.compress.zstd.DecompressScratch
     pub tmp: Vec<u8>
+    pub c_out: Vec<u8>
 }
 
 pub fn CodecScratch.new() -> CodecScratch {
+    let c_out: Vec<u8> = Vec.with_capacity<u8>(131072u64)
+    for _ in 0u64..131072u64 {
+        c_out.push(0u8)
+    }
     CodecScratch {
         comp: std.compress.zstd.CompressScratch.new(),
         decomp: std.compress.zstd.DecompressScratch.new(),
         tmp: Vec.with_capacity<u8>(65536u64),
+        c_out: c_out,
     }
+}
+
+/// Allocates a zero-filled Vec of exact length `n` using fast native memset.
+pub fn make_zero_vec(n: u64) -> Vec<u8> needs { IchorSys } {
+    let b = std.bytes.Bytes.with_capacity(n)
+    b.resize(n, 0u8)
+    b.into_vec()
+}
+
+/// Copies a slice into a freshly allocated Vec using native memcpy.
+pub fn copy_slice_vec(src: [u8]) -> Vec<u8> needs { IchorSys } {
+    let b = std.bytes.Bytes.with_capacity(src.len())
+    b.push_bytes(src)
+    b.into_vec()
 }
 
 /// Compresses a logical extent payload.
 /// All-zero blocks collapse to CODEC_ZERO with an empty payload.
 /// Blocks that do not save at least MIN_COMPRESSION_SAVINGS bytes stay CODEC_RAW.
-pub fn compress_extent(plain: [u8], enable_zstd: bool, mut scratch: CodecScratch) -> CompressedExtent {
+pub fn compress_extent(plain: [u8], enable_zstd: bool, mut scratch: CodecScratch) -> CompressedExtent needs { IchorSys } {
     if is_all_zero(plain) {
         return CompressedExtent { codec: CODEC_ZERO, payload: [] }
     }
     if !enable_zstd || plain.len() < 512u64 {
-        let out: Vec<u8> = Vec.with_capacity<u8>(plain.len())
-        for b in plain {
-            out.push(b)
-        }
-        return CompressedExtent { codec: CODEC_RAW, payload: out }
+        return CompressedExtent { codec: CODEC_RAW, payload: copy_slice_vec(plain) }
     }
 
+    // Fast path: runtime-loaded SIMD libzstd level 1
+    if scratch.c_out.len() >= plain.len() + 4096u64 {
+        let rc = fast_zstd_compress(plain, mut scratch.c_out.view_of_mut(), 1)
+        if rc > 0 {
+            let zlen = rc.to_u64()
+            if zlen + MIN_COMPRESSION_SAVINGS <= plain.len() {
+                return CompressedExtent {
+                    codec: CODEC_ZSTD,
+                    payload: copy_slice_vec(scratch.c_out.view_of()[0u64..zlen]),
+                }
+            }
+            return CompressedExtent { codec: CODEC_RAW, payload: copy_slice_vec(plain) }
+        }
+        if rc != -2 {
+            // Buffer not compressible or error, keep raw
+            return CompressedExtent { codec: CODEC_RAW, payload: copy_slice_vec(plain) }
+        }
+    }
+
+    // Fallback: pure Blood std.compress.zstd
     scratch.tmp.clear()
     let zlen = std.compress.zstd.compress_with_scratch_into(plain, mut scratch.comp, mut scratch.tmp)
     if zlen > 0u64 && zlen + MIN_COMPRESSION_SAVINGS <= plain.len() {
-        let out: Vec<u8> = Vec.with_capacity<u8>(zlen)
-        for i in 0u64..zlen {
-            out.push(scratch.tmp[i])
+        return CompressedExtent {
+            codec: CODEC_ZSTD,
+            payload: copy_slice_vec(scratch.tmp.view_of()[0u64..zlen]),
         }
-        return CompressedExtent { codec: CODEC_ZSTD, payload: out }
     }
 
-    let out: Vec<u8> = Vec.with_capacity<u8>(plain.len())
-    for b in plain {
-        out.push(b)
-    }
-    CompressedExtent { codec: CODEC_RAW, payload: out }
+    CompressedExtent { codec: CODEC_RAW, payload: copy_slice_vec(plain) }
 }
 
-/// Decompresses an extent payload into a Vec<u8> of exact length `expected_len`.
-pub fn decompress_extent(
+/// Decompresses an extent payload directly into pre-sized `dst` (length must equal `expected_len`).
+pub fn decompress_extent_into(
     codec: u8,
     stored: [u8],
-    expected_len: u64,
+    mut dst: [u8],
     mut scratch: CodecScratch,
-) -> Vec<u8> fails { EngineError } {
+) needs { IchorSys } fails { EngineError } {
+    let expected_len = dst.len()
     if codec == CODEC_ZERO {
-        let zeros: Vec<u8> = Vec.with_capacity<u8>(expected_len)
-        for _ in 0u64..expected_len {
-            zeros.push(0u8)
-        }
-        return zeros
+        fast_memset(mut dst, 0u64, 0u8, expected_len)
+        return
     }
     if codec == CODEC_RAW {
         if stored.len() != expected_len {
@@ -81,19 +111,33 @@ pub fn decompress_extent(
                 message: "raw extent length mismatch: got ${stored.len()}, want ${expected_len}",
             }
         }
-        let out: Vec<u8> = Vec.with_capacity<u8>(expected_len)
-        for b in stored {
-            out.push(b)
-        }
-        return out
+        fast_memcpy(mut dst, 0u64, stored, 0u64, expected_len)
+        return
     }
     if codec == CODEC_ZSTD {
-        let out: Vec<u8> = Vec.with_capacity<u8>(expected_len)
+        let rc = fast_zstd_decompress(stored, mut dst)
+        if rc >= 0 {
+            if rc.to_u64() != expected_len {
+                fail EngineError {
+                    code: "corrupt",
+                    message: "zstd output length mismatch: got ${rc}, want ${expected_len}",
+                }
+            }
+            return
+        }
+        if rc == -1 {
+            fail EngineError {
+                code: "corrupt",
+                message: "zstd decompression failed",
+            }
+        }
+        // Fallback to pure Blood zstd when libzstd.so.1 is not installed
+        scratch.tmp.clear()
         let n = std.compress.zstd.decompress_with_scratch_into(
             stored,
             expected_len,
             mut scratch.decomp,
-            mut out,
+            mut scratch.tmp,
         ) catch {
             _ => fail EngineError {
                 code: "corrupt",
@@ -106,10 +150,23 @@ pub fn decompress_extent(
                 message: "zstd output length mismatch: got ${n}, want ${expected_len}",
             }
         }
-        return out
+        fast_memcpy(mut dst, 0u64, scratch.tmp.view_of(), 0u64, expected_len)
+        return
     }
     fail EngineError {
         code: "corrupt",
         message: "unknown extent codec ${codec}",
     }
+}
+
+/// Decompresses an extent payload into a Vec<u8> of exact length `expected_len`.
+pub fn decompress_extent(
+    codec: u8,
+    stored: [u8],
+    expected_len: u64,
+    mut scratch: CodecScratch,
+) -> Vec<u8> needs { IchorSys } fails { EngineError } {
+    let out = make_zero_vec(expected_len)
+    decompress_extent_into(codec, stored, mut out.view_of_mut(), mut scratch)?
+    out
 }

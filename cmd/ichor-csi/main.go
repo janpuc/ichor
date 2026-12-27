@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -17,25 +19,70 @@ import (
 	"github.com/janpuc/ichor/pkg/api/v1alpha1"
 	"github.com/janpuc/ichor/pkg/csi"
 	"github.com/janpuc/ichor/pkg/engineclient"
+	"github.com/janpuc/ichor/pkg/rwx"
 )
+
+type poolSpec struct {
+	Name     string
+	SockPath string
+	ReplPort int
+	PoolPath string
+	PoolMode string
+}
 
 func main() {
 	var (
-		mode        = flag.String("mode", "node", "driver mode: controller, node, or all")
+		mode        = flag.String("mode", "node", "driver mode: controller, node, share-server, or all")
 		endpoint    = flag.String("endpoint", "unix:///csi/csi.sock", "CSI gRPC endpoint")
 		nodeID      = flag.String("node-id", os.Getenv("NODE_NAME"), "Kubernetes node name")
 		podIP       = flag.String("pod-ip", os.Getenv("POD_IP"), "Node agent pod IP address")
 		replHost    = flag.String("repl-host", os.Getenv("HOST_IP"), "Node replication IP address advertised to peers")
 		engineSock  = flag.String("engine-sock", "/var/run/ichor/engine.sock", "Blood ichor-engine Unix socket path")
+		poolsFlag   = flag.String("pools", "", "Comma-separated named pools: name=sock:replPort:poolPath:poolMode")
 		poolPath    = flag.String("pool-path", "/var/lib/ichor/pool", "Configured pool path for IchorNode registration")
 		poolMode    = flag.String("pool-mode", "auto", "Configured pool mode (auto, dir, block)")
 		agentAddr   = flag.String("agent-addr", ":7421", "Node HTTP RPC bridge listen address")
 		replPort    = flag.Int("repl-port", 7420, "Engine TCP replication port advertised to peers")
 		metricsAddr = flag.String("metrics-addr", ":9421", "Prometheus metrics HTTP listen address")
 		namespace   = flag.String("namespace", "ichor-system", "Namespace for ichor resources")
+		shareImage  = flag.String("share-image", os.Getenv("ICHOR_SHARE_IMAGE"), "Container image for RWX NFS share-manager pods")
 		simMount    = flag.Bool("simulate-mount", false, "Simulate mount/ublk for unprivileged testing")
+
+		// share-server flags (used when --mode=share-server for RWX PVCs)
+		volID      = flag.String("volume-id", "", "Backing ichor volume ID for share-server mode")
+		poolName   = flag.String("pool", "default", "Backing ichor pool name for share-server mode")
+		sizeBytes  = flag.Uint64("size-bytes", 0, "Backing volume size in bytes for share-server mode")
+		fsType     = flag.String("fs-type", "ext4", "Filesystem type for share-server mode")
+		remoteHost = flag.String("remote-host", "", "Fallback primary host for remote attach")
+		remotePort = flag.Int("remote-port", 7420, "Fallback primary replication port")
+		exportDir  = flag.String("export-dir", "/export", "Mount and NFS export directory")
+		nfsAddr    = flag.String("nfs-addr", ":2049", "NFSv3 TCP listen address")
 	)
 	flag.Parse()
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if *mode == "share-server" {
+		if *volID == "" {
+			log.Fatal("ichor-share: --volume-id is required in share-server mode")
+		}
+		err := rwx.RunShareServer(ctx, rwx.ServerConfig{
+			VolumeID:   *volID,
+			Pool:       *poolName,
+			SizeBytes:  *sizeBytes,
+			FSType:     *fsType,
+			EngineSock: *engineSock,
+			RemoteHost: *remoteHost,
+			RemotePort: uint16(*remotePort),
+			ExportDir:  *exportDir,
+			ListenAddr: *nfsAddr,
+		})
+		if err != nil {
+			log.Fatalf("ichor-share: %v", err)
+		}
+		return
+	}
 
 	if *nodeID == "" {
 		if h, err := os.Hostname(); err == nil {
@@ -44,9 +91,6 @@ func main() {
 			*nodeID = "local"
 		}
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	var dyn dynamic.Interface
 	if cfg, err := rest.InClusterConfig(); err == nil {
@@ -58,17 +102,31 @@ func main() {
 	}
 	crdStore := v1alpha1.NewStore(dyn, *namespace)
 
+	var shareMgr *rwx.ShareManager
+	if (*mode == "controller" || *mode == "all") && dyn != nil {
+		shareMgr = rwx.NewShareManager(dyn, *namespace, *shareImage)
+	}
+
+	poolSpecs := parsePools(*poolsFlag, *engineSock, *replPort, *poolPath, *poolMode)
+	poolSockets := make(map[string]string, len(poolSpecs))
+	for _, ps := range poolSpecs {
+		poolSockets[ps.Name] = ps.SockPath
+	}
+
 	engSock := *engineSock
 	if *mode == "controller" {
 		engSock = ""
+		poolSockets = nil
 	}
 	drv := csi.NewDriver(csi.Config{
 		Endpoint:      *endpoint,
 		NodeID:        *nodeID,
 		Mode:          *mode,
 		EngineSock:    engSock,
+		PoolSockets:   poolSockets,
 		SimulateMount: *simMount,
 		CRDStore:      crdStore,
+		ShareManager:  shareMgr,
 	})
 
 	// Expose Prometheus metrics and healthz
@@ -92,18 +150,22 @@ func main() {
 		}()
 	}
 
-	// In node mode, expose HTTP bridge to local Blood ichor-engine and register IchorNode once
+	// In node mode, expose multi-pool HTTP bridge to local Blood ichor-engine daemons and register IchorNode once
 	if *mode == "node" || *mode == "all" {
-		eng := engineclient.NewUnix(*engineSock)
-		waitForEngine(ctx, eng)
+		poolClients := make(map[string]*engineclient.Client, len(poolSpecs))
+		for _, ps := range poolSpecs {
+			c := engineclient.NewUnix(ps.SockPath)
+			poolClients[ps.Name] = c
+			waitForEngine(ctx, c)
+		}
 
 		if *agentAddr != "" {
 			agentSrv := &http.Server{
 				Addr:    *agentAddr,
-				Handler: csi.NewNodeAgentHandler(eng),
+				Handler: csi.NewNodeAgentHandler(poolClients),
 			}
 			go func() {
-				log.Printf("ichor-csi: node HTTP agent bridge listening on %s", *agentAddr)
+				log.Printf("ichor-csi: node HTTP agent bridge listening on %s (pools=%d)", *agentAddr, len(poolClients))
 				if err := agentSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 					log.Printf("ichor-csi: agent HTTP error: %v", err)
 				}
@@ -116,18 +178,72 @@ func main() {
 		}
 
 		// Zero-churn node registration: register once on startup and only re-patch on real state change
-		go registerNodeLoop(ctx, crdStore, eng, *nodeID, *podIP, *replHost, *poolPath, *poolMode, *replPort)
+		go registerNodeLoop(ctx, crdStore, poolClients, poolSpecs, *nodeID, *podIP, *replHost)
 	}
 
 	if *mode == "controller" {
 		_ = drv.RefreshPeersFromCRDs(ctx)
 		_ = drv.HydrateFromCRDs(ctx)
+		go drv.StartWitnessLoop(ctx)
 	}
 
 	log.Printf("ichor-csi: starting mode=%s node=%s endpoint=%s", *mode, *nodeID, *endpoint)
 	if err := drv.Run(ctx); err != nil {
 		log.Fatalf("ichor-csi: server failed: %v", err)
 	}
+}
+
+func parsePools(raw, defaultSock string, defaultPort int, defaultPath, defaultMode string) []poolSpec {
+	if strings.TrimSpace(raw) == "" {
+		return []poolSpec{{
+			Name:     csi.DefaultPoolName,
+			SockPath: defaultSock,
+			ReplPort: defaultPort,
+			PoolPath: defaultPath,
+			PoolMode: defaultMode,
+		}}
+	}
+	var out []poolSpec
+	for _, entry := range strings.Split(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		kv := strings.SplitN(entry, "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		parts := strings.Split(kv[1], ":")
+		ps := poolSpec{
+			Name:     strings.TrimSpace(kv[0]),
+			SockPath: parts[0],
+			ReplPort: defaultPort,
+			PoolPath: defaultPath,
+			PoolMode: defaultMode,
+		}
+		if len(parts) >= 2 {
+			if p, err := strconv.Atoi(parts[1]); err == nil && p > 0 {
+				ps.ReplPort = p
+			}
+		}
+		if len(parts) >= 3 && parts[2] != "" {
+			ps.PoolPath = parts[2]
+		}
+		if len(parts) >= 4 && parts[3] != "" {
+			ps.PoolMode = parts[3]
+		}
+		out = append(out, ps)
+	}
+	if len(out) == 0 {
+		return []poolSpec{{
+			Name:     csi.DefaultPoolName,
+			SockPath: defaultSock,
+			ReplPort: defaultPort,
+			PoolPath: defaultPath,
+			PoolMode: defaultMode,
+		}}
+	}
+	return out
 }
 
 func waitForEngine(ctx context.Context, eng *engineclient.Client) {
@@ -148,9 +264,9 @@ func waitForEngine(ctx context.Context, eng *engineclient.Client) {
 func registerNodeLoop(
 	ctx context.Context,
 	crds *v1alpha1.Store,
-	eng *engineclient.Client,
-	nodeID, podIP, replHost, poolPath, poolMode string,
-	replPort int,
+	poolClients map[string]*engineclient.Client,
+	poolSpecs []poolSpec,
+	nodeID, podIP, replHost string,
 ) {
 	if podIP == "" {
 		podIP = "127.0.0.1"
@@ -158,26 +274,47 @@ func registerNodeLoop(
 	if replHost == "" {
 		replHost = podIP
 	}
+	first := poolSpecs[0]
+	nodePools := make([]v1alpha1.IchorNodePool, 0, len(poolSpecs))
+	for _, ps := range poolSpecs {
+		nodePools = append(nodePools, v1alpha1.IchorNodePool{
+			Name:        ps.Name,
+			PoolPath:    ps.PoolPath,
+			PoolMode:    ps.PoolMode,
+			ReplAddress: fmt.Sprintf("%s:%d", replHost, ps.ReplPort),
+		})
+	}
 	spec := v1alpha1.IchorNodeSpec{
 		NodeName:     nodeID,
-		PoolPath:     poolPath,
-		PoolMode:     poolMode,
+		PoolPath:     first.PoolPath,
+		PoolMode:     first.PoolMode,
 		AgentAddress: fmt.Sprintf("http://%s:7421", podIP),
-		ReplAddress:  fmt.Sprintf("%s:%d", replHost, replPort),
+		ReplAddress:  fmt.Sprintf("%s:%d", replHost, first.ReplPort),
+		Pools:        nodePools,
 	}
+	primaryEng := poolClients[first.Name]
 	syncOnce := func() {
-		ping, pingErr := eng.Ping(ctx)
-		info, infoErr := eng.PoolInfo(ctx)
+		ping, pingErr := primaryEng.Ping(ctx)
+		var totalCap uint64
+		var lastErr error
+		for _, cli := range poolClients {
+			info, err := cli.PoolInfo(ctx)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			totalCap += info.CapacityBytes
+		}
 		st := v1alpha1.IchorNodeStatus{
-			Ready:         pingErr == nil && infoErr == nil,
+			Ready:         pingErr == nil && lastErr == nil,
 			UblkAvailable: ping.UblkAvailable,
 			// Quantize capacity to 1 GiB steps to prevent zero-churn drift writes
-			CapacityBytes: (info.CapacityBytes >> 30) << 30,
+			CapacityBytes: (totalCap >> 30) << 30,
 		}
 		if pingErr != nil {
 			st.Message = pingErr.Error()
-		} else if infoErr != nil {
-			st.Message = infoErr.Error()
+		} else if lastErr != nil {
+			st.Message = lastErr.Error()
 		}
 		if err := crds.UpsertNode(ctx, nodeID, spec, st); err != nil {
 			log.Printf("ichor-csi: upsert IchorNode %s: %v", nodeID, err)
@@ -192,7 +329,6 @@ func registerNodeLoop(
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			// UpsertNode skips etcd write completely unless Ready, UblkAvailable, or quantized capacity changed
 			syncOnce()
 		}
 	}

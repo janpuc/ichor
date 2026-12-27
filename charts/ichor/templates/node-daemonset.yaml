@@ -51,6 +51,13 @@ spec:
             - --pod-ip=$(POD_IP)
             - --repl-host=$(HOST_IP)
             - --engine-sock=/var/run/ichor/engine.sock
+            {{- if gt (len .Values.node.pools) 0 }}
+            {{- $specs := list }}
+            {{- range $p := .Values.node.pools }}
+            {{- $specs = append $specs (printf "%s=/var/run/ichor/engine-%s.sock:%d:%s:%s" $p.name $p.name (int $p.replPort) $p.poolPath (default "auto" $p.poolMode)) }}
+            {{- end }}
+            - --pools={{ join "," $specs }}
+            {{- end }}
             - --pool-path={{ .Values.node.poolPath }}
             - --pool-mode={{ .Values.node.poolMode }}
             - --agent-addr=:{{ .Values.node.agentPort }}

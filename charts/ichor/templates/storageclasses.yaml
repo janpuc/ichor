@@ -20,6 +20,15 @@ parameters:
   ichor.janpuc.com/replication: {{ $sc.replication | quote }}
   ichor.janpuc.com/replicas: {{ $sc.replicas | quote }}
   ichor.janpuc.com/compression: {{ default "true" $sc.compression | quote }}
+  {{- if $sc.pool }}
+  ichor.janpuc.com/pool: {{ $sc.pool | quote }}
+  {{- end }}
+  {{- if $sc.encrypted }}
+  ichor.janpuc.com/encrypted: {{ $sc.encrypted | quote }}
+  {{- end }}
+  {{- if $sc.quorumPolicy }}
+  ichor.janpuc.com/quorumPolicy: {{ $sc.quorumPolicy | quote }}
+  {{- end }}
   csi.storage.k8s.io/fstype: {{ default $root.Values.storageClasses.fsType $sc.fsType | quote }}
 {{- end }}
 {{- end }}

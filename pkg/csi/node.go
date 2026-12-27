@@ -63,6 +63,19 @@ func (d *Driver) NodeStageVolume(ctx context.Context, req *csipb.NodeStageVolume
 	}
 
 	pubCtx := req.GetPublishContext()
+	poolName := pubCtx["pool"]
+	if poolName == "" {
+		poolName = req.GetVolumeContext()[ParamPool]
+	}
+	if poolName == "" {
+		poolName = DefaultPoolName
+	}
+	isRWX := pubCtx["rwx"] == "true"
+	nfsServer := pubCtx["nfsServer"]
+	nfsPort := pubCtx["nfsPort"]
+	if nfsPort == "" {
+		nfsPort = "2049"
+	}
 	remoteHost := pubCtx["remoteHost"]
 	var remotePort uint16
 	if ps := pubCtx["remotePort"]; ps != "" {
@@ -77,9 +90,11 @@ func (d *Driver) NodeStageVolume(ctx context.Context, req *csipb.NodeStageVolume
 		}
 	}
 
+	eng := d.localPoolClient(poolName)
+
 	if d.cfg.SimulateMount {
 		// Unprivileged csi-sanity mode: verify volume exists in Blood ichor-engine and prepare staging dir
-		vols, err := d.engine.ListVolumes(ctx)
+		vols, err := eng.ListVolumes(ctx)
 		if err != nil {
 			return nil, status.Errorf(codes.Internal, "query engine volumes: %v", err)
 		}
@@ -90,7 +105,7 @@ func (d *Driver) NodeStageVolume(ctx context.Context, req *csipb.NodeStageVolume
 				break
 			}
 		}
-		if !found && remoteHost == "" {
+		if !found && remoteHost == "" && !isRWX {
 			return nil, status.Errorf(codes.NotFound, "volume %q not found in engine", volID)
 		}
 		if err := os.MkdirAll(stagingPath, 0o750); err != nil {
@@ -100,14 +115,41 @@ func (d *Driver) NodeStageVolume(ctx context.Context, req *csipb.NodeStageVolume
 		d.staged[volID] = stagedRecord{
 			DevicePath: "/dev/ichor-sim-" + volID,
 			TargetPath: stagingPath,
+			Pool:       poolName,
 			FSType:     fsType,
 			IsBlock:    isBlock,
+			IsRWX:      isRWX,
 		}
 		d.mu.Unlock()
 		return &csipb.NodeStageVolumeResponse{}, nil
 	}
 
-	att, err := d.engine.AttachVolume(ctx, volID, sizeBytes, remoteHost, remotePort)
+	if isRWX {
+		if nfsServer == "" {
+			return nil, status.Errorf(codes.Internal, "RWX volume %s missing nfsServer in publishContext", volID)
+		}
+		if err := os.MkdirAll(stagingPath, 0o750); err != nil {
+			return nil, status.Errorf(codes.Internal, "mkdir RWX staging path: %v", err)
+		}
+		if !isMountPoint(stagingPath) {
+			if err := mountNFS(nfsServer, nfsPort, stagingPath); err != nil {
+				return nil, status.Errorf(codes.Internal, "mount RWX NFS %s:%s -> %s: %v", nfsServer, nfsPort, stagingPath, err)
+			}
+		}
+		d.mu.Lock()
+		d.staged[volID] = stagedRecord{
+			DevicePath: nfsServer + ":/",
+			TargetPath: stagingPath,
+			Pool:       poolName,
+			FSType:     "nfs",
+			IsBlock:    false,
+			IsRWX:      true,
+		}
+		d.mu.Unlock()
+		return &csipb.NodeStageVolumeResponse{}, nil
+	}
+
+	att, err := eng.AttachVolume(ctx, volID, sizeBytes, remoteHost, remotePort)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "attach ublk device for %s: %v", volID, err)
 	}
@@ -134,8 +176,10 @@ func (d *Driver) NodeStageVolume(ctx context.Context, req *csipb.NodeStageVolume
 	d.staged[volID] = stagedRecord{
 		DevicePath: att.DevicePath,
 		TargetPath: stagingPath,
+		Pool:       poolName,
 		FSType:     fsType,
 		IsBlock:    isBlock,
+		IsRWX:      false,
 	}
 	d.mu.Unlock()
 	return &csipb.NodeStageVolumeResponse{}, nil
@@ -150,15 +194,22 @@ func (d *Driver) NodeUnstageVolume(ctx context.Context, req *csipb.NodeUnstageVo
 		return nil, status.Error(codes.InvalidArgument, "volume_id and staging_target_path are required")
 	}
 
+	d.mu.RLock()
+	st, hasStaged := d.staged[volID]
+	d.mu.RUnlock()
+
 	if !d.cfg.SimulateMount {
 		if isMountPoint(stagingPath) {
 			if err := unmountPath(stagingPath); err != nil {
 				return nil, status.Errorf(codes.Internal, "unmount staging %s: %v", stagingPath, err)
 			}
 		}
-		if d.engine != nil {
-			if err := d.engine.DetachVolume(ctx, volID); err != nil {
-				return nil, status.Errorf(codes.Internal, "detach ublk volume %s: %v", volID, err)
+		if !hasStaged || !st.IsRWX {
+			eng := d.localPoolClient(st.Pool)
+			if eng != nil {
+				if err := eng.DetachVolume(ctx, volID); err != nil {
+					return nil, status.Errorf(codes.Internal, "detach ublk volume %s: %v", volID, err)
+				}
 			}
 		}
 	}
@@ -373,6 +424,15 @@ func mountDevice(source, target, fsType string, opts []string) error {
 func unmountPath(target string) error {
 	if out, err := exec.Command("umount", target).CombinedOutput(); err != nil {
 		return fmt.Errorf("umount %s: %v (%s)", target, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func mountNFS(server, port, target string) error {
+	source := fmt.Sprintf("%s:/", server)
+	opts := fmt.Sprintf("vers=3,proto=tcp,nolock,port=%s,mountport=%s,addr=%s,hard,timeo=60,retrans=3", port, port, server)
+	if err := syscall.Mount(source, target, "nfs", 0, opts); err != nil {
+		return fmt.Errorf("syscall.Mount nfs %s (%s): %w", source, opts, err)
 	}
 	return nil
 }

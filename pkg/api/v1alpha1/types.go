@@ -40,12 +40,20 @@ var (
 	}
 )
 
+type IchorNodePool struct {
+	Name        string `json:"name"`
+	PoolPath    string `json:"poolPath"`
+	PoolMode    string `json:"poolMode"`
+	ReplAddress string `json:"replAddress"`
+}
+
 type IchorNodeSpec struct {
-	NodeName     string `json:"nodeName"`
-	PoolPath     string `json:"poolPath"`
-	PoolMode     string `json:"poolMode"`
-	AgentAddress string `json:"agentAddress"`
-	ReplAddress  string `json:"replAddress"`
+	NodeName     string          `json:"nodeName"`
+	PoolPath     string          `json:"poolPath"`
+	PoolMode     string          `json:"poolMode"`
+	AgentAddress string          `json:"agentAddress"`
+	ReplAddress  string          `json:"replAddress"`
+	Pools        []IchorNodePool `json:"pools,omitempty"`
 }
 
 type IchorNodeStatus struct {
@@ -57,10 +65,15 @@ type IchorNodeStatus struct {
 
 type IchorVolumeSpec struct {
 	VolumeID     string   `json:"volumeId"`
+	Pool         string   `json:"pool,omitempty"`
 	SizeBytes    uint64   `json:"sizeBytes"`
 	ReplMode     string   `json:"replMode"`
 	Replicas     int      `json:"replicas"`
 	Compression  bool     `json:"compression"`
+	Encrypted    bool     `json:"encrypted,omitempty"`
+	AccessMode   string   `json:"accessMode,omitempty"`
+	QuorumPolicy string   `json:"quorumPolicy,omitempty"`
+	ShareService string   `json:"shareService,omitempty"`
 	PrimaryNode  string   `json:"primaryNode"`
 	ReplicaNodes []string `json:"replicaNodes,omitempty"`
 	Epoch        uint64   `json:"epoch"`
@@ -70,6 +83,7 @@ type IchorVolumeStatus struct {
 	Phase           string   `json:"phase"`
 	AttachedNode    string   `json:"attachedNode,omitempty"`
 	HealthyReplicas []string `json:"healthyReplicas,omitempty"`
+	Degraded        bool     `json:"degraded,omitempty"`
 	Message         string   `json:"message,omitempty"`
 }
 

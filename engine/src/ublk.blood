@@ -15,7 +15,7 @@ pub const UBLK_STATE_DEAD: i32 = 0
 pub const UBLK_STATE_LIVE: i32 = 1
 pub const UBLK_STATE_QUIESCED: i32 = 2
 
-pub const DEFAULT_UBLK_QUEUE_DEPTH: u16 = 32u16
+pub const DEFAULT_UBLK_QUEUE_DEPTH: u16 = 64u16
 pub const DEFAULT_UBLK_MAX_IO_BYTES: u32 = 262144u32
 
 @derive(Copy, Eq)

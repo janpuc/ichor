@@ -27,50 +27,58 @@ priv fn make_pseudo_random(len: u64, seed: u64) -> Vec<u8> {
 }
 
 test "checksum and zero block detection" {
-    let zeros: [u8; 4096] = [0; 4096]
-    assert is_all_zero(zeros)
-    let nonzero = make_pattern(4096u64, 7u8)
-    assert !is_all_zero(nonzero.view_of())
+    provide { IchorSys } {
+        let zeros: [u8; 4096] = [0; 4096]
+        assert is_all_zero(zeros)
+        let nonzero = make_pattern(4096u64, 7u8)
+        assert !is_all_zero(nonzero.view_of())
 
-    let h1 = data_xxh64(nonzero.view_of())
-    let c1 = frame_crc32c(nonzero.view_of())
-    nonzero[2048u64] = nonzero[2048u64] ^ 1u8
-    let h2 = data_xxh64(nonzero.view_of())
-    let c2 = frame_crc32c(nonzero.view_of())
-    assert h1 != h2
-    assert c1 != c2
+        let h1 = data_xxh64(nonzero.view_of())
+        let c1 = frame_crc32c(nonzero.view_of())
+        // Verify bit-for-bit parity between native SSE4.2/C fast path and Blood std.hash
+        assert h1 == std.hash.xxh64(nonzero.view_of(), XXH_SEED)
+        assert c1 == std.hash.crc32c(nonzero.view_of())
+        let part_a = nonzero.view_of()[0u64..137u64]
+        let part_b = nonzero.view_of()[137u64..4096u64]
+        assert frame_crc32c_from(frame_crc32c(part_a), part_b) == c1
+
+        nonzero[2048u64] = nonzero[2048u64] ^ 1u8
+        let h2 = data_xxh64(nonzero.view_of())
+        let c2 = frame_crc32c(nonzero.view_of())
+        assert h1 != h2
+        assert c1 != c2
+    }
 }
 
 test "inline zstd compression roundtrip and incompressible bypass" {
-    let scratch = CodecScratch.new()
+    provide { IchorSys } {
+        let scratch = CodecScratch.new()
 
-    // 1. All-zero block collapses to CODEC_ZERO with 0 stored bytes
-    let zeros: Vec<u8> = Vec.with_capacity<u8>(65536u64)
-    for _ in 0u64..65536u64 {
-        zeros.push(0u8)
+        // 1. All-zero block collapses to CODEC_ZERO with 0 stored bytes
+        let zeros = make_zero_vec(65536u64)
+        let cz = compress_extent(zeros.view_of(), true, mut scratch)
+        assert cz.codec == CODEC_ZERO
+        assert cz.payload.len() == 0u64
+        let dz = decompress_extent(cz.codec, cz.payload.view_of(), 65536u64, mut scratch)?
+        assert is_all_zero(dz.view_of())
+
+        // 2. Structured block compresses well with zstd (>10x savings)
+        let pat = make_pattern(65536u64, 3u8)
+        let cp = compress_extent(pat.view_of(), true, mut scratch)
+        assert cp.codec == CODEC_ZSTD
+        assert cp.payload.len() < 4096u64
+        let dp = decompress_extent(cp.codec, cp.payload.view_of(), 65536u64, mut scratch)?
+        assert dp.len() == 65536u64
+        assert data_xxh64(dp.view_of()) == data_xxh64(pat.view_of())
+
+        // 3. Pseudo-random incompressible data automatically skips compression
+        let rnd = make_pseudo_random(65536u64, 12345u64)
+        let cr = compress_extent(rnd.view_of(), true, mut scratch)
+        assert cr.codec == CODEC_RAW
+        assert cr.payload.len() == 65536u64
+        let dr = decompress_extent(cr.codec, cr.payload.view_of(), 65536u64, mut scratch)?
+        assert data_xxh64(dr.view_of()) == data_xxh64(rnd.view_of())
     }
-    let cz = compress_extent(zeros.view_of(), true, mut scratch)
-    assert cz.codec == CODEC_ZERO
-    assert cz.payload.len() == 0u64
-    let dz = decompress_extent(cz.codec, cz.payload.view_of(), 65536u64, mut scratch)?
-    assert is_all_zero(dz.view_of())
-
-    // 2. Structured block compresses well with zstd (>10x savings)
-    let pat = make_pattern(65536u64, 3u8)
-    let cp = compress_extent(pat.view_of(), true, mut scratch)
-    assert cp.codec == CODEC_ZSTD
-    assert cp.payload.len() < 4096u64
-    let dp = decompress_extent(cp.codec, cp.payload.view_of(), 65536u64, mut scratch)?
-    assert dp.len() == 65536u64
-    assert data_xxh64(dp.view_of()) == data_xxh64(pat.view_of())
-
-    // 3. Pseudo-random incompressible data automatically skips compression
-    let rnd = make_pseudo_random(65536u64, 12345u64)
-    let cr = compress_extent(rnd.view_of(), true, mut scratch)
-    assert cr.codec == CODEC_RAW
-    assert cr.payload.len() == 65536u64
-    let dr = decompress_extent(cr.codec, cr.payload.view_of(), 65536u64, mut scratch)?
-    assert data_xxh64(dr.view_of()) == data_xxh64(rnd.view_of())
 }
 
 test "extent store read write rmw snapshots clones discard gc and bitrot" {
@@ -258,7 +266,7 @@ test "raw block pool wraparound compaction preserves early live extents with zer
         fd_truncate(fd, 4194304u64)?
         fd_close(fd)
 
-        let store = PoolStore.open_block(img, DEFAULT_EXTENT_SIZE, 262144u64)?
+        let store = PoolStore.open_block(img, 65536u32, 262144u64)?
         store.create_volume("anchor", 524288u64, REPL_LOCAL, false)?
         store.create_volume("churn", 524288u64, REPL_LOCAL, false)?
 
@@ -306,5 +314,39 @@ test "raw block pool wraparound compaction preserves early live extents with zer
         reopened.read_range("anchor", 131072u64, mut buf.view_of_mut())?
         assert data_xxh64(buf.view_of()) == data_xxh64(anchor2.view_of())
         reopened.close()
+    }
+}
+
+test "chacha20-poly1305 encryption at rest roundtrip reopen and tamper rejection" {
+    provide { std.sys.Host, IchorSys } {
+        let tmp = std.r#test.TempDir.with_prefix("ichor-enc-")?
+        let root = tmp.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let store = PoolStore.open_dir(root, DEFAULT_EXTENT_SIZE, 262144u64)?
+        store.set_cluster_key("super-secret-homelab-cluster-key-2026")
+        store.create_volume_ext("vault", 262144u64, REPL_LOCAL, true, true)?
+
+        let secret = make_pattern(32768u64, 91u8)
+        store.write_range("vault", 0u64, secret.view_of(), true)?
+        let scrub = store.scrub_all()
+        assert scrub.errors_found == 0u64
+        store.close()
+
+        // Reopen with the right key succeeds and returns exact plaintext
+        let store_ok = PoolStore.open_dir(root, DEFAULT_EXTENT_SIZE, 262144u64)?
+        store_ok.set_cluster_key("super-secret-homelab-cluster-key-2026")
+        let out = make_zero_vec(32768u64)
+        store_ok.read_range("vault", 0u64, mut out.view_of_mut())?
+        assert data_xxh64(out.view_of()) == data_xxh64(secret.view_of())
+        store_ok.close()
+
+        // Reopen with wrong key must fail Poly1305 authentication
+        let store_bad = PoolStore.open_dir(root, DEFAULT_EXTENT_SIZE, 262144u64)?
+        store_bad.set_cluster_key("wrong-key-must-fail-auth")
+        let bad_res = try store_bad.read_range("vault", 0u64, mut out.view_of_mut())
+        assert bad_res.is_err()
+        assert store_bad.checksum_errors >= 1u64
+        store_bad.close()
     }
 }

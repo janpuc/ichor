@@ -219,13 +219,18 @@ pub fn WalLog.close(w: WalLog) needs { IchorSys } {
 
 // Payload codecs for individual WAL operations
 
-pub fn encode_wal_create_vol(vol_id: str, size_bytes: u64, repl_mode: u8, compression: bool) -> Vec<u8> {
+pub fn encode_wal_create_vol_ext(vol_id: str, size_bytes: u64, repl_mode: u8, compression: bool, encrypted: bool) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     push_len_str(mut b, vol_id)
     b.push_u64_le(size_bytes)
     b.push_byte(repl_mode)
     b.push_byte(if compression { 1u8 } else { 0u8 })
+    b.push_byte(if encrypted { 1u8 } else { 0u8 })
     b.into_vec()
+}
+
+pub fn encode_wal_create_vol(vol_id: str, size_bytes: u64, repl_mode: u8, compression: bool) -> Vec<u8> {
+    encode_wal_create_vol_ext(vol_id, size_bytes, repl_mode, compression, false)
 }
 
 pub fn encode_wal_delete_vol(vol_id: str) -> Vec<u8> {

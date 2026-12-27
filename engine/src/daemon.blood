@@ -49,6 +49,9 @@ pub struct EngineDaemon {
     pub vol_peers: Map<str, Vec<PeerEndpoint>>
     pub peer_conns: Map<str, ReplClient>
     pub ensured_vols: Map<str, bool>
+    pub dirty_peers: Map<str, bool>
+    pub degraded_vols: Map<str, bool>
+    pub cluster_key: Vec<u8>
     pub async_queue: Vec<AsyncPendingExtent>
     pub ublk_recoveries: u64
     pub last_async_flush_ns: u64
@@ -92,6 +95,9 @@ pub fn EngineDaemon.open(
         vol_peers: Map.new<str, Vec<PeerEndpoint>>(),
         peer_conns: Map.new<str, ReplClient>(),
         ensured_vols: Map.new<str, bool>(),
+        dirty_peers: Map.new<str, bool>(),
+        degraded_vols: Map.new<str, bool>(),
+        cluster_key: [],
         async_queue: [],
         ublk_recoveries: 0u64,
         last_async_flush_ns: monotonic_ns(),
@@ -174,12 +180,38 @@ priv fn peer_key(host: str, port: u16) -> str {
     "${host}:${port}"
 }
 
+/// Configures the 32-byte cluster encryption key (derived via SHA-256 if not 32 bytes)
+/// for both ChaCha20-Poly1305 replication in transit and optional encryption at rest.
+pub fn EngineDaemon.set_cluster_key(mut d: EngineDaemon, key: [u8]) needs { IchorSys } {
+    if key.len() == 0u64 {
+        d.cluster_key = []
+        d.store.set_cluster_key(key)
+    } else if key.len() == 32u64 {
+        d.cluster_key = copy_slice_vec(key)
+        d.store.set_cluster_key(key)
+    } else {
+        let derived = crypto_sha256(key)
+        d.store.set_cluster_key(derived.view_of())
+        d.cluster_key = move derived
+    }
+}
+
+priv fn dirty_peer_key(vol_id: str, host: str, port: u16) -> str {
+    "${vol_id}\t${host}:${port}"
+}
+
+priv fn EngineDaemon.mark_peer_dirty(mut d: EngineDaemon, vol_id: str, host: str, port: u16) {
+    let k = dirty_peer_key(vol_id, host, port)
+    d.dirty_peers.insert(k, true)
+    d.repl_metrics.dirty_extents = d.dirty_peers.len()
+}
+
 priv fn EngineDaemon.take_or_connect_peer(mut d: EngineDaemon, host: str, port: u16) -> ReplClient needs { IchorSys } fails { EngineError } {
     let key = peer_key(host, port)
     if d.peer_conns.remove(key) is .Some(c) {
         return c
     }
-    ReplClient.connect(host, port, 5000)?
+    ReplClient.connect_keyed(host, port, 5000, d.cluster_key.view_of())?
 }
 
 priv fn EngineDaemon.return_peer(mut d: EngineDaemon, move c: ReplClient) {
@@ -237,10 +269,18 @@ pub fn EngineDaemon.write_volume(
 
     if repl_mode == REPL_SYNC {
         let peers = d.get_peers_cloned(vol_id)
+        let total_nodes = 1u64 + peers.len()
+        let quorum_needed: u64 = if d.degraded_vols.contains(vol_id) {
+            1u64
+        } else {
+            (total_nodes / 2u64) + 1u64
+        }
+        let acks: u64 = 1u64
+        let last_err = EngineError { code: "repl", message: "sync peer quorum not met" }
+
         for peer in peers {
             let sent_ok = false
             let attempt: u64 = 0u64
-            let last_err = EngineError { code: "repl", message: "sync peer send failed" }
             while !sent_ok && attempt < 2u64 {
                 let c_res = try d.take_or_connect_peer(peer.host, peer.port)
                 match c_res {
@@ -293,12 +333,17 @@ pub fn EngineDaemon.write_volume(
                     }
                 }
             }
-            if !sent_ok {
+            if sent_ok {
+                acks = acks + 1u64
+            } else {
                 d.repl_metrics.errors = d.repl_metrics.errors + 1u64
-                fail last_err
+                d.mark_peer_dirty(vol_id, peer.host, peer.port)
             }
-            d.repl_metrics.sync_writes = d.repl_metrics.sync_writes + 1u64
         }
+        if acks < quorum_needed {
+            fail last_err
+        }
+        d.repl_metrics.sync_writes = d.repl_metrics.sync_writes + 1u64
     } else if repl_mode == REPL_ASYNC {
         let now = monotonic_ns()
         let lba = first_lba
@@ -464,11 +509,13 @@ pub fn EngineDaemon.flush_async_queue(mut d: EngineDaemon, force_flush_barrier: 
                         .Err(_) => {
                             client.close()
                             d.repl_metrics.errors = d.repl_metrics.errors + 1u64
+                            d.mark_peer_dirty(vid, peer.host, peer.port)
                         }
                     }
                 }
                 .Err(_) => {
                     d.repl_metrics.errors = d.repl_metrics.errors + 1u64
+                    d.mark_peer_dirty(vid, peer.host, peer.port)
                 }
             }
         }
@@ -480,13 +527,65 @@ pub fn EngineDaemon.flush_async_queue(mut d: EngineDaemon, force_flush_barrier: 
     total_sent
 }
 
-/// Drains up to 64 ready ublk I/O requests on a single ready volume without sleeping.
-pub fn EngineDaemon.drain_ublk_volume(mut d: EngineDaemon, vid: str) -> u64 needs { IchorSys } {
+/// Automatically delta-resyncs any peer replicas that missed writes while offline.
+pub fn EngineDaemon.reconcile_dirty_peers(mut d: EngineDaemon) -> u64 needs { IchorSys } {
+    if d.dirty_peers.is_empty() {
+        return 0u64
+    }
+    let keys: Vec<str> = []
+    for k in d.dirty_peers.keys_view() {
+        keys.push(k.clone())
+    }
+    let rebuilt_extents: u64 = 0u64
+    for k in keys {
+        let parts = k.split("\t")
+        if parts.len() != 2u64 {
+            let _ = d.dirty_peers.remove(k)
+            continue
+        }
+        let vid = parts[0u64].clone()
+        let hp = parts[1u64].split(":")
+        if hp.len() != 2u64 || !d.store.volumes.contains(vid) {
+            let _ = d.dirty_peers.remove(k)
+            continue
+        }
+        let host = hp[0u64].clone()
+        let port = (std.num.parse_u64(hp[1u64]) catch { _ => 7420u64 }).to_u16()
+        let conn_res = try d.take_or_connect_peer(host, port)
+        match conn_res {
+            .Ok(c) => {
+                let client = c
+                let sync_res = try delta_resync_peer(mut d.store, mut client, vid)
+                match sync_res {
+                    .Ok(pair) => {
+                        d.return_peer(move client)
+                        let _ = d.dirty_peers.remove(k)
+                        rebuilt_extents = rebuilt_extents + pair.0
+                        d.repl_metrics.bytes_sent = d.repl_metrics.bytes_sent + pair.1
+                        d.repl_metrics.extents_replicated = d.repl_metrics.extents_replicated + pair.0
+                        d.repl_metrics.rebuilds_total = d.repl_metrics.rebuilds_total + 1u64
+                    }
+                    .Err(_) => {
+                        client.close()
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    d.repl_metrics.dirty_extents = d.dirty_peers.len()
+    rebuilt_extents
+}
+
+/// Drains up to 64 ready ublk I/O requests on a single ready volume without sleeping,
+/// reusing `io_buf` (zero per-I/O heap allocation) and submitting all commits in one syscall.
+pub fn EngineDaemon.drain_ublk_volume(mut d: EngineDaemon, vid: str, mut io_buf: [u8]) -> u64 needs { IchorSys } {
     let (handle, remote_host, remote_port) = match d.ublk_devices.get_view(vid) {
         .Some(dev) => (dev.handle, dev.remote_host.clone(), dev.remote_port),
         .None => return 0u64,
     }
     let handled: u64 = 0u64
+    let queued: u32 = 0u32
     while handled < 64u64 {
         let tag: u16 = 0u16
         let op: u32 = 0u32
@@ -498,9 +597,15 @@ pub fn EngineDaemon.drain_ublk_volume(mut d: EngineDaemon, vid: str) -> u64 need
             break
         }
         let req = UblkRequest { tag: tag, op: op, flags: flags, offset: off, len: len }
-        let res_code: i32 = d.service_ublk_io(vid, handle, remote_host, remote_port, req)
-        let _ = try ublk_commit_raw(handle, tag, res_code)
+        let res_code: i32 = d.service_ublk_io(vid, handle, remote_host, remote_port, req, mut io_buf)
+        let qres = try ublk_commit_queue_raw(handle, tag, res_code)
+        if qres.is_ok() {
+            queued = queued + 1u32
+        }
         handled = handled + 1u64
+    }
+    if queued > 0u32 {
+        let _ = try ublk_submit_commits_raw(handle, queued)
     }
     handled
 }
@@ -508,12 +613,13 @@ pub fn EngineDaemon.drain_ublk_volume(mut d: EngineDaemon, vid: str) -> u64 need
 /// Polls all attached ublk devices non-blockingly and services ready requests.
 pub fn EngineDaemon.poll_ublk_once(mut d: EngineDaemon, _timeout_ms: i32) -> u64 needs { IchorSys } {
     let handled: u64 = 0u64
+    let io_buf = make_zero_vec(DEFAULT_UBLK_MAX_IO_BYTES.to_u64())
     let keys: Vec<str> = []
     for k in d.ublk_devices.keys_view() {
         keys.push(k.clone())
     }
     for vid in keys {
-        handled = handled + d.drain_ublk_volume(vid)
+        handled = handled + d.drain_ublk_volume(vid, mut io_buf.view_of_mut())
     }
     handled
 }
@@ -525,6 +631,7 @@ priv fn EngineDaemon.service_ublk_io(
     remote_host: str,
     remote_port: u16,
     req: UblkRequest,
+    mut io_buf: [u8],
 ) -> i32 needs { IchorSys } {
     let is_remote = !remote_host.is_empty() && remote_port > 0u16
     let len_u64 = req.len.to_u64()
@@ -532,15 +639,15 @@ priv fn EngineDaemon.service_ublk_io(
     if req.op == UBLK_OP_READ {
         let res = try {
             if is_remote {
-                let c = ReplClient.connect(remote_host, remote_port, 5000)?
+                let c = ReplClient.connect_keyed(remote_host, remote_port, 5000, d.cluster_key.view_of())?
                 defer { c.close() }
                 let data = c.remote_read(vol_id, req.offset, req.len)?
                 ublk_write_buf_raw(handle, req.tag, data.view_of())?
+            } else if len_u64 <= io_buf.len() {
+                d.read_volume(vol_id, req.offset, mut io_buf[0u64..len_u64])?
+                ublk_write_buf_raw(handle, req.tag, io_buf[0u64..len_u64])?
             } else {
-                let buf: Vec<u8> = Vec.with_capacity<u8>(len_u64)
-                for _ in 0u64..len_u64 {
-                    buf.push(0u8)
-                }
+                let buf = make_zero_vec(len_u64)
                 d.read_volume(vol_id, req.offset, mut buf.view_of_mut())?
                 ublk_write_buf_raw(handle, req.tag, buf.view_of())?
             }
@@ -553,17 +660,25 @@ priv fn EngineDaemon.service_ublk_io(
 
     if req.op == UBLK_OP_WRITE {
         let res = try {
-            let buf: Vec<u8> = Vec.with_capacity<u8>(len_u64)
-            for _ in 0u64..len_u64 {
-                buf.push(0u8)
-            }
-            ublk_read_buf_raw(handle, req.tag, mut buf.view_of_mut())?
-            if is_remote {
-                let c = ReplClient.connect(remote_host, remote_port, 5000)?
-                defer { c.close() }
-                c.remote_write(vol_id, req.offset, 0u64, buf.view_of(), req.is_fua())?
+            if len_u64 <= io_buf.len() {
+                ublk_read_buf_raw(handle, req.tag, mut io_buf[0u64..len_u64])?
+                if is_remote {
+                    let c = ReplClient.connect_keyed(remote_host, remote_port, 5000, d.cluster_key.view_of())?
+                    defer { c.close() }
+                    c.remote_write(vol_id, req.offset, 0u64, io_buf[0u64..len_u64], req.is_fua())?
+                } else {
+                    d.write_volume(vol_id, req.offset, io_buf[0u64..len_u64], req.is_fua())?
+                }
             } else {
-                d.write_volume(vol_id, req.offset, buf.view_of(), req.is_fua())?
+                let buf = make_zero_vec(len_u64)
+                ublk_read_buf_raw(handle, req.tag, mut buf.view_of_mut())?
+                if is_remote {
+                    let c = ReplClient.connect_keyed(remote_host, remote_port, 5000, d.cluster_key.view_of())?
+                    defer { c.close() }
+                    c.remote_write(vol_id, req.offset, 0u64, buf.view_of(), req.is_fua())?
+                } else {
+                    d.write_volume(vol_id, req.offset, buf.view_of(), req.is_fua())?
+                }
             }
         }
         return match res {
@@ -575,7 +690,7 @@ priv fn EngineDaemon.service_ublk_io(
     if req.op == UBLK_OP_FLUSH {
         let res = try {
             if is_remote {
-                let c = ReplClient.connect(remote_host, remote_port, 5000)?
+                let c = ReplClient.connect_keyed(remote_host, remote_port, 5000, d.cluster_key.view_of())?
                 defer { c.close() }
                 c.flush_volume(vol_id, 0u64)?
             } else {
@@ -591,7 +706,7 @@ priv fn EngineDaemon.service_ublk_io(
     if req.op == UBLK_OP_DISCARD || req.op == UBLK_OP_WRITE_ZEROES {
         let res = try {
             if is_remote {
-                let c = ReplClient.connect(remote_host, remote_port, 5000)?
+                let c = ReplClient.connect_keyed(remote_host, remote_port, 5000, d.cluster_key.view_of())?
                 defer { c.close() }
                 let zeros: Vec<u8> = Vec.with_capacity<u8>(len_u64)
                 for _ in 0u64..len_u64 {
@@ -685,6 +800,12 @@ pub fn EngineDaemon.render_prometheus_metrics(d: EngineDaemon) -> str needs { Ic
     out.push_str("# HELP ichor_replication_fenced_total Stale epoch writes rejected by fencing\n")
     out.push_str("# TYPE ichor_replication_fenced_total counter\n")
     out.push_str("ichor_replication_fenced_total{node=\"${node}\"} ${d.repl_metrics.fenced_rejections}\n")
+    out.push_str("# HELP ichor_replication_dirty_peers Peer replicas awaiting automatic delta rebuild\n")
+    out.push_str("# TYPE ichor_replication_dirty_peers gauge\n")
+    out.push_str("ichor_replication_dirty_peers{node=\"${node}\"} ${d.repl_metrics.dirty_extents}\n")
+    out.push_str("# HELP ichor_replication_rebuilds_total Completed automatic delta replica rebuilds\n")
+    out.push_str("# TYPE ichor_replication_rebuilds_total counter\n")
+    out.push_str("ichor_replication_rebuilds_total{node=\"${node}\"} ${d.repl_metrics.rebuilds_total}\n")
     out.push_str("# HELP ichor_ublk_active_devices Currently attached ublk block devices\n")
     out.push_str("# TYPE ichor_ublk_active_devices gauge\n")
     out.push_str("ichor_ublk_active_devices{node=\"${node}\"} ${d.ublk_devices.len()}\n")
@@ -810,9 +931,10 @@ pub fn EngineDaemon.handle_ipc_request(mut d: EngineDaemon, line: str) -> str ne
         let sz = json_u64_field(cur, "size_bytes", 0u64)
         let mode = parse_repl_mode(json_str_field(cur, "repl_mode", "local"))
         let comp = json_bool_field(cur, "compression", true)
-        let res = try d.store.create_volume(vol_id, sz, mode, comp)
+        let enc = json_bool_field(cur, "encrypted", false)
+        let res = try d.store.create_volume_ext(vol_id, sz, mode, comp, enc)
         return match res {
-            .Ok(_) => ok_json("{\"volume_id\":\"${json_escape(vol_id)}\",\"size_bytes\":${sz}}"),
+            .Ok(_) => ok_json("{\"volume_id\":\"${json_escape(vol_id)}\",\"size_bytes\":${sz},\"encrypted\":${enc}}"),
             .Err(err) => err_json(err.code, err.message),
         }
     }
@@ -881,6 +1003,42 @@ pub fn EngineDaemon.handle_ipc_request(mut d: EngineDaemon, line: str) -> str ne
         }
     }
 
+    if op == "set_degraded" {
+        let vol_id = json_str_field(cur, "volume_id", "")
+        let degraded = json_bool_field(cur, "degraded", false)
+        if degraded {
+            d.degraded_vols.insert(vol_id.clone(), true)
+        } else {
+            let _ = d.degraded_vols.remove(vol_id)
+        }
+        return ok_json("{\"volume_id\":\"${json_escape(vol_id)}\",\"degraded\":${degraded}}")
+    }
+
+    if op == "resync_peer" {
+        let vol_id = json_str_field(cur, "volume_id", "")
+        let peer_addr = json_str_field(cur, "peer", "")
+        let hp = peer_addr.trim().split(":")
+        if hp.len() != 2u64 {
+            return err_json("invalid", "peer must be host:port")
+        }
+        let host = hp[0u64].clone()
+        let port = (std.num.parse_u64(hp[1u64]) catch { _ => 7420u64 }).to_u16()
+        let res = try {
+            let c = ReplClient.connect_keyed(host, port, 10000, d.cluster_key.view_of())?
+            defer { c.close() }
+            delta_resync_peer(mut d.store, mut c, vol_id)?
+        }
+        return match res {
+            .Ok(pair) => {
+                let _ = d.dirty_peers.remove(dirty_peer_key(vol_id, host, port))
+                d.repl_metrics.dirty_extents = d.dirty_peers.len()
+                d.repl_metrics.rebuilds_total = d.repl_metrics.rebuilds_total + 1u64
+                ok_json("{\"extents_rebuilt\":${pair.0},\"bytes_sent\":${pair.1}}")
+            }
+            .Err(err) => err_json(err.code, err.message),
+        }
+    }
+
     if op == "hydrate_volume" {
         let vol_id = json_str_field(cur, "volume_id", "")
         let host = json_str_field(cur, "remote_host", "")
@@ -888,7 +1046,7 @@ pub fn EngineDaemon.handle_ipc_request(mut d: EngineDaemon, line: str) -> str ne
         let sz = json_u64_field(cur, "size_bytes", 0u64)
         let comp = json_bool_field(cur, "compression", true)
         let res = try {
-            let c = ReplClient.connect(host, port, 10000)?
+            let c = ReplClient.connect_keyed(host, port, 10000, d.cluster_key.view_of())?
             defer { c.close() }
             hydrate_volume_from_peer(mut d.store, mut c, vol_id, sz, comp)?
         }

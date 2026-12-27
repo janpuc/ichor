@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -16,6 +17,7 @@ import (
 func main() {
 	sock := flag.String("sock", "/var/run/ichor/engine.sock", "Local ichor-engine Unix socket path")
 	agent := flag.String("agent", "", "Remote ichor node agent HTTP URL (for example http://10.42.0.5:7421)")
+	pool := flag.String("pool", "", "Target named storage pool on multi-pool nodes (for example fast, slow)")
 	asJSON := flag.Bool("json", false, "Output raw JSON")
 	flag.Parse()
 
@@ -27,7 +29,7 @@ func main() {
 
 	var cli *engineclient.Client
 	if *agent != "" {
-		cli = engineclient.NewHTTP(*agent)
+		cli = engineclient.NewHTTP(*agent).ForPool(*pool)
 	} else {
 		cli = engineclient.NewUnix(*sock)
 	}
@@ -40,28 +42,36 @@ func main() {
 
 	switch cmd {
 	case "pools", "pool":
-		info, err := cli.PoolInfo(ctx)
+		poolsMap, err := cli.ListPools(ctx)
 		must(err)
 		if *asJSON {
-			printJSON(info)
+			printJSON(poolsMap)
 			return
 		}
-		ratio := 1.0
-		if info.PhysicalBytes > 0 {
-			ratio = float64(info.LogicalBytes) / float64(info.PhysicalBytes)
+		names := make([]string, 0, len(poolsMap))
+		for k := range poolsMap {
+			names = append(names, k)
 		}
-		mode := "dir"
-		if info.PoolMode == 1 {
-			mode = "block"
-		}
+		sort.Strings(names)
 		tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(tw, "NODE\tMODE\tCAPACITY\tAVAILABLE\tLOGICAL\tPHYSICAL\tRATIO\tVOLS\tSNAPS\tUBLK\tRECOVERIES\tCKSUM_ERR")
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%.2fx\t%d\t%d\t%d\t%d\t%d\n",
-			info.Node, mode,
-			humanBytes(info.CapacityBytes), humanBytes(info.AvailableBytes),
-			humanBytes(info.LogicalBytes), humanBytes(info.PhysicalBytes),
-			ratio, info.VolumeCount, info.SnapshotCount,
-			info.UblkActive, info.UblkRecoveries, info.ChecksumErrors)
+		fmt.Fprintln(tw, "NODE\tPOOL\tMODE\tEXTENT\tCAPACITY\tAVAILABLE\tLOGICAL\tPHYSICAL\tRATIO\tVOLS\tSNAPS\tUBLK\tRECOVERIES\tCKSUM_ERR")
+		for _, name := range names {
+			info := poolsMap[name]
+			ratio := 1.0
+			if info.PhysicalBytes > 0 {
+				ratio = float64(info.LogicalBytes) / float64(info.PhysicalBytes)
+			}
+			mode := "dir"
+			if info.PoolMode == 1 {
+				mode = "block"
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%.2fx\t%d\t%d\t%d\t%d\t%d\n",
+				info.Node, name, mode, humanBytes(info.ExtentSize),
+				humanBytes(info.CapacityBytes), humanBytes(info.AvailableBytes),
+				humanBytes(info.LogicalBytes), humanBytes(info.PhysicalBytes),
+				ratio, info.VolumeCount, info.SnapshotCount,
+				info.UblkActive, info.UblkRecoveries, info.ChecksumErrors)
+		}
 		_ = tw.Flush()
 
 	case "volumes", "vol":
@@ -154,13 +164,28 @@ func main() {
 		must(err)
 		fmt.Printf("drained %d pending async extents for %s\n", n, sub[0])
 
+	case "resync":
+		if len(sub) < 2 {
+			fmt.Fprintln(os.Stderr, "usage: ichorctl resync <volume-id> <peer-host:port>")
+			os.Exit(2)
+		}
+		rep, err := cli.ResyncPeer(ctx, sub[0], sub[1])
+		must(err)
+		if *asJSON {
+			printJSON(rep)
+			return
+		}
+		fmt.Printf("delta resync complete: volume=%s peer=%s extents=%d bytes=%s\n",
+			sub[0], sub[1], rep.ExtentsRebuilt, humanBytes(rep.BytesSent))
+
 	case "failover":
 		fs := flag.NewFlagSet("failover", flag.ExitOnError)
 		epoch := fs.Uint64("epoch", 0, "New monotonic fencing epoch (must exceed current epoch)")
 		peers := fs.String("peers", "", "Comma-separated replica peer endpoints host:port")
+		degraded := fs.Bool("degraded", false, "Allow surviving primary to accept sync writes while peer is offline")
 		_ = fs.Parse(sub)
 		if fs.NArg() < 1 || *epoch == 0 {
-			fmt.Fprintln(os.Stderr, "usage: ichorctl failover --epoch <N> [--peers host:port] <volume-id>")
+			fmt.Fprintln(os.Stderr, "usage: ichorctl failover --epoch <N> [--peers host:port] [--degraded] <volume-id>")
 			os.Exit(2)
 		}
 		volID := fs.Arg(0)
@@ -170,7 +195,10 @@ func main() {
 			peerList = strings.Split(*peers, ",")
 		}
 		must(cli.SetPeers(ctx, volID, peerList))
-		fmt.Printf("failover complete: volume=%s epoch=%d peers=%v\n", volID, *epoch, peerList)
+		if *degraded {
+			must(cli.SetDegraded(ctx, volID, true))
+		}
+		fmt.Printf("failover complete: volume=%s epoch=%d peers=%v degraded=%v\n", volID, *epoch, peerList, *degraded)
 
 	default:
 		usage()
@@ -179,8 +207,8 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: ichorctl [--sock PATH | --agent URL] [--json] <command>")
-	fmt.Fprintln(os.Stderr, "commands: pools, volumes, snapshots, scrub, gc, lag, drain, failover")
+	fmt.Fprintln(os.Stderr, "usage: ichorctl [--sock PATH | --agent URL] [--pool NAME] [--json] <command>")
+	fmt.Fprintln(os.Stderr, "commands: pools, volumes, snapshots, scrub, gc, lag, drain, resync, failover")
 }
 
 func must(err error) {

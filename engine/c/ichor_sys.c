@@ -149,6 +149,14 @@ int32_t ichor_fd_pread_all(int32_t fd, uint64_t offset, uint8_t *buf, size_t len
     return 0;
 }
 
+int32_t ichor_fd_pread_n(int32_t fd, uint64_t offset, uint8_t *buf, size_t cap, uint64_t want, uint64_t *out_read) {
+    if (want > cap) {
+        set_err("pread_n exceeds buffer capacity", EINVAL);
+        return -1;
+    }
+    return ichor_fd_pread_all(fd, offset, buf, (size_t)want, out_read);
+}
+
 int32_t ichor_fd_pwrite_all(int32_t fd, uint64_t offset, const uint8_t *buf, size_t len) {
     size_t done = 0;
     while (done < len) {

@@ -54,6 +54,7 @@ spec:
             - --endpoint=unix:///csi/csi.sock
             - --metrics-addr=:{{ .Values.controller.metricsPort }}
             - --namespace={{ .Release.Namespace }}
+            - --share-image={{ include "ichor.image" . }}
           env:
             {{- range $k, $v := .Values.controller.env }}
             - name: {{ $k }}

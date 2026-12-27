@@ -1,3 +1,5 @@
+{{- $root := . -}}
+{{- $secretName := default (printf "%s-cluster-key" (include "ichor.fullname" .)) .Values.encryption.existingSecret -}}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -39,6 +41,76 @@ spec:
       {{- end }}
       terminationGracePeriodSeconds: 15
       containers:
+        {{- if gt (len .Values.node.pools) 0 }}
+        {{- range $p := .Values.node.pools }}
+        - name: ichor-engine-{{ $p.name }}
+          image: {{ include "ichor.image" $root }}
+          imagePullPolicy: {{ $root.Values.image.pullPolicy }}
+          command:
+            - /usr/local/bin/ichor-engine
+          args:
+            - daemon
+            - --pool
+            - {{ $p.poolPath | quote }}
+            - --pool-mode
+            - {{ default "auto" $p.poolMode | quote }}
+            - --extent-kb
+            - {{ default 16 $p.extentKiB | quote }}
+            - --segment-mb
+            - {{ default 64 $p.segmentMiB | quote }}
+            - --sock
+            - {{ printf "/var/run/ichor/engine-%s.sock" $p.name | quote }}
+            - --repl-addr
+            - {{ printf "0.0.0.0:%d" (int $p.replPort) | quote }}
+            - --metrics-addr
+            - {{ printf "0.0.0.0:%d" (int $p.metricsPort) | quote }}
+            {{- if $root.Values.encryption.enabled }}
+            - --repl-key-file
+            - /etc/ichor/cluster.key
+            {{- end }}
+            - --node-name
+            - $(NODE_NAME)
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          ports:
+            - name: repl-{{ $p.name }}
+              containerPort: {{ $p.replPort }}
+              hostPort: {{ $p.replPort }}
+              protocol: TCP
+            - name: met-{{ $p.name }}
+              containerPort: {{ $p.metricsPort }}
+              protocol: TCP
+          securityContext:
+            privileged: true
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: {{ $p.metricsPort }}
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 10
+            failureThreshold: 6
+          resources:
+            {{- toYaml $root.Values.node.engineResources | nindent 12 }}
+          volumeMounts:
+            {{- if ne (default "auto" $p.poolMode) "block" }}
+            - name: pool-{{ $p.name }}
+              mountPath: {{ $p.poolPath }}
+            {{- end }}
+            - name: ichor-run
+              mountPath: /var/run/ichor
+            - name: host-dev
+              mountPath: /dev
+            {{- if $root.Values.encryption.enabled }}
+            - name: cluster-key
+              mountPath: /etc/ichor
+              readOnly: true
+            {{- end }}
+        {{- end }}
+        {{- else }}
         - name: ichor-engine
           image: {{ include "ichor.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
@@ -50,6 +122,8 @@ spec:
             - {{ .Values.node.poolPath | quote }}
             - --pool-mode
             - {{ .Values.node.poolMode | quote }}
+            - --extent-kb
+            - {{ default 16 .Values.node.extentKiB | quote }}
             - --segment-mb
             - {{ .Values.node.segmentMiB | quote }}
             - --sock
@@ -58,6 +132,10 @@ spec:
             - {{ printf "0.0.0.0:%d" (int .Values.node.replPort) | quote }}
             - --metrics-addr
             - {{ printf "0.0.0.0:%d" (int .Values.node.engineMetricsPort) | quote }}
+            {{- if .Values.encryption.enabled }}
+            - --repl-key-file
+            - /etc/ichor/cluster.key
+            {{- end }}
             - --node-name
             - $(NODE_NAME)
           env:
@@ -92,11 +170,28 @@ spec:
               mountPath: /var/run/ichor
             - name: host-dev
               mountPath: /dev
+            {{- if .Values.encryption.enabled }}
+            - name: cluster-key
+              mountPath: /etc/ichor
+              readOnly: true
+            {{- end }}
+        {{- end }}
       volumes:
+        {{- if gt (len .Values.node.pools) 0 }}
+        {{- range $p := .Values.node.pools }}
+        {{- if ne (default "auto" $p.poolMode) "block" }}
+        - name: pool-{{ $p.name }}
+          hostPath:
+            path: {{ $p.poolPath }}
+            type: DirectoryOrCreate
+        {{- end }}
+        {{- end }}
+        {{- else }}
         - name: pool-dir
           hostPath:
             path: {{ .Values.node.poolPath }}
             type: DirectoryOrCreate
+        {{- end }}
         - name: ichor-run
           hostPath:
             path: /var/run/ichor
@@ -105,3 +200,9 @@ spec:
           hostPath:
             path: /dev
             type: Directory
+        {{- if .Values.encryption.enabled }}
+        - name: cluster-key
+          secret:
+            secretName: {{ $secretName }}
+            defaultMode: 0400
+        {{- end }}

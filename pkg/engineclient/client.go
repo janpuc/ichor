@@ -1,5 +1,5 @@
 // Package engineclient communicates with the Blood ichor-engine daemon over a
-// local Unix domain socket or via a node agent HTTP bridge.
+// local Unix domain socket or via a node agent HTTP bridge (with named pool routing).
 package engineclient
 
 import (
@@ -19,6 +19,7 @@ import (
 
 type PoolInfo struct {
 	Node             string `json:"node"`
+	Pool             string `json:"pool,omitempty"`
 	PoolMode         uint8  `json:"pool_mode"`
 	ExtentSize       uint64 `json:"extent_size"`
 	CapacityBytes    uint64 `json:"capacity_bytes"`
@@ -50,6 +51,7 @@ type VolumeInfo struct {
 	Epoch         uint64 `json:"epoch"`
 	ReplMode      string `json:"repl_mode"`
 	Compression   bool   `json:"compression"`
+	Encrypted     bool   `json:"encrypted,omitempty"`
 	Extents       uint64 `json:"extents"`
 	LogicalBytes  uint64 `json:"logical_bytes"`
 	PhysicalBytes uint64 `json:"physical_bytes"`
@@ -80,6 +82,11 @@ type GcResult struct {
 	SegmentsCompacted uint64 `json:"segments_compacted"`
 	ExtentsRelocated  uint64 `json:"extents_relocated"`
 	BytesReclaimed    uint64 `json:"bytes_reclaimed"`
+}
+
+type ResyncResult struct {
+	ExtentsRebuilt uint64 `json:"extents_rebuilt"`
+	BytesSent      uint64 `json:"bytes_sent"`
 }
 
 type PingResult struct {
@@ -116,6 +123,7 @@ func IsCode(err error, code string) bool {
 type Client struct {
 	sockPath string
 	httpURL  string
+	poolName string
 	httpCli  *http.Client
 	mu       sync.Mutex
 }
@@ -131,8 +139,26 @@ func NewHTTP(baseURL string) *Client {
 	}
 }
 
+// ForPool returns a client view targeting a specific named pool on the remote node agent.
+func (c *Client) ForPool(pool string) *Client {
+	if c == nil || pool == "" || pool == c.poolName {
+		return c
+	}
+	return &Client{
+		sockPath: c.sockPath,
+		httpURL:  c.httpURL,
+		poolName: pool,
+		httpCli:  c.httpCli,
+	}
+}
+
 // Call executes one raw JSON-RPC request map against ichor-engine.
 func (c *Client) Call(ctx context.Context, req map[string]any, out any) error {
+	if c.poolName != "" {
+		if _, has := req["pool"]; !has {
+			req["pool"] = c.poolName
+		}
+	}
 	payload, err := json.Marshal(req)
 	if err != nil {
 		return err
@@ -196,6 +222,35 @@ func (c *Client) Call(ctx context.Context, req map[string]any, out any) error {
 	return nil
 }
 
+// ListPools fetches pool_info for every named pool hosted on this node.
+func (c *Client) ListPools(ctx context.Context) (map[string]PoolInfo, error) {
+	if c.httpURL != "" {
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, c.httpURL+"/v1/pools", nil)
+		if err == nil {
+			resp, err := c.httpCli.Do(httpReq)
+			if err == nil {
+				defer resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					var out map[string]PoolInfo
+					if err := json.NewDecoder(resp.Body).Decode(&out); err == nil && len(out) > 0 {
+						return out, nil
+					}
+				}
+			}
+		}
+	}
+	info, err := c.PoolInfo(ctx)
+	if err != nil {
+		return nil, err
+	}
+	name := c.poolName
+	if name == "" {
+		name = "default"
+	}
+	info.Pool = name
+	return map[string]PoolInfo{name: info}, nil
+}
+
 func (c *Client) Ping(ctx context.Context) (PingResult, error) {
 	var res PingResult
 	err := c.Call(ctx, map[string]any{"op": "ping"}, &res)
@@ -215,12 +270,17 @@ func (c *Client) ListVolumes(ctx context.Context) ([]VolumeInfo, error) {
 }
 
 func (c *Client) CreateVolume(ctx context.Context, volID string, sizeBytes uint64, replMode string, compression bool) error {
+	return c.CreateVolumeExt(ctx, volID, sizeBytes, replMode, compression, false)
+}
+
+func (c *Client) CreateVolumeExt(ctx context.Context, volID string, sizeBytes uint64, replMode string, compression, encrypted bool) error {
 	return c.Call(ctx, map[string]any{
 		"op":          "create_volume",
 		"volume_id":   volID,
 		"size_bytes":  sizeBytes,
 		"repl_mode":   replMode,
 		"compression": compression,
+		"encrypted":   encrypted,
 	}, nil)
 }
 
@@ -245,6 +305,24 @@ func (c *Client) SetEpoch(ctx context.Context, volID string, epoch uint64) error
 		"volume_id": volID,
 		"epoch":     epoch,
 	}, nil)
+}
+
+func (c *Client) SetDegraded(ctx context.Context, volID string, degraded bool) error {
+	return c.Call(ctx, map[string]any{
+		"op":        "set_degraded",
+		"volume_id": volID,
+		"degraded":  degraded,
+	}, nil)
+}
+
+func (c *Client) ResyncPeer(ctx context.Context, volID, peerAddr string) (ResyncResult, error) {
+	var res ResyncResult
+	err := c.Call(ctx, map[string]any{
+		"op":        "resync_peer",
+		"volume_id": volID,
+		"peer":      peerAddr,
+	}, &res)
+	return res, err
 }
 
 func (c *Client) SetPeers(ctx context.Context, volID string, peers []string) error {

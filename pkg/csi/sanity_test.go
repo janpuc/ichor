@@ -79,7 +79,7 @@ func TestCSISanityAgainstRealBloodEngine(t *testing.T) {
 	}
 
 	// Verify HTTP node agent bridge works cleanly too
-	agentSrv := httptest.NewServer(csi.NewNodeAgentHandler(engCli))
+	agentSrv := httptest.NewServer(csi.NewNodeAgentHandler(map[string]*engineclient.Client{"default": engCli}))
 	defer agentSrv.Close()
 
 	drv := csi.NewDriver(csi.Config{

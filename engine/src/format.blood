@@ -6,8 +6,8 @@ pub const EXTENT_MAGIC: u32 = 0x49434558u32
 pub const WAL_MAGIC: u32 = 0x4943574Cu32
 pub const FORMAT_VERSION: u16 = 1u16
 
-/// Default logical extent size: 64 KiB.
-pub const DEFAULT_EXTENT_SIZE: u32 = 65536u32
+/// Default logical extent size: 16 KiB (low 4K RMW amplification + high zstd ratio).
+pub const DEFAULT_EXTENT_SIZE: u32 = 16384u32
 /// Default maximum segment file or block-pool slot size: 64 MiB.
 pub const DEFAULT_SEGMENT_SIZE: u64 = 67108864u64
 /// Fixed on-disk header size for an ExtentFrame (bytes).
@@ -20,6 +20,9 @@ pub const SUPERBLOCK_SIZE: u64 = 4096u64
 /// Pool backend storage mode.
 pub const POOL_MODE_DIR: u8 = 0u8
 pub const POOL_MODE_BLOCK: u8 = 1u8
+
+/// Extent header flags.
+pub const EXTENT_FLAG_ENCRYPTED: u8 = 1u8
 
 /// WAL operation types.
 pub const WAL_OP_CREATE_VOL: u16 = 1u16
@@ -75,7 +78,7 @@ pub struct WalHeader {
 }
 
 /// Encodes a Superblock into a 4096-byte sector with trailing CRC32C.
-pub fn encode_superblock(sb: Superblock) -> Vec<u8> {
+pub fn encode_superblock(sb: Superblock) -> Vec<u8> needs { IchorSys } {
     let b = std.bytes.Bytes.with_capacity(SUPERBLOCK_SIZE)
     b.push_u64_le(SUPER_MAGIC)
     b.push_u16_le(sb.version)
@@ -97,7 +100,7 @@ pub fn encode_superblock(sb: Superblock) -> Vec<u8> {
 }
 
 /// Decodes and checksum-verifies a Superblock from a 4096-byte buffer.
-pub fn decode_superblock(raw: [u8]) -> Superblock fails { EngineError } {
+pub fn decode_superblock(raw: [u8]) -> Superblock needs { IchorSys } fails { EngineError } {
     if raw.len() < 84u64 {
         fail EngineError { code: "corrupt", message: "superblock too short" }
     }
@@ -142,21 +145,22 @@ pub fn decode_superblock(raw: [u8]) -> Superblock fails { EngineError } {
     }
 }
 
-/// Encodes a complete ExtentFrame (48-byte header + payload bytes) with CRC32C.
-pub fn encode_extent_frame(
+/// Encodes a complete ExtentFrame (48-byte header + payload bytes) with flags and CRC32C.
+pub fn encode_extent_frame_flags(
     vol_hash: u64,
     lba: u64,
     codec: u8,
+    flags: u8,
     plain_len: u32,
     data_hash: u64,
     payload: [u8],
-) -> Vec<u8> {
+) -> Vec<u8> needs { IchorSys } {
     let total = EXTENT_HEADER_LEN + payload.len()
     let b = std.bytes.Bytes.with_capacity(total)
     b.push_u32_le(EXTENT_MAGIC)
     b.push_u16_le(FORMAT_VERSION)
     b.push_byte(codec)
-    b.push_byte(0u8)
+    b.push_byte(flags)
     b.push_u64_le(vol_hash)
     b.push_u64_le(lba)
     b.push_u32_le(plain_len)
@@ -172,6 +176,18 @@ pub fn encode_extent_frame(
     let crc2 = frame_crc32c_from(crc, payload)
     b.put_u32_le(40u64, crc2)
     b.into_vec()
+}
+
+/// Encodes a complete ExtentFrame (48-byte header + payload bytes) with CRC32C.
+pub fn encode_extent_frame(
+    vol_hash: u64,
+    lba: u64,
+    codec: u8,
+    plain_len: u32,
+    data_hash: u64,
+    payload: [u8],
+) -> Vec<u8> needs { IchorSys } {
+    encode_extent_frame_flags(vol_hash, lba, codec, 0u8, plain_len, data_hash, payload)
 }
 
 /// Decodes and validates an ExtentHeader from a 48-byte slice.
@@ -210,7 +226,7 @@ pub fn decode_extent_header(raw: [u8]) -> ExtentHeader fails { EngineError } {
 }
 
 /// Verifies an ExtentFrame header + payload CRC32C.
-pub fn verify_extent_frame(header_raw: [u8], payload: [u8]) -> ExtentHeader fails { EngineError } {
+pub fn verify_extent_frame(header_raw: [u8], payload: [u8]) -> ExtentHeader needs { IchorSys } fails { EngineError } {
     let hdr = decode_extent_header(header_raw)?
     if payload.len() != hdr.stored_len.to_u64() {
         fail EngineError { code: "corrupt", message: "extent payload length mismatch" }
@@ -224,7 +240,7 @@ pub fn verify_extent_frame(header_raw: [u8], payload: [u8]) -> ExtentHeader fail
 }
 
 /// Encodes a framed WAL record (32-byte header + payload).
-pub fn encode_wal_record(op: u16, flags: u16, lsn: u64, epoch: u64, payload: [u8]) -> Vec<u8> {
+pub fn encode_wal_record(op: u16, flags: u16, lsn: u64, epoch: u64, payload: [u8]) -> Vec<u8> needs { IchorSys } {
     let b = std.bytes.Bytes.with_capacity(WAL_HEADER_LEN + payload.len())
     b.push_u32_le(WAL_MAGIC)
     b.push_u16_le(op)
@@ -270,7 +286,7 @@ pub fn decode_wal_header(raw: [u8]) -> WalHeader fails { EngineError } {
 }
 
 /// Verifies WAL header + payload CRC32C.
-pub fn verify_wal_record(header_raw: [u8], payload: [u8]) -> WalHeader fails { EngineError } {
+pub fn verify_wal_record(header_raw: [u8], payload: [u8]) -> WalHeader needs { IchorSys } fails { EngineError } {
     let hdr = decode_wal_header(header_raw)?
     if payload.len() != hdr.payload_len.to_u64() {
         fail EngineError { code: "truncated", message: "wal payload truncated" }

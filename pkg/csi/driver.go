@@ -3,6 +3,7 @@ package csi
 import (
 	"context"
 	"fmt"
+	"log"
 	"net"
 	"net/url"
 	"os"
@@ -17,27 +18,68 @@ import (
 
 	"github.com/janpuc/ichor/pkg/api/v1alpha1"
 	"github.com/janpuc/ichor/pkg/engineclient"
+	"github.com/janpuc/ichor/pkg/rwx"
 )
 
 const (
 	DriverName      = "ichor.janpuc.com"
-	DriverVersion   = "0.1.0"
+	DriverVersion   = "0.2.0"
 	TopologyNodeKey = "topology.ichor.janpuc.com/node"
 
-	ParamReplMode    = "ichor.janpuc.com/replication"
-	ParamReplicas    = "ichor.janpuc.com/replicas"
-	ParamCompression = "ichor.janpuc.com/compression"
-	ParamPool        = "ichor.janpuc.com/pool"
+	ParamReplMode     = "ichor.janpuc.com/replication"
+	ParamReplicas     = "ichor.janpuc.com/replicas"
+	ParamCompression  = "ichor.janpuc.com/compression"
+	ParamEncrypted    = "ichor.janpuc.com/encrypted"
+	ParamPool         = "ichor.janpuc.com/pool"
+	ParamQuorumPolicy = "ichor.janpuc.com/quorumPolicy"
 
+	DefaultPoolName   = "default"
 	DefaultVolumeSize int64 = 1 << 30 // 1 GiB
 )
+
+type NodePoolPeer struct {
+	Name     string
+	ReplHost string
+	ReplPort uint16
+}
 
 type NodePeer struct {
 	NodeName     string
 	AgentAddress string // http://ip:7421 (or empty for local unix socket)
 	ReplHost     string
 	ReplPort     uint16
+	Pools        map[string]NodePoolPeer
 	Client       *engineclient.Client
+}
+
+func (p NodePeer) PoolClient(pool string) *engineclient.Client {
+	if p.Client == nil {
+		return nil
+	}
+	if pool == "" || pool == DefaultPoolName {
+		return p.Client
+	}
+	return p.Client.ForPool(pool)
+}
+
+func (p NodePeer) PoolReplEndpoint(pool string) (string, uint16) {
+	if pool != "" && p.Pools != nil {
+		if pp, ok := p.Pools[pool]; ok && pp.ReplHost != "" {
+			return pp.ReplHost, pp.ReplPort
+		}
+	}
+	return p.ReplHost, p.ReplPort
+}
+
+func (p NodePeer) HasPool(pool string) bool {
+	if pool == "" || pool == DefaultPoolName {
+		return true
+	}
+	if len(p.Pools) == 0 {
+		return true
+	}
+	_, ok := p.Pools[pool]
+	return ok
 }
 
 type Config struct {
@@ -45,8 +87,10 @@ type Config struct {
 	NodeID        string
 	Mode          string // "controller", "node", or "all"
 	EngineSock    string
-	SimulateMount bool // enables unprivileged csi-sanity against real Blood engine
+	PoolSockets   map[string]string // optional named pool -> unix socket path
+	SimulateMount bool              // enables unprivileged csi-sanity against real Blood engine
 	CRDStore      *v1alpha1.Store
+	ShareManager  *rwx.ShareManager
 	StaticPeers   []NodePeer
 }
 
@@ -55,11 +99,13 @@ type Driver struct {
 	csipb.UnimplementedControllerServer
 	csipb.UnimplementedNodeServer
 
-	cfg      Config
-	engine   *engineclient.Client
-	crds     *v1alpha1.Store
-	metrics  *Metrics
-	server   *grpc.Server
+	cfg          Config
+	engine       *engineclient.Client
+	localPools   map[string]*engineclient.Client
+	crds         *v1alpha1.Store
+	shareManager *rwx.ShareManager
+	metrics      *Metrics
+	server       *grpc.Server
 
 	mu         sync.RWMutex
 	peers      map[string]NodePeer
@@ -73,13 +119,19 @@ type Driver struct {
 type volumeRecord struct {
 	ID           string
 	Name         string
+	Pool         string
 	SizeBytes    int64
 	ReplMode     string
 	Replicas     int
 	Compression  bool
+	Encrypted    bool
+	AccessMode   string // "RWO" or "RWX"
+	QuorumPolicy string // "strict" or "auto-failover"
+	ShareService string
 	PrimaryNode  string
 	ReplicaNodes []string
 	Epoch        uint64
+	Degraded     bool
 	PublishedTo  map[string]bool
 	SourceSnapID string
 }
@@ -87,6 +139,7 @@ type volumeRecord struct {
 type snapshotRecord struct {
 	ID           string
 	Name         string
+	Pool         string
 	SourceVolID  string
 	Node         string
 	SizeBytes    int64
@@ -96,28 +149,43 @@ type snapshotRecord struct {
 type stagedRecord struct {
 	DevicePath string
 	TargetPath string
+	Pool       string
 	FSType     string
 	IsBlock    bool
+	IsRWX      bool
 }
 
 func NewDriver(cfg Config) *Driver {
 	var eng *engineclient.Client
+	localPools := make(map[string]*engineclient.Client)
 	if cfg.EngineSock != "" {
 		eng = engineclient.NewUnix(cfg.EngineSock)
+		localPools[DefaultPoolName] = eng
+	}
+	for name, sock := range cfg.PoolSockets {
+		if sock != "" {
+			c := engineclient.NewUnix(sock)
+			localPools[name] = c
+			if eng == nil {
+				eng = c
+			}
+		}
 	}
 	if cfg.CRDStore == nil {
 		cfg.CRDStore = v1alpha1.NewStore(nil, "")
 	}
 	d := &Driver{
-		cfg:        cfg,
-		engine:     eng,
-		crds:       cfg.CRDStore,
-		peers:      make(map[string]NodePeer),
-		volumes:    make(map[string]*volumeRecord),
-		volByName:  make(map[string]string),
-		snapshots:  make(map[string]*snapshotRecord),
-		snapByName: make(map[string]string),
-		staged:     make(map[string]stagedRecord),
+		cfg:          cfg,
+		engine:       eng,
+		localPools:   localPools,
+		crds:         cfg.CRDStore,
+		shareManager: cfg.ShareManager,
+		peers:        make(map[string]NodePeer),
+		volumes:      make(map[string]*volumeRecord),
+		volByName:    make(map[string]string),
+		snapshots:    make(map[string]*snapshotRecord),
+		snapByName:   make(map[string]string),
+		staged:       make(map[string]stagedRecord),
 	}
 	d.metrics = NewMetrics(func() uint64 { return d.crds.PatchWrites })
 	for _, p := range cfg.StaticPeers {
@@ -139,6 +207,18 @@ func NewDriver(cfg Config) *Driver {
 		}
 	}
 	return d
+}
+
+func (d *Driver) localPoolClient(pool string) *engineclient.Client {
+	if pool != "" {
+		if c, ok := d.localPools[pool]; ok {
+			return c
+		}
+	}
+	if c, ok := d.localPools[DefaultPoolName]; ok {
+		return c
+	}
+	return d.engine
 }
 
 func (d *Driver) Metrics() *Metrics { return d.metrics }
@@ -165,11 +245,21 @@ func (d *Driver) RefreshPeersFromCRDs(ctx context.Context) error {
 	peers := make([]NodePeer, 0, len(nodes))
 	for _, n := range nodes {
 		host, port := splitHostPort(n.ReplAddress, 7420)
+		poolsMap := make(map[string]NodePoolPeer)
+		for _, np := range n.Pools {
+			ph, pp := splitHostPort(np.ReplAddress, port)
+			poolsMap[np.Name] = NodePoolPeer{
+				Name:     np.Name,
+				ReplHost: ph,
+				ReplPort: pp,
+			}
+		}
 		peers = append(peers, NodePeer{
 			NodeName:     n.NodeName,
 			AgentAddress: n.AgentAddress,
 			ReplHost:     host,
 			ReplPort:     port,
+			Pools:        poolsMap,
 			Client:       engineclient.NewHTTP(n.AgentAddress),
 		})
 	}
@@ -197,16 +287,30 @@ func (d *Driver) HydrateFromCRDs(ctx context.Context) error {
 		if ve.Status.AttachedNode != "" {
 			pub[ve.Status.AttachedNode] = true
 		}
+		pool := ve.Spec.Pool
+		if pool == "" {
+			pool = DefaultPoolName
+		}
+		accessMode := ve.Spec.AccessMode
+		if accessMode == "" {
+			accessMode = "RWO"
+		}
 		d.volumes[ve.Spec.VolumeID] = &volumeRecord{
 			ID:           ve.Spec.VolumeID,
 			Name:         ve.Spec.VolumeID,
+			Pool:         pool,
 			SizeBytes:    int64(ve.Spec.SizeBytes),
 			ReplMode:     ve.Spec.ReplMode,
 			Replicas:     ve.Spec.Replicas,
 			Compression:  ve.Spec.Compression,
+			Encrypted:    ve.Spec.Encrypted,
+			AccessMode:   accessMode,
+			QuorumPolicy: ve.Spec.QuorumPolicy,
+			ShareService: ve.Spec.ShareService,
 			PrimaryNode:  ve.Spec.PrimaryNode,
 			ReplicaNodes: ve.Spec.ReplicaNodes,
 			Epoch:        ve.Spec.Epoch,
+			Degraded:     ve.Status.Degraded,
 			PublishedTo:  pub,
 		}
 	}
@@ -217,6 +321,7 @@ func (d *Driver) HydrateFromCRDs(ctx context.Context) error {
 		d.snapshots[se.Spec.SnapshotID] = &snapshotRecord{
 			ID:           se.Spec.SnapshotID,
 			Name:         se.Spec.SnapshotID,
+			Pool:         DefaultPoolName,
 			SourceVolID:  se.Spec.SourceVolumeID,
 			Node:         se.Spec.Node,
 			SizeBytes:    int64(se.Spec.SizeBytes),
@@ -225,6 +330,162 @@ func (d *Driver) HydrateFromCRDs(ctx context.Context) error {
 	}
 	d.metrics.SetCounts(len(d.volumes), len(d.snapshots))
 	return nil
+}
+
+// StartWitnessLoop runs a lightweight zero-churn health and failover witness
+// loop on the controller for replicated sync volumes:
+// - If a 2-replica auto-failover volume loses its primary while a replica is healthy,
+//   promotes the replica with epoch+1 (fencing the dead primary) and enables degraded writes.
+// - When a previously degraded replica returns, clears degraded mode and triggers delta resync.
+func (d *Driver) StartWitnessLoop(ctx context.Context) {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			d.reconcileWitnessOnce(ctx)
+		}
+	}
+}
+
+func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
+	_ = d.RefreshPeersFromCRDs(ctx)
+	d.mu.RLock()
+	peersCopy := make(map[string]NodePeer, len(d.peers))
+	for k, v := range d.peers {
+		peersCopy[k] = v
+	}
+	volsCopy := make([]*volumeRecord, 0, len(d.volumes))
+	for _, v := range d.volumes {
+		if v.ReplMode == "sync" && len(v.ReplicaNodes) > 0 {
+			cp := *v
+			volsCopy = append(volsCopy, &cp)
+		}
+	}
+	d.mu.RUnlock()
+
+	if len(volsCopy) == 0 {
+		return
+	}
+
+	// Probe each node once per cycle
+	alive := make(map[string]bool, len(peersCopy))
+	for name, p := range peersCopy {
+		pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		_, err := p.Client.Ping(pctx)
+		cancel()
+		alive[name] = err == nil
+	}
+
+	for _, v := range volsCopy {
+		primAlive := alive[v.PrimaryNode]
+		var healthyReps []string
+		var deadReps []string
+		for _, rn := range v.ReplicaNodes {
+			if alive[rn] {
+				healthyReps = append(healthyReps, rn)
+			} else {
+				deadReps = append(deadReps, rn)
+			}
+		}
+
+		// Case 1: Primary died while a replica is alive (2-replica auto-failover)
+		if !primAlive && len(healthyReps) > 0 && v.QuorumPolicy == "auto-failover" {
+			newPrimaryName := healthyReps[0]
+			newPrimary := peersCopy[newPrimaryName]
+			newEpoch := v.Epoch + 1
+			pcli := newPrimary.PoolClient(v.Pool)
+			if err := pcli.SetEpoch(ctx, v.ID, newEpoch); err == nil {
+				_ = pcli.SetDegraded(ctx, v.ID, len(deadReps) > 0 || !primAlive)
+				newReplicas := append([]string{v.PrimaryNode}, healthyReps[1:]...)
+				var peerAddrs []string
+				for _, rn := range newReplicas {
+					if rp, ok := peersCopy[rn]; ok {
+						h, pt := rp.PoolReplEndpoint(v.Pool)
+						peerAddrs = append(peerAddrs, fmt.Sprintf("%s:%d", h, pt))
+					}
+				}
+				_ = pcli.SetPeers(ctx, v.ID, peerAddrs)
+
+				d.mu.Lock()
+				if cur, ok := d.volumes[v.ID]; ok {
+					cur.PrimaryNode = newPrimaryName
+					cur.ReplicaNodes = newReplicas
+					cur.Epoch = newEpoch
+					cur.Degraded = true
+				}
+				d.mu.Unlock()
+				log.Printf("ichor-witness: promoted %s to primary for %s at epoch=%d (fenced %s)", newPrimaryName, v.ID, newEpoch, v.PrimaryNode)
+				_ = d.crds.UpsertVolume(ctx, v.ID, v1alpha1.IchorVolumeSpec{
+					VolumeID:     v.ID,
+					Pool:         v.Pool,
+					SizeBytes:    uint64(v.SizeBytes),
+					ReplMode:     v.ReplMode,
+					Replicas:     v.Replicas,
+					Compression:  v.Compression,
+					Encrypted:    v.Encrypted,
+					AccessMode:   v.AccessMode,
+					QuorumPolicy: v.QuorumPolicy,
+					ShareService: v.ShareService,
+					PrimaryNode:  newPrimaryName,
+					ReplicaNodes: newReplicas,
+					Epoch:        newEpoch,
+				}, v1alpha1.IchorVolumeStatus{
+					Phase:           "Degraded",
+					HealthyReplicas: healthyReps,
+					Degraded:        true,
+					Message:         fmt.Sprintf("auto-failover promoted %s at epoch %d", newPrimaryName, newEpoch),
+				})
+			}
+			continue
+		}
+
+		// Case 2: Primary is alive, previously degraded, and all replicas are back online -> delta resync!
+		if primAlive && v.Degraded && len(deadReps) == 0 {
+			primPeer := peersCopy[v.PrimaryNode]
+			pcli := primPeer.PoolClient(v.Pool)
+			allOK := true
+			for _, rn := range v.ReplicaNodes {
+				if rp, ok := peersCopy[rn]; ok {
+					h, pt := rp.PoolReplEndpoint(v.Pool)
+					if _, err := pcli.ResyncPeer(ctx, v.ID, fmt.Sprintf("%s:%d", h, pt)); err != nil {
+						allOK = false
+					}
+				}
+			}
+			if allOK {
+				_ = pcli.SetDegraded(ctx, v.ID, false)
+				d.mu.Lock()
+				if cur, ok := d.volumes[v.ID]; ok {
+					cur.Degraded = false
+				}
+				d.mu.Unlock()
+				allHealthy := append([]string{v.PrimaryNode}, v.ReplicaNodes...)
+				log.Printf("ichor-witness: delta-rebuilt all replicas for %s, restored Ready state", v.ID)
+				_ = d.crds.UpsertVolume(ctx, v.ID, v1alpha1.IchorVolumeSpec{
+					VolumeID:     v.ID,
+					Pool:         v.Pool,
+					SizeBytes:    uint64(v.SizeBytes),
+					ReplMode:     v.ReplMode,
+					Replicas:     v.Replicas,
+					Compression:  v.Compression,
+					Encrypted:    v.Encrypted,
+					AccessMode:   v.AccessMode,
+					QuorumPolicy: v.QuorumPolicy,
+					ShareService: v.ShareService,
+					PrimaryNode:  v.PrimaryNode,
+					ReplicaNodes: v.ReplicaNodes,
+					Epoch:        v.Epoch,
+				}, v1alpha1.IchorVolumeStatus{
+					Phase:           "Ready",
+					HealthyReplicas: allHealthy,
+					Degraded:        false,
+				})
+			}
+		}
+	}
 }
 
 func splitHostPort(addr string, def uint16) (string, uint16) {

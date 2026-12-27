@@ -111,7 +111,7 @@ test "sync replication epoch fencing and remote attach hydration over tcp" {
                 let hstore = PoolStore.open_dir(root_h, DEFAULT_EXTENT_SIZE, 262144u64)?
                 let hydrated = hydrate_volume_from_peer(mut hstore, mut rem, "sync-db", 524288u64, true)?
                 rem.close()
-                assert hydrated == 1u64
+                assert hydrated == (65536u64 / DEFAULT_EXTENT_SIZE.to_u64())
                 let hout: Vec<u8> = Vec.with_capacity<u8>(65536u64)
                 for _ in 0u64..65536u64 {
                     hout.push(0u8)
@@ -125,9 +125,9 @@ test "sync replication epoch fencing and remote attach hydration over tcp" {
                 primary.set_peers("async-cache", move [PeerEndpoint { host: "127.0.0.1", port: port }])
                 let ablk = make_pattern(65536u64, 77u8)
                 primary.write_volume("async-cache", 65536u64, ablk.view_of(), false)?
-                assert primary.repl_metrics.lag_extents == 1u64
+                assert primary.repl_metrics.lag_extents == (65536u64 / DEFAULT_EXTENT_SIZE.to_u64())
                 let drained = primary.flush_async_queue(true)?
-                assert drained == 1u64
+                assert drained == (65536u64 / DEFAULT_EXTENT_SIZE.to_u64())
                 assert primary.repl_metrics.lag_extents == 0u64
 
                 let verify_async = ReplClient.connect("127.0.0.1", port, 3000)?
@@ -196,5 +196,108 @@ test "ipc json rpc prometheus metrics and ublk state persistence" {
         assert loaded[1u64].remote_port == 7420u16
 
         d.store.close()
+    }
+}
+
+test "encrypted replication tamper rejection and automatic dirty peer delta rebuild" {
+    provide { std.sys.Host, std.tasks.PoolTasks, IchorSys } {
+        let tmp_p = std.r#test.TempDir.with_prefix("ichor-enc-p-")?
+        let root_p = tmp_p.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move tmp_p) }
+        let tmp_r = std.r#test.TempDir.with_prefix("ichor-enc-r-")?
+        let root_r = tmp_r.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move tmp_r) }
+
+        let key_str = "cluster-shared-replication-secret-v2"
+        let key32 = crypto_sha256(key_str)
+        let (lfd, port) = tcp_listen("127.0.0.1", 0u16)?
+        let srv_done = std.sync.Atomic.new(0u64)
+
+        scope {
+            let srv = fork {
+                let rstore = PoolStore.open_dir(root_r, DEFAULT_EXTENT_SIZE, 262144u64)?
+                rstore.set_cluster_key(key32.view_of())
+                let rmetrics = ReplMetrics.new()
+                let clients: Vec<RawFd> = []
+                while srv_done.load(std.sync.Ordering.Acquire) == 0u64 {
+                    let poll_list: Vec<i32> = [lfd.raw]
+                    for cfd in clients {
+                        poll_list.push(cfd.raw)
+                    }
+                    let ready = make_zero_vec(poll_list.len())
+                    let _ = poll_fds(poll_list.view_of(), 20, mut ready.view_of_mut())
+                    if clients.len() > 0u64 {
+                        let next_c: Vec<RawFd> = []
+                        for i in 0u64..clients.len() {
+                            let cfd = clients[i]
+                            if ready[i + 1u64] != 0u8 {
+                                let fopt = read_repl_frame_keyed(cfd, key32.view_of()) catch { _ => .None }
+                                match fopt {
+                                    .Some(frame) => {
+                                        let hr = try handle_repl_frame_keyed(mut rstore, mut rmetrics, cfd, frame, key32.view_of())
+                                        if hr.is_ok() { next_c.push(cfd) } else { fd_close(cfd) }
+                                    }
+                                    .None => fd_close(cfd),
+                                }
+                            } else {
+                                next_c.push(cfd)
+                            }
+                        }
+                        clients = move next_c
+                    }
+                    if ready[0u64] != 0u8 {
+                        if tcp_accept(lfd, 0)? is .Some(cfd) {
+                            clients.push(cfd)
+                        }
+                    }
+                }
+                for cfd in clients {
+                    fd_close(cfd)
+                }
+                fd_close(lfd)
+                rstore.close()
+            }
+
+            let cli = fork {
+                let primary = EngineDaemon.open("node-0", root_p, "dir", DEFAULT_EXTENT_SIZE, 262144u64)?
+                primary.set_cluster_key(key_str)
+
+                // 1. Plaintext client without cluster key must be rejected by encrypted server
+                let bad_cli = ReplClient.connect("127.0.0.1", port, 2000)?
+                let bad_res = try bad_cli.ensure_volume("v1", 262144u64, 1u64, true)
+                bad_cli.close()
+                assert bad_res.is_err()
+
+                // 2. Write while peer is marked dirty (simulating peer outage during async writes)
+                primary.store.create_volume("rebuild-vol", 262144u64, REPL_ASYNC, true)?
+                primary.set_peers("rebuild-vol", move [PeerEndpoint { host: "127.0.0.1", port: port }])
+                let blk_a = make_pattern(32768u64, 33u8)
+                let blk_b = make_pseudo_random(16384u64, 444u64)
+                primary.store.write_range("rebuild-vol", 0u64, blk_a.view_of(), true)?
+                primary.store.write_range("rebuild-vol", 65536u64, blk_b.view_of(), true)?
+                // Simulate peer having missed those writes and needing delta rebuild
+                primary.dirty_peers.insert("rebuild-vol\t127.0.0.1:${port}", true)
+                let rebuilt = primary.reconcile_dirty_peers()
+                assert rebuilt == 3u64
+                assert primary.dirty_peers.is_empty()
+                assert primary.repl_metrics.rebuilds_total == 1u64
+
+                // 3. Verify encrypted read back from peer matches primary byte-for-byte
+                let check_cli = ReplClient.connect_keyed("127.0.0.1", port, 3000, key32.view_of())?
+                let got_a = check_cli.remote_read("rebuild-vol", 0u64, 32768u32)?
+                let got_b = check_cli.remote_read("rebuild-vol", 65536u64, 16384u32)?
+                check_cli.close()
+                assert data_xxh64(got_a.view_of()) == data_xxh64(blk_a.view_of())
+                assert data_xxh64(got_b.view_of()) == data_xxh64(blk_b.view_of())
+
+                primary.store.close()
+                srv_done.store(1u64, std.sync.Ordering.Release)
+            }
+
+            let r1 = std.tasks.Task.join(move cli)
+            let r2 = std.tasks.Task.join(move srv)
+            match r1 { .Ok(_) => {}, .Err(e) => fail e }
+            match r2 { .Ok(_) => {}, .Err(e) => fail e }
+        }
     }
 }

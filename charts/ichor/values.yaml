@@ -61,12 +61,30 @@ sidecars:
 node:
   poolPath: /var/lib/ichor/pool
   poolMode: auto
+  extentKiB: 16
   segmentMiB: 64
   kubeletDir: /var/lib/kubelet
   replPort: 7420
   agentPort: 7421
   engineMetricsPort: 9420
   csiMetricsPort: 9421
+  # Optional multi-pool configuration (for example fast NVMe + slow HDD tiers):
+  # pools:
+  #   - name: fast
+  #     poolPath: /dev/disk/by-partlabel/ichor-nvme
+  #     poolMode: block
+  #     extentKiB: 16
+  #     segmentMiB: 64
+  #     replPort: 7420
+  #     metricsPort: 9420
+  #   - name: slow
+  #     poolPath: /dev/disk/by-partlabel/ichor-hdd
+  #     poolMode: block
+  #     extentKiB: 64
+  #     segmentMiB: 64
+  #     replPort: 7422
+  #     metricsPort: 9422
+  pools: []
   priorityClassName: system-node-critical
   nodeSelector: {}
   tolerations:
@@ -103,6 +121,12 @@ controller:
     GOGC: "25"
     GOMEMLIMIT: 64MiB
 
+encryption:
+  # Encrypts all inter-node replication traffic with RFC 8439 ChaCha20-Poly1305 AEAD
+  # and enables optional per-StorageClass encryption at rest (ichor.janpuc.com/encrypted: "true").
+  enabled: true
+  existingSecret: ""
+
 storageClasses:
   create: true
   defaultClass: ""
@@ -123,9 +147,24 @@ storageClasses:
     - name: ichor-sync
       replication: sync
       replicas: "2"
+      quorumPolicy: auto-failover
       compression: "true"
       reclaimPolicy: Delete
       volumeBindingMode: WaitForFirstConsumer
+    - name: ichor-encrypted
+      replication: sync
+      replicas: "2"
+      quorumPolicy: auto-failover
+      compression: "true"
+      encrypted: "true"
+      reclaimPolicy: Delete
+      volumeBindingMode: WaitForFirstConsumer
+    - name: ichor-rwx
+      replication: async
+      replicas: "2"
+      compression: "true"
+      reclaimPolicy: Delete
+      volumeBindingMode: Immediate
 
 volumeSnapshotClass:
   create: true

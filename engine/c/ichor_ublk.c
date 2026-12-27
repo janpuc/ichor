@@ -566,9 +566,23 @@ int32_t ichor_ublk_ring_fd(uint64_t handle) {
     return d->io_ring.fd;
 }
 
+#ifndef ICHOR_UBLK_U_CMD_UPDATE_SIZE
+#define ICHOR_UBLK_U_CMD_UPDATE_SIZE _IOWR('u', 0x14, struct ublksrv_ctrl_cmd)
+#endif
+
 int32_t ichor_ublk_resize(uint64_t handle, uint64_t new_size_bytes) {
     struct ichor_ublk_dev *d = (struct ichor_ublk_dev *)(uintptr_t)handle;
     if (!d) return -1;
+    // Try Linux 6.16+ live online UPDATE_SIZE first (instant, zero disruption on LIVE devices)
+    struct ublksrv_ctrl_cmd cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.dev_id = d->dev_id;
+    cmd.queue_id = (uint16_t)-1;
+    cmd.data[0] = new_size_bytes >> 9;
+    if (ublk_ctrl_cmd(d->ctrl_fd, ICHOR_UBLK_U_CMD_UPDATE_SIZE, &cmd) == 0) {
+        d->size_bytes = new_size_bytes;
+        return 0;
+    }
     if (ublk_apply_params(d->ctrl_fd, d->dev_id, new_size_bytes, d->max_io_bytes) < 0) {
         return -1;
     }
@@ -645,7 +659,7 @@ int32_t ichor_ublk_write_buf(uint64_t handle, uint16_t tag, const uint8_t *src, 
     return 0;
 }
 
-int32_t ichor_ublk_commit(uint64_t handle, uint16_t tag, int32_t result) {
+int32_t ichor_ublk_commit_queue(uint64_t handle, uint16_t tag, int32_t result) {
     struct ichor_ublk_dev *d = (struct ichor_ublk_dev *)(uintptr_t)handle;
     if (!d || tag >= d->queue_depth) return -1;
 
@@ -665,16 +679,27 @@ int32_t ichor_ublk_commit(uint64_t handle, uint16_t tag, int32_t result) {
     ic->result = result;
     ic->addr = (uint64_t)(uintptr_t)d->tag_bufs[tag];
     raw_ring_advance_sq(&d->io_ring, 1);
+    return 0;
+}
 
+int32_t ichor_ublk_submit_commits(uint64_t handle, uint32_t count) {
+    struct ichor_ublk_dev *d = (struct ichor_ublk_dev *)(uintptr_t)handle;
+    if (!d) return -1;
+    if (count == 0) return 0;
     int sub;
     do {
-        sub = sys_io_uring_enter(d->io_ring.fd, 1, 0, 0);
+        sub = sys_io_uring_enter(d->io_ring.fd, count, 0, 0);
     } while (sub < 0 && errno == EINTR);
     if (sub < 0) {
         ublk_set_err("commit io_uring_enter failed", errno);
         return -1;
     }
     return 0;
+}
+
+int32_t ichor_ublk_commit(uint64_t handle, uint16_t tag, int32_t result) {
+    if (ichor_ublk_commit_queue(handle, tag, result) != 0) return -1;
+    return ichor_ublk_submit_commits(handle, 1);
 }
 
 // Closes the ublk handle.

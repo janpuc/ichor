@@ -1,8 +1,10 @@
 /// Persistent TCP replication protocol supporting:
 /// - local: zero network overhead
 /// - async: batched compressed extent shipping with low RPO and zero-data-loss drain
-/// - sync: quorum write + strict flush ack with monotonic epoch fencing
+/// - sync: majority quorum write + strict flush ack with monotonic epoch fencing
 /// - remote attach: transparent block forwarding + background local hydration
+/// - delta resync: hash-based LBA diff rebuild after node outages
+/// - authenticated encryption in transit via RFC 8439 ChaCha20-Poly1305 AEAD
 namespace ichor_engine
 
 pub const REPL_MAGIC: u32 = 0x49435250u32
@@ -18,11 +20,14 @@ pub const REPL_OP_RESIZE_VOL: u16 = 7u16
 pub const REPL_OP_PING: u16 = 8u16
 pub const REPL_OP_SYNC_BATCH: u16 = 9u16
 pub const REPL_OP_LIST_LBAS: u16 = 10u16
+pub const REPL_OP_LIST_LBA_HASHES: u16 = 11u16
 
 pub const REPL_FLAG_FUA: u16 = 1u16
+pub const REPL_FLAG_ENCRYPTED: u16 = 256u16
 pub const REPL_STATUS_OK: u16 = 0u16
 pub const REPL_STATUS_ERR: u16 = 1u16
 pub const REPL_STATUS_FENCED: u16 = 2u16
+pub const REPL_STATUS_MASK: u16 = 255u16
 
 pub struct PeerEndpoint {
     pub host: str
@@ -47,6 +52,8 @@ pub struct ReplMetrics {
     pub fenced_rejections: u64
     pub lag_extents: u64
     pub lag_ms: u64
+    pub dirty_extents: u64
+    pub rebuilds_total: u64
 }
 
 pub fn ReplMetrics.new() -> ReplMetrics {
@@ -60,6 +67,8 @@ pub fn ReplMetrics.new() -> ReplMetrics {
         fenced_rejections: 0u64,
         lag_extents: 0u64,
         lag_ms: 0u64,
+        dirty_extents: 0u64,
+        rebuilds_total: 0u64,
     }
 }
 
@@ -71,8 +80,41 @@ pub struct ReplFrame {
     pub body: Vec<u8>
 }
 
-/// Writes a checksummed replication frame over a TCP fd.
-pub fn write_repl_frame(fd: RawFd, op: u16, flags: u16, req_id: u64, epoch: u64, body: [u8]) needs { IchorSys } fails { EngineError } {
+/// Writes a checksummed (and optionally ChaCha20-Poly1305 encrypted) replication frame.
+pub fn write_repl_frame_keyed(
+    fd: RawFd,
+    op: u16,
+    flags: u16,
+    req_id: u64,
+    epoch: u64,
+    body: [u8],
+    key: [u8],
+) needs { IchorSys } fails { EngineError } {
+    if key.len() == 32u64 {
+        let enc_flags = flags | REPL_FLAG_ENCRYPTED
+        let wire_body_len = 12u64 + body.len() + 16u64
+        let hdr = std.bytes.Bytes.with_capacity(REPL_HDR_LEN)
+        hdr.push_u32_le(REPL_MAGIC)
+        hdr.push_u16_le(op)
+        hdr.push_u16_le(enc_flags)
+        hdr.push_u64_le(req_id)
+        hdr.push_u64_le(epoch)
+        hdr.push_u32_le(wire_body_len.to_u32())
+
+        let nonce = make_zero_vec(12u64)
+        crypto_random_bytes(mut nonce.view_of_mut())?
+        let sealed = crypto_aead_seal(key, nonce.view_of(), hdr.view_of(), body)?
+
+        let b = std.bytes.Bytes.with_capacity(REPL_HDR_LEN + wire_body_len + 4u64)
+        b.push_bytes(hdr.view_of())
+        b.push_bytes(nonce.view_of())
+        b.push_bytes(sealed.view_of())
+        let crc = frame_crc32c(b.view_of())
+        b.push_u32_le(crc)
+        stream_write_all(fd, b.view_of())?
+        return
+    }
+
     let b = std.bytes.Bytes.with_capacity(REPL_HDR_LEN + body.len() + 4u64)
     b.push_u32_le(REPL_MAGIC)
     b.push_u16_le(op)
@@ -86,12 +128,14 @@ pub fn write_repl_frame(fd: RawFd, op: u16, flags: u16, req_id: u64, epoch: u64,
     stream_write_all(fd, b.view_of())?
 }
 
-/// Reads and CRC32C-verifies one replication frame. Returns None on clean EOF.
-pub fn read_repl_frame(fd: RawFd) -> Option<ReplFrame> needs { IchorSys } fails { EngineError } {
-    let hdr: Vec<u8> = Vec.with_capacity<u8>(REPL_HDR_LEN)
-    for _ in 0u64..REPL_HDR_LEN {
-        hdr.push(0u8)
-    }
+pub fn write_repl_frame(fd: RawFd, op: u16, flags: u16, req_id: u64, epoch: u64, body: [u8]) needs { IchorSys } fails { EngineError } {
+    let empty: [u8; 0] = []
+    write_repl_frame_keyed(fd, op, flags, req_id, epoch, body, empty)?
+}
+
+/// Reads and verifies (CRC32C + optional ChaCha20-Poly1305 AEAD) one replication frame.
+pub fn read_repl_frame_keyed(fd: RawFd, key: [u8]) -> Option<ReplFrame> needs { IchorSys } fails { EngineError } {
+    let hdr = make_zero_vec(REPL_HDR_LEN)
     let got = stream_read_exact(fd, mut hdr.view_of_mut())?
     if got == 0u64 {
         return .None
@@ -112,10 +156,7 @@ pub fn read_repl_frame(fd: RawFd) -> Option<ReplFrame> needs { IchorSys } fails 
     if blen > 33554432u64 {
         fail EngineError { code: "net", message: "replication frame too large (${blen} bytes)" }
     }
-    let body: Vec<u8> = Vec.with_capacity<u8>(blen)
-    for _ in 0u64..blen {
-        body.push(0u8)
-    }
+    let body = make_zero_vec(blen)
     if blen > 0u64 {
         let bgot = stream_read_exact(fd, mut body.view_of_mut())?
         if bgot < blen {
@@ -132,8 +173,34 @@ pub fn read_repl_frame(fd: RawFd) -> Option<ReplFrame> needs { IchorSys } fails 
     let c1 = frame_crc32c(hdr.view_of())
     let want_crc = frame_crc32c_from(c1, body.view_of())
     if got_crc != want_crc {
-        fail EngineError { code: "corrupt", message: "replication wire crc32c mismatch" }
+        fail EngineError { code: "corrupt", message: "replication frame crc32c mismatch" }
     }
+
+    let is_enc = (flags & REPL_FLAG_ENCRYPTED) != 0u16
+    if key.len() == 32u64 {
+        if !is_enc {
+            fail EngineError { code: "auth", message: "rejected unencrypted replication frame while cluster encryption is enabled" }
+        }
+        if body.len() < 28u64 {
+            fail EngineError { code: "auth", message: "encrypted replication frame truncated" }
+        }
+        let plain = crypto_aead_open(
+            key,
+            body.view_of()[0u64..12u64],
+            hdr.view_of(),
+            body.view_of()[12u64..body.len()],
+        )?
+        return .Some(ReplFrame {
+            op: op,
+            flags: flags & REPL_STATUS_MASK,
+            req_id: req_id,
+            epoch: epoch,
+            body: move plain,
+        })
+    } else if is_enc {
+        fail EngineError { code: "auth", message: "received encrypted replication frame without cluster key configured" }
+    }
+
     .Some(ReplFrame {
         op: op,
         flags: flags,
@@ -143,22 +210,34 @@ pub fn read_repl_frame(fd: RawFd) -> Option<ReplFrame> needs { IchorSys } fails 
     })
 }
 
+pub fn read_repl_frame(fd: RawFd) -> Option<ReplFrame> needs { IchorSys } fails { EngineError } {
+    let empty: [u8; 0] = []
+    read_repl_frame_keyed(fd, empty)?
+}
+
 /// Persistent TCP client connection to a single peer node.
 pub struct ReplClient {
     pub host: str
     pub port: u16
     pub fd: RawFd
     pub next_req_id: u64
+    pub key: Vec<u8>
 }
 
-pub fn ReplClient.connect(host: str, port: u16, timeout_ms: i32) -> ReplClient needs { IchorSys } fails { EngineError } {
+pub fn ReplClient.connect_keyed(host: str, port: u16, timeout_ms: i32, key: [u8]) -> ReplClient needs { IchorSys } fails { EngineError } {
     let fd = tcp_connect(host, port, timeout_ms)?
     ReplClient {
         host: host.clone(),
         port: port,
         fd: fd,
         next_req_id: 1u64,
+        key: copy_slice_vec(key),
     }
+}
+
+pub fn ReplClient.connect(host: str, port: u16, timeout_ms: i32) -> ReplClient needs { IchorSys } fails { EngineError } {
+    let empty: [u8; 0] = []
+    ReplClient.connect_keyed(host, port, timeout_ms, empty)?
 }
 
 pub fn ReplClient.close(c: ReplClient) needs { IchorSys } {
@@ -174,16 +253,17 @@ priv fn ReplClient.rpc(
 ) -> ReplFrame needs { IchorSys } fails { EngineError } {
     let rid = c.next_req_id
     c.next_req_id = rid + 1u64
-    write_repl_frame(c.fd, op, flags, rid, epoch, body)?
-    let resp = match read_repl_frame(c.fd)? {
+    write_repl_frame_keyed(c.fd, op, flags, rid, epoch, body, c.key.view_of())?
+    let resp = match read_repl_frame_keyed(c.fd, c.key.view_of())? {
         .Some(f) => f,
         .None => fail EngineError { code: "net", message: "peer closed connection" },
     }
-    if resp.flags == REPL_STATUS_FENCED {
+    let st = resp.flags & REPL_STATUS_MASK
+    if st == REPL_STATUS_FENCED {
         let msg = std.text.from_utf8_slice(resp.body.view_of()) catch { _ => "epoch fenced" }
         fail EngineError { code: "fenced", message: msg }
     }
-    if resp.flags != REPL_STATUS_OK {
+    if st != REPL_STATUS_OK {
         let msg = std.text.from_utf8_slice(resp.body.view_of()) catch { _ => "replication rpc error" }
         fail EngineError { code: "repl", message: msg }
     }
@@ -272,6 +352,22 @@ pub fn ReplClient.list_lbas(mut c: ReplClient, vol_id: str) -> Vec<u64> needs { 
     lbas
 }
 
+/// Returns remote map of LBA -> data_xxh64 for fast delta resync comparison.
+pub fn ReplClient.list_lba_hashes(mut c: ReplClient, vol_id: str) -> Map<u64, u64> needs { IchorSys } fails { EngineError } {
+    let b = std.bytes.Bytes.new()
+    push_len_str(mut b, vol_id)
+    let resp = c.rpc(REPL_OP_LIST_LBA_HASHES, 0u16, 0u64, b.view_of())?
+    let r = std.bytes.Reader.new(resp.body.view_of())
+    let count = (r.u32_le() ?? 0u32).to_u64()
+    let out = Map.new<u64, u64>()
+    for _ in 0u64..count {
+        let lba = r.u64_le() ?? 0u64
+        let h = r.u64_le() ?? 0u64
+        out.insert(lba, h)
+    }
+    out
+}
+
 /// Sends a batch of compressed extents from `store` in a single TCP RPC frame.
 pub fn ReplClient.send_batch(
     mut c: ReplClient,
@@ -280,7 +376,6 @@ pub fn ReplClient.send_batch(
     flush_after: bool,
 ) -> (u64, u64) needs { IchorSys } fails { EngineError } {
     let b = std.bytes.Bytes.with_capacity(4096u64)
-    // Placeholder for count (filled after filtering)
     b.push_u32_le(0u32)
     let sent_count: u32 = 0u32
     let sent_bytes: u64 = 0u64
@@ -326,6 +421,75 @@ pub fn ReplClient.send_batch(
     (sent_count.to_u64(), sent_bytes)
 }
 
+/// Delta-resyncs a peer replica by comparing LBA xxHash64 digests and shipping
+/// only missing, modified, or discarded extents in compressed batches.
+pub fn delta_resync_peer(
+    mut store: PoolStore,
+    mut client: ReplClient,
+    vol_id: str,
+) -> (u64, u64) needs { IchorSys } fails { EngineError } {
+    store.flush_volume_dirty(vol_id)?
+    let (vsize, vepoch, vcomp) = match store.volumes.get_view(vol_id) {
+        .Some(v) => (v.size_bytes, v.epoch, v.compression),
+        .None => fail EngineError { code: "not_found", message: "volume ${vol_id} not found" },
+    }
+    client.ensure_volume(vol_id, vsize, vepoch, vcomp)?
+    let remote_hashes = client.list_lba_hashes(vol_id)?
+
+    let diff_items: Vec<AsyncPendingExtent> = []
+    let now = monotonic_ns()
+
+    // 1. Find extents missing on peer or with a different xxHash64
+    if store.volumes.get_view(vol_id) is .Some(v) {
+        for lba in v.extents.keys_view() {
+            if v.extents.lookup(lba) is .Some(er) {
+                let need = match remote_hashes.lookup(lba) {
+                    .Some(rh) => rh != er.data_xxh64,
+                    .None => true,
+                }
+                if need {
+                    diff_items.push(AsyncPendingExtent {
+                        vol_id: vol_id.clone(),
+                        lba: lba,
+                        epoch: vepoch,
+                        enqueued_ns: now,
+                        is_discard: false,
+                    })
+                }
+            }
+        }
+        // 2. Find extents that exist on peer but were discarded on primary
+        for rlba in remote_hashes.keys_view() {
+            if !v.extents.contains(rlba) {
+                diff_items.push(AsyncPendingExtent {
+                    vol_id: vol_id.clone(),
+                    lba: rlba,
+                    epoch: vepoch,
+                    enqueued_ns: now,
+                    is_discard: true,
+                })
+            }
+        }
+    }
+
+    if diff_items.is_empty() {
+        return (0u64, 0u64)
+    }
+
+    let total_sent: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    let cursor: u64 = 0u64
+    while cursor < diff_items.len() {
+        let end = if cursor + 32u64 < diff_items.len() { cursor + 32u64 } else { diff_items.len() }
+        let is_last = end == diff_items.len()
+        let (cnt, bytes) = client.send_batch(mut store, diff_items.view_of()[cursor..end], is_last)?
+        total_sent = total_sent + cnt
+        total_bytes = total_bytes + bytes
+        cursor = end
+    }
+    (total_sent, total_bytes)
+}
+
 /// Hydrates all allocated extents of a volume from a remote primary into `store`.
 pub fn hydrate_volume_from_peer(
     mut store: PoolStore,
@@ -351,13 +515,19 @@ pub fn hydrate_volume_from_peer(
 }
 
 /// Handles one incoming replication RPC frame against `store` and writes the response frame.
-pub fn handle_repl_frame(mut store: PoolStore, mut metrics: ReplMetrics, fd: RawFd, req: ReplFrame) needs { IchorSys } fails { EngineError } {
+pub fn handle_repl_frame_keyed(
+    mut store: PoolStore,
+    mut metrics: ReplMetrics,
+    fd: RawFd,
+    req: ReplFrame,
+    key: [u8],
+) needs { IchorSys } fails { EngineError } {
     metrics.bytes_recv = metrics.bytes_recv + req.body.len()
     let r = std.bytes.Reader.new(req.body.view_of())
     let fua = (req.flags & REPL_FLAG_FUA) != 0u16
 
     if req.op == REPL_OP_PING {
-        write_repl_frame(fd, req.op, REPL_STATUS_OK, req.req_id, req.epoch, "pong")?
+        write_repl_frame_keyed(fd, req.op, REPL_STATUS_OK, req.req_id, req.epoch, "pong", key)?
         return
     }
 
@@ -374,7 +544,7 @@ pub fn handle_repl_frame(mut store: PoolStore, mut metrics: ReplMetrics, fd: Raw
             }
         }
         match res {
-            .Ok(_) => write_repl_frame(fd, req.op, REPL_STATUS_OK, req.req_id, req.epoch, [])?,
+            .Ok(_) => write_repl_frame_keyed(fd, req.op, REPL_STATUS_OK, req.req_id, req.epoch, [], key)?,
             .Err(err) => {
                 let st = if err.code == "fenced" {
                     metrics.fenced_rejections = metrics.fenced_rejections + 1u64
@@ -383,7 +553,7 @@ pub fn handle_repl_frame(mut store: PoolStore, mut metrics: ReplMetrics, fd: Raw
                     metrics.errors = metrics.errors + 1u64
                     REPL_STATUS_ERR
                 }
-                write_repl_frame(fd, req.op, st, req.req_id, req.epoch, err.message)?
+                write_repl_frame_keyed(fd, req.op, st, req.req_id, req.epoch, err.message, key)?
             }
         }
         return
@@ -406,7 +576,7 @@ pub fn handle_repl_frame(mut store: PoolStore, mut metrics: ReplMetrics, fd: Raw
         match res {
             .Ok(_) => {
                 metrics.extents_replicated = metrics.extents_replicated + 1u64
-                write_repl_frame(fd, req.op, REPL_STATUS_OK, req.req_id, req.epoch, [])?
+                write_repl_frame_keyed(fd, req.op, REPL_STATUS_OK, req.req_id, req.epoch, [], key)?
             }
             .Err(err) => {
                 let st = if err.code == "fenced" {
@@ -416,7 +586,7 @@ pub fn handle_repl_frame(mut store: PoolStore, mut metrics: ReplMetrics, fd: Raw
                     metrics.errors = metrics.errors + 1u64
                     REPL_STATUS_ERR
                 }
-                write_repl_frame(fd, req.op, st, req.req_id, req.epoch, err.message)?
+                write_repl_frame_keyed(fd, req.op, st, req.req_id, req.epoch, err.message, key)?
             }
         }
         return
@@ -430,10 +600,10 @@ pub fn handle_repl_frame(mut store: PoolStore, mut metrics: ReplMetrics, fd: Raw
             store.discard_range(vol_id, lba * esz, esz)?
         }
         match res {
-            .Ok(_) => write_repl_frame(fd, req.op, REPL_STATUS_OK, req.req_id, req.epoch, [])?,
+            .Ok(_) => write_repl_frame_keyed(fd, req.op, REPL_STATUS_OK, req.req_id, req.epoch, [], key)?,
             .Err(err) => {
                 metrics.errors = metrics.errors + 1u64
-                write_repl_frame(fd, req.op, REPL_STATUS_ERR, req.req_id, req.epoch, err.message)?
+                write_repl_frame_keyed(fd, req.op, REPL_STATUS_ERR, req.req_id, req.epoch, err.message, key)?
             }
         }
         return
@@ -442,10 +612,10 @@ pub fn handle_repl_frame(mut store: PoolStore, mut metrics: ReplMetrics, fd: Raw
     if req.op == REPL_OP_FLUSH {
         let res = try store.flush()
         match res {
-            .Ok(_) => write_repl_frame(fd, req.op, REPL_STATUS_OK, req.req_id, req.epoch, [])?,
+            .Ok(_) => write_repl_frame_keyed(fd, req.op, REPL_STATUS_OK, req.req_id, req.epoch, [], key)?,
             .Err(err) => {
                 metrics.errors = metrics.errors + 1u64
-                write_repl_frame(fd, req.op, REPL_STATUS_ERR, req.req_id, req.epoch, err.message)?
+                write_repl_frame_keyed(fd, req.op, REPL_STATUS_ERR, req.req_id, req.epoch, err.message, key)?
             }
         }
         return
@@ -456,18 +626,15 @@ pub fn handle_repl_frame(mut store: PoolStore, mut metrics: ReplMetrics, fd: Raw
             let vol_id = read_len_str(mut r)?
             let off = r.u64_le() ?? 0u64
             let len = (r.u32_le() ?? 0u32).to_u64()
-            let buf: Vec<u8> = Vec.with_capacity<u8>(len)
-            for _ in 0u64..len {
-                buf.push(0u8)
-            }
+            let buf = make_zero_vec(len)
             store.read_range(vol_id, off, mut buf.view_of_mut())?
             buf
         }
         match res {
-            .Ok(buf) => write_repl_frame(fd, req.op, REPL_STATUS_OK, req.req_id, req.epoch, buf.view_of())?,
+            .Ok(buf) => write_repl_frame_keyed(fd, req.op, REPL_STATUS_OK, req.req_id, req.epoch, buf.view_of(), key)?,
             .Err(err) => {
                 metrics.errors = metrics.errors + 1u64
-                write_repl_frame(fd, req.op, REPL_STATUS_ERR, req.req_id, req.epoch, err.message)?
+                write_repl_frame_keyed(fd, req.op, REPL_STATUS_ERR, req.req_id, req.epoch, err.message, key)?
             }
         }
         return
@@ -485,10 +652,10 @@ pub fn handle_repl_frame(mut store: PoolStore, mut metrics: ReplMetrics, fd: Raw
             store.write_range(vol_id, off, data, fua)?
         }
         match res {
-            .Ok(_) => write_repl_frame(fd, req.op, REPL_STATUS_OK, req.req_id, req.epoch, [])?,
+            .Ok(_) => write_repl_frame_keyed(fd, req.op, REPL_STATUS_OK, req.req_id, req.epoch, [], key)?,
             .Err(err) => {
                 metrics.errors = metrics.errors + 1u64
-                write_repl_frame(fd, req.op, REPL_STATUS_ERR, req.req_id, req.epoch, err.message)?
+                write_repl_frame_keyed(fd, req.op, REPL_STATUS_ERR, req.req_id, req.epoch, err.message, key)?
             }
         }
         return
@@ -497,6 +664,7 @@ pub fn handle_repl_frame(mut store: PoolStore, mut metrics: ReplMetrics, fd: Raw
     if req.op == REPL_OP_LIST_LBAS {
         let res = try {
             let vol_id = read_len_str(mut r)?
+            store.flush_volume_dirty(vol_id)?
             let b = std.bytes.Bytes.new()
             match store.volumes.get_view(vol_id) {
                 .Some(v) => {
@@ -510,8 +678,34 @@ pub fn handle_repl_frame(mut store: PoolStore, mut metrics: ReplMetrics, fd: Raw
             b.into_vec()
         }
         match res {
-            .Ok(buf) => write_repl_frame(fd, req.op, REPL_STATUS_OK, req.req_id, req.epoch, buf.view_of())?,
-            .Err(err) => write_repl_frame(fd, req.op, REPL_STATUS_ERR, req.req_id, req.epoch, err.message)?,
+            .Ok(buf) => write_repl_frame_keyed(fd, req.op, REPL_STATUS_OK, req.req_id, req.epoch, buf.view_of(), key)?,
+            .Err(err) => write_repl_frame_keyed(fd, req.op, REPL_STATUS_ERR, req.req_id, req.epoch, err.message, key)?,
+        }
+        return
+    }
+
+    if req.op == REPL_OP_LIST_LBA_HASHES {
+        let res = try {
+            let vol_id = read_len_str(mut r)?
+            store.flush_volume_dirty(vol_id)?
+            let b = std.bytes.Bytes.new()
+            match store.volumes.get_view(vol_id) {
+                .Some(v) => {
+                    b.push_u32_le(v.extents.len().to_u32())
+                    for lba in v.extents.keys_view() {
+                        if v.extents.lookup(lba) is .Some(er) {
+                            b.push_u64_le(lba)
+                            b.push_u64_le(er.data_xxh64)
+                        }
+                    }
+                }
+                .None => fail EngineError { code: "not_found", message: "volume ${vol_id} not found" },
+            }
+            b.into_vec()
+        }
+        match res {
+            .Ok(buf) => write_repl_frame_keyed(fd, req.op, REPL_STATUS_OK, req.req_id, req.epoch, buf.view_of(), key)?,
+            .Err(err) => write_repl_frame_keyed(fd, req.op, REPL_STATUS_ERR, req.req_id, req.epoch, err.message, key)?,
         }
         return
     }
@@ -545,7 +739,7 @@ pub fn handle_repl_frame(mut store: PoolStore, mut metrics: ReplMetrics, fd: Raw
             }
         }
         match res {
-            .Ok(_) => write_repl_frame(fd, req.op, REPL_STATUS_OK, req.req_id, req.epoch, [])?,
+            .Ok(_) => write_repl_frame_keyed(fd, req.op, REPL_STATUS_OK, req.req_id, req.epoch, [], key)?,
             .Err(err) => {
                 let st = if err.code == "fenced" {
                     metrics.fenced_rejections = metrics.fenced_rejections + 1u64
@@ -554,11 +748,16 @@ pub fn handle_repl_frame(mut store: PoolStore, mut metrics: ReplMetrics, fd: Raw
                     metrics.errors = metrics.errors + 1u64
                     REPL_STATUS_ERR
                 }
-                write_repl_frame(fd, req.op, st, req.req_id, req.epoch, err.message)?
+                write_repl_frame_keyed(fd, req.op, st, req.req_id, req.epoch, err.message, key)?
             }
         }
         return
     }
 
-    write_repl_frame(fd, req.op, REPL_STATUS_ERR, req.req_id, req.epoch, "unknown repl op")?
+    write_repl_frame_keyed(fd, req.op, REPL_STATUS_ERR, req.req_id, req.epoch, "unknown repl op", key)?
+}
+
+pub fn handle_repl_frame(mut store: PoolStore, mut metrics: ReplMetrics, fd: RawFd, req: ReplFrame) needs { IchorSys } fails { EngineError } {
+    let empty: [u8; 0] = []
+    handle_repl_frame_keyed(mut store, mut metrics, fd, req, empty)?
 }

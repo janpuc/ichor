@@ -24,6 +24,21 @@ func deterministicID(prefix, name string) string {
 	return fmt.Sprintf("%s-%s", prefix, hex.EncodeToString(sum[:8]))
 }
 
+func isRWXCaps(caps []*csipb.VolumeCapability) bool {
+	for _, c := range caps {
+		if c == nil || c.GetAccessMode() == nil {
+			continue
+		}
+		switch c.GetAccessMode().GetMode() {
+		case csipb.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER,
+			csipb.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY,
+			csipb.VolumeCapability_AccessMode_MULTI_NODE_SINGLE_WRITER:
+			return true
+		}
+	}
+	return false
+}
+
 func validateVolumeCaps(caps []*csipb.VolumeCapability) error {
 	if len(caps) == 0 {
 		return status.Error(codes.InvalidArgument, "volume capabilities missing")
@@ -38,6 +53,12 @@ func validateVolumeCaps(caps []*csipb.VolumeCapability) error {
 			csipb.VolumeCapability_AccessMode_SINGLE_NODE_READER_ONLY,
 			csipb.VolumeCapability_AccessMode_SINGLE_NODE_SINGLE_WRITER,
 			csipb.VolumeCapability_AccessMode_SINGLE_NODE_MULTI_WRITER:
+		case csipb.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER,
+			csipb.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY,
+			csipb.VolumeCapability_AccessMode_MULTI_NODE_SINGLE_WRITER:
+			if c.GetBlock() != nil {
+				return status.Error(codes.InvalidArgument, "multi-node RWX is only supported for Filesystem volumes")
+			}
 		default:
 			return status.Errorf(codes.InvalidArgument, "unsupported access mode %v", mode)
 		}
@@ -48,13 +69,18 @@ func validateVolumeCaps(caps []*csipb.VolumeCapability) error {
 	return nil
 }
 
-func (d *Driver) pickNodesLocked(req *csipb.CreateVolumeRequest, replicas int) ([]NodePeer, error) {
+func (d *Driver) pickNodesLocked(req *csipb.CreateVolumeRequest, pool string, replicas int) ([]NodePeer, error) {
 	if len(d.peers) == 0 {
 		return nil, status.Error(codes.Unavailable, "no ichor storage nodes registered")
 	}
 	all := make([]NodePeer, 0, len(d.peers))
 	for _, p := range d.peers {
-		all = append(all, p)
+		if p.HasPool(pool) {
+			all = append(all, p)
+		}
+	}
+	if len(all) == 0 {
+		return nil, status.Errorf(codes.Unavailable, "no ichor storage nodes advertise pool %q", pool)
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].NodeName < all[j].NodeName })
 
@@ -64,7 +90,7 @@ func (d *Driver) pickNodesLocked(req *csipb.CreateVolumeRequest, replicas int) (
 	if topo := req.GetAccessibilityRequirements(); topo != nil {
 		for _, pref := range topo.GetPreferred() {
 			if nodeName, ok := pref.GetSegments()[TopologyNodeKey]; ok {
-				if p, exists := d.peers[nodeName]; exists && !seen[nodeName] {
+				if p, exists := d.peers[nodeName]; exists && p.HasPool(pool) && !seen[nodeName] {
 					ordered = append(ordered, p)
 					seen[nodeName] = true
 				}
@@ -72,7 +98,7 @@ func (d *Driver) pickNodesLocked(req *csipb.CreateVolumeRequest, replicas int) (
 		}
 		for _, reqSeg := range topo.GetRequisite() {
 			if nodeName, ok := reqSeg.GetSegments()[TopologyNodeKey]; ok {
-				if p, exists := d.peers[nodeName]; exists && !seen[nodeName] {
+				if p, exists := d.peers[nodeName]; exists && p.HasPool(pool) && !seen[nodeName] {
 					ordered = append(ordered, p)
 					seen[nodeName] = true
 				}
@@ -149,9 +175,18 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csipb.CreateVolumeReques
 	}
 
 	params := req.GetParameters()
+	poolName := strings.TrimSpace(params[ParamPool])
+	if poolName == "" {
+		poolName = DefaultPoolName
+	}
 	replMode := strings.ToLower(params[ParamReplMode])
 	if replMode == "" {
 		replMode = "local"
+	}
+	isRWX := isRWXCaps(req.GetVolumeCapabilities())
+	if isRWX && replMode == "local" {
+		// Default RWX volumes to async replication if storage class did not override
+		replMode = "async"
 	}
 	replicas := 1
 	if replMode == "async" || replMode == "sync" {
@@ -159,12 +194,31 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csipb.CreateVolumeReques
 	}
 	if rs := params[ParamReplicas]; rs != "" {
 		if n, err := strconv.Atoi(rs); err == nil && n >= 1 {
+			if n > 3 {
+				n = 3
+			}
 			replicas = n
 		}
 	}
 	compression := true
 	if cs := strings.ToLower(params[ParamCompression]); cs == "false" || cs == "0" || cs == "off" {
 		compression = false
+	}
+	encrypted := false
+	if es := strings.ToLower(params[ParamEncrypted]); es == "true" || es == "1" || es == "on" {
+		encrypted = true
+	}
+	quorumPolicy := strings.ToLower(params[ParamQuorumPolicy])
+	if quorumPolicy == "" {
+		if replMode == "sync" && replicas == 2 {
+			quorumPolicy = "auto-failover"
+		} else {
+			quorumPolicy = "strict"
+		}
+	}
+	fsType := params["csi.storage.k8s.io/fstype"]
+	if fsType == "" {
+		fsType = "ext4"
 	}
 
 	d.mu.Lock()
@@ -203,7 +257,7 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csipb.CreateVolumeReques
 		}
 	}
 
-	nodes, err := d.pickNodesLocked(req, replicas)
+	nodes, err := d.pickNodesLocked(req, poolName, replicas)
 	if err != nil {
 		d.mu.Unlock()
 		return nil, err
@@ -222,23 +276,24 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csipb.CreateVolumeReques
 
 	volID := deterministicID("ichor", name)
 	primary := nodes[0]
+	primCli := primary.PoolClient(poolName)
 
 	if srcSnap != nil {
-		if err := primary.Client.CloneVolume(ctx, volID, srcSnap.ID, uint64(sizeBytes), replMode, compression); err != nil {
+		if err := primCli.CloneVolume(ctx, volID, srcSnap.ID, uint64(sizeBytes), replMode, compression); err != nil {
 			return nil, status.Errorf(codes.Internal, "clone volume from snapshot: %v", err)
 		}
 	} else if srcVol != nil {
 		tmpSnap := deterministicID("clonesnap", volID)
-		if err := primary.Client.CreateSnapshot(ctx, tmpSnap, srcVol.ID); err != nil {
+		if err := primCli.CreateSnapshot(ctx, tmpSnap, srcVol.ID); err != nil {
 			return nil, status.Errorf(codes.Internal, "snapshot source volume for clone: %v", err)
 		}
-		if err := primary.Client.CloneVolume(ctx, volID, tmpSnap, uint64(sizeBytes), replMode, compression); err != nil {
-			_ = primary.Client.DeleteSnapshot(ctx, tmpSnap)
+		if err := primCli.CloneVolume(ctx, volID, tmpSnap, uint64(sizeBytes), replMode, compression); err != nil {
+			_ = primCli.DeleteSnapshot(ctx, tmpSnap)
 			return nil, status.Errorf(codes.Internal, "clone volume: %v", err)
 		}
-		_ = primary.Client.DeleteSnapshot(ctx, tmpSnap)
+		_ = primCli.DeleteSnapshot(ctx, tmpSnap)
 	} else {
-		if err := primary.Client.CreateVolume(ctx, volID, uint64(sizeBytes), replMode, compression); err != nil {
+		if err := primCli.CreateVolumeExt(ctx, volID, uint64(sizeBytes), replMode, compression, encrypted); err != nil {
 			if !engineclient.IsCode(err, "exists") {
 				return nil, status.Errorf(codes.Internal, "create volume on primary %s: %v", primary.NodeName, err)
 			}
@@ -248,25 +303,47 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csipb.CreateVolumeReques
 	var replicaNames []string
 	var peerAddrs []string
 	for _, rep := range nodes[1:] {
-		if err := rep.Client.CreateVolume(ctx, volID, uint64(sizeBytes), replMode, compression); err != nil && !engineclient.IsCode(err, "exists") {
+		repCli := rep.PoolClient(poolName)
+		if err := repCli.CreateVolumeExt(ctx, volID, uint64(sizeBytes), replMode, compression, encrypted); err != nil && !engineclient.IsCode(err, "exists") {
 			return nil, status.Errorf(codes.Internal, "create replica on %s: %v", rep.NodeName, err)
 		}
 		replicaNames = append(replicaNames, rep.NodeName)
-		peerAddrs = append(peerAddrs, fmt.Sprintf("%s:%d", rep.ReplHost, rep.ReplPort))
+		rh, rp := rep.PoolReplEndpoint(poolName)
+		peerAddrs = append(peerAddrs, fmt.Sprintf("%s:%d", rh, rp))
 	}
 	if len(peerAddrs) > 0 {
-		if err := primary.Client.SetPeers(ctx, volID, peerAddrs); err != nil {
+		if err := primCli.SetPeers(ctx, volID, peerAddrs); err != nil {
 			return nil, status.Errorf(codes.Internal, "configure replication peers: %v", err)
+		}
+	}
+
+	accessMode := "RWO"
+	shareService := ""
+	if isRWX {
+		accessMode = "RWX"
+		if d.shareManager != nil {
+			prefNodes := append([]string{primary.NodeName}, replicaNames...)
+			ph, pp := primary.PoolReplEndpoint(poolName)
+			svcIP, err := d.shareManager.EnsureShare(ctx, volID, poolName, sizeBytes, fsType, prefNodes, ph, pp)
+			if err != nil {
+				return nil, status.Errorf(codes.Internal, "create RWX share manager for %s: %v", volID, err)
+			}
+			shareService = svcIP
 		}
 	}
 
 	rec := &volumeRecord{
 		ID:           volID,
 		Name:         name,
+		Pool:         poolName,
 		SizeBytes:    sizeBytes,
 		ReplMode:     replMode,
 		Replicas:     len(nodes),
 		Compression:  compression,
+		Encrypted:    encrypted,
+		AccessMode:   accessMode,
+		QuorumPolicy: quorumPolicy,
+		ShareService: shareService,
 		PrimaryNode:  primary.NodeName,
 		ReplicaNodes: replicaNames,
 		Epoch:        1,
@@ -285,10 +362,15 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csipb.CreateVolumeReques
 	healthy := append([]string{primary.NodeName}, replicaNames...)
 	_ = d.crds.UpsertVolume(ctx, volID, v1alpha1.IchorVolumeSpec{
 		VolumeID:     volID,
+		Pool:         poolName,
 		SizeBytes:    uint64(sizeBytes),
 		ReplMode:     replMode,
 		Replicas:     len(nodes),
 		Compression:  compression,
+		Encrypted:    encrypted,
+		AccessMode:   accessMode,
+		QuorumPolicy: quorumPolicy,
+		ShareService: shareService,
 		PrimaryNode:  primary.NodeName,
 		ReplicaNodes: replicaNames,
 		Epoch:        1,
@@ -315,7 +397,7 @@ func prependNode(nodes []NodePeer, first NodePeer, limit int) []NodePeer {
 
 func (d *Driver) toCSIVolume(rec *volumeRecord) *csipb.Volume {
 	var topo []*csipb.Topology
-	if rec.ReplMode == "local" && rec.PrimaryNode != "" {
+	if rec.AccessMode != "RWX" && rec.ReplMode == "local" && rec.PrimaryNode != "" {
 		topo = []*csipb.Topology{{
 			Segments: map[string]string{TopologyNodeKey: rec.PrimaryNode},
 		}}
@@ -325,9 +407,12 @@ func (d *Driver) toCSIVolume(rec *volumeRecord) *csipb.Volume {
 		CapacityBytes:      rec.SizeBytes,
 		AccessibleTopology: topo,
 		VolumeContext: map[string]string{
+			ParamPool:        rec.Pool,
 			ParamReplMode:    rec.ReplMode,
 			ParamCompression: strconv.FormatBool(rec.Compression),
+			ParamEncrypted:   strconv.FormatBool(rec.Encrypted),
 			"primaryNode":    rec.PrimaryNode,
+			"accessMode":     rec.AccessMode,
 		},
 	}
 	if rec.SourceSnapID != "" {
@@ -367,10 +452,20 @@ func (d *Driver) DeleteVolume(ctx context.Context, req *csipb.DeleteVolumeReques
 			targets = append(targets, p)
 		}
 	}
+	poolName := DefaultPoolName
+	isRWX := false
+	if rec != nil {
+		poolName = rec.Pool
+		isRWX = rec.AccessMode == "RWX"
+	}
 	d.mu.Unlock()
 
+	if isRWX && d.shareManager != nil {
+		_ = d.shareManager.DeleteShare(ctx, volID)
+	}
+
 	for _, p := range targets {
-		_ = p.Client.DeleteVolume(ctx, volID)
+		_ = p.PoolClient(poolName).DeleteVolume(ctx, volID)
 	}
 
 	d.mu.Lock()
@@ -425,29 +520,42 @@ func (d *Driver) ControllerPublishVolume(ctx context.Context, req *csipb.Control
 			hasLocal = true
 		}
 	}
-	// Enforce single-node attach exclusivity
-	if len(rec.PublishedTo) > 0 && !rec.PublishedTo[nodeID] {
+	// Enforce single-node attach exclusivity for RWO volumes (RWX permits multi-node attach)
+	if rec.AccessMode != "RWX" && len(rec.PublishedTo) > 0 && !rec.PublishedTo[nodeID] {
 		d.mu.Unlock()
 		return nil, status.Errorf(codes.FailedPrecondition, "volume %q already published to another node", volID)
 	}
 	rec.PublishedTo[nodeID] = true
 	pubCtx := map[string]string{
+		"pool":        rec.Pool,
 		"sizeBytes":   strconv.FormatInt(rec.SizeBytes, 10),
 		"primaryNode": rec.PrimaryNode,
 		"replMode":    rec.ReplMode,
 		"epoch":       strconv.FormatUint(rec.Epoch, 10),
 	}
-	if !hasLocal && primaryPeer.ReplHost != "" {
-		// Remote attach fallback: instruct target node to forward I/O to primary
-		pubCtx["remoteHost"] = primaryPeer.ReplHost
-		pubCtx["remotePort"] = strconv.Itoa(int(primaryPeer.ReplPort))
+	if rec.AccessMode == "RWX" {
+		pubCtx["rwx"] = "true"
+		pubCtx["nfsServer"] = rec.ShareService
+		pubCtx["nfsPort"] = "2049"
+	} else if !hasLocal {
+		ph, pp := primaryPeer.PoolReplEndpoint(rec.Pool)
+		if ph != "" {
+			// Remote attach fallback: instruct target node to forward I/O to primary
+			pubCtx["remoteHost"] = ph
+			pubCtx["remotePort"] = strconv.Itoa(int(pp))
+		}
 	}
 	spec := v1alpha1.IchorVolumeSpec{
 		VolumeID:     rec.ID,
+		Pool:         rec.Pool,
 		SizeBytes:    uint64(rec.SizeBytes),
 		ReplMode:     rec.ReplMode,
 		Replicas:     rec.Replicas,
 		Compression:  rec.Compression,
+		Encrypted:    rec.Encrypted,
+		AccessMode:   rec.AccessMode,
+		QuorumPolicy: rec.QuorumPolicy,
+		ShareService: rec.ShareService,
 		PrimaryNode:  rec.PrimaryNode,
 		ReplicaNodes: rec.ReplicaNodes,
 		Epoch:        rec.Epoch,
@@ -488,8 +596,8 @@ func (d *Driver) ControllerUnpublishVolume(ctx context.Context, req *csipb.Contr
 	d.mu.Unlock()
 
 	// Graceful drain of async replication queue before detaching volume
-	if hasPeer && peer.Client != nil {
-		_, _ = peer.Client.DrainVolume(ctx, volID)
+	if hasPeer && peer.Client != nil && rec != nil && rec.AccessMode != "RWX" {
+		_, _ = peer.PoolClient(rec.Pool).DrainVolume(ctx, volID)
 	}
 
 	if rec != nil {
@@ -599,9 +707,16 @@ func (d *Driver) GetCapacity(ctx context.Context, req *csipb.GetCapacityRequest)
 	}
 	d.mu.RUnlock()
 
+	poolName := DefaultPoolName
+	if params := req.GetParameters(); params != nil && params[ParamPool] != "" {
+		poolName = params[ParamPool]
+	}
 	var totalAvail int64
 	for _, p := range targets {
-		if info, err := p.Client.PoolInfo(ctx); err == nil {
+		if !p.HasPool(poolName) {
+			continue
+		}
+		if info, err := p.PoolClient(poolName).PoolInfo(ctx); err == nil {
 			totalAvail += int64(info.AvailableBytes)
 		}
 	}
@@ -641,10 +756,11 @@ func (d *Driver) CreateSnapshot(ctx context.Context, req *csipb.CreateSnapshotRe
 	}
 	peer := d.peers[vrec.PrimaryNode]
 	sizeBytes := vrec.SizeBytes
+	poolName := vrec.Pool
 	d.mu.Unlock()
 
 	snapID := deterministicID("snap", name)
-	if err := peer.Client.CreateSnapshot(ctx, snapID, srcVolID); err != nil && !engineclient.IsCode(err, "exists") {
+	if err := peer.PoolClient(poolName).CreateSnapshot(ctx, snapID, srcVolID); err != nil && !engineclient.IsCode(err, "exists") {
 		return nil, status.Errorf(codes.Internal, "create snapshot on %s: %v", peer.NodeName, err)
 	}
 
@@ -652,6 +768,7 @@ func (d *Driver) CreateSnapshot(ctx context.Context, req *csipb.CreateSnapshotRe
 	srec := &snapshotRecord{
 		ID:           snapID,
 		Name:         name,
+		Pool:         poolName,
 		SourceVolID:  srcVolID,
 		Node:         peer.NodeName,
 		SizeBytes:    sizeBytes,
@@ -708,7 +825,7 @@ func (d *Driver) DeleteSnapshot(ctx context.Context, req *csipb.DeleteSnapshotRe
 	d.mu.Unlock()
 
 	if hasPeer {
-		_ = peer.Client.DeleteSnapshot(ctx, snapID)
+		_ = peer.PoolClient(srec.Pool).DeleteSnapshot(ctx, snapID)
 	}
 	_ = d.crds.DeleteSnapshot(ctx, snapID)
 	return &csipb.DeleteSnapshotResponse{}, nil
@@ -808,6 +925,7 @@ func (d *Driver) ControllerExpandVolume(ctx context.Context, req *csipb.Controll
 			NodeExpansionRequired: false,
 		}, nil
 	}
+	poolName := rec.Pool
 	targets := []NodePeer{d.peers[rec.PrimaryNode]}
 	for _, rn := range rec.ReplicaNodes {
 		if p, exists := d.peers[rn]; exists {
@@ -817,7 +935,7 @@ func (d *Driver) ControllerExpandVolume(ctx context.Context, req *csipb.Controll
 	d.mu.Unlock()
 
 	for _, p := range targets {
-		if err := p.Client.ResizeVolume(ctx, volID, uint64(reqBytes)); err != nil {
+		if err := p.PoolClient(poolName).ResizeVolume(ctx, volID, uint64(reqBytes)); err != nil {
 			return nil, status.Errorf(codes.Internal, "resize volume on %s: %v", p.NodeName, err)
 		}
 	}
