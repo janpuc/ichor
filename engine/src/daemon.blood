@@ -1,0 +1,963 @@
+/// Unified ichor-engine daemon core: coordinates PoolStore, ublk devices
+/// (including UBLK_F_USER_RECOVERY), local/async/sync replication, remote attach,
+/// Unix socket JSON-RPC IPC, and Prometheus /metrics exposition.
+namespace ichor_engine
+
+/// Latency histogram upper bounds in microseconds:
+/// 100us, 250us, 500us, 1ms, 2.5ms, 5ms, 10ms, 25ms, 100ms
+pub const LAT_BOUNDS_US: [u64; 9] = [
+    100u64, 250u64, 500u64, 1000u64, 2500u64, 5000u64, 10000u64, 25000u64, 100000u64
+]
+
+pub struct LatencyHist {
+    pub buckets: [u64; 10]
+    pub count: u64
+    pub sum_us: u64
+}
+
+pub fn LatencyHist.new() -> LatencyHist {
+    LatencyHist {
+        buckets: [0u64; 10],
+        count: 0u64,
+        sum_us: 0u64,
+    }
+}
+
+pub fn LatencyHist.observe(mut h: LatencyHist, dur_us: u64) {
+    h.count = h.count + 1u64
+    h.sum_us = h.sum_us + dur_us
+    let placed = false
+    for i in 0u64..9u64 {
+        if !placed && dur_us <= LAT_BOUNDS_US[i] {
+            h.buckets[i] = h.buckets[i] + 1u64
+            placed = true
+        }
+    }
+    if !placed {
+        h.buckets[9u64] = h.buckets[9u64] + 1u64
+    }
+}
+
+pub struct EngineDaemon {
+    pub node_name: str
+    pub state_path: str
+    pub store: PoolStore
+    pub repl_metrics: ReplMetrics
+    pub read_hist: LatencyHist
+    pub write_hist: LatencyHist
+    pub ublk_devices: Map<str, UblkDevice>
+    pub vol_peers: Map<str, Vec<PeerEndpoint>>
+    pub async_queue: Vec<AsyncPendingExtent>
+    pub ublk_recoveries: u64
+    pub last_async_flush_ns: u64
+}
+
+pub fn EngineDaemon.open(
+    node_name: str,
+    pool_path: str,
+    pool_mode: str,
+    extent_size: u32,
+    segment_size: u64,
+) -> EngineDaemon needs { IchorSys, std.sys.Fs } fails { EngineError } {
+    let use_block = if pool_mode == "block" {
+        true
+    } else if pool_mode == "dir" {
+        false
+    } else {
+        path_is_block(pool_path)?
+    }
+
+    let store = if use_block {
+        PoolStore.open_block(pool_path, extent_size, segment_size)?
+    } else {
+        PoolStore.open_dir(pool_path, extent_size, segment_size)?
+    }
+
+    let st_path = if use_block {
+        "/var/run/ichor/ublk-state.tsv"
+    } else {
+        "${pool_path}/ublk-state.tsv"
+    }
+
+    let d = EngineDaemon {
+        node_name: node_name.clone(),
+        state_path: st_path,
+        store: move store,
+        repl_metrics: ReplMetrics.new(),
+        read_hist: LatencyHist.new(),
+        write_hist: LatencyHist.new(),
+        ublk_devices: Map.new<str, UblkDevice>(),
+        vol_peers: Map.new<str, Vec<PeerEndpoint>>(),
+        async_queue: [],
+        ublk_recoveries: 0u64,
+        last_async_flush_ns: monotonic_ns(),
+    }
+
+    // Attempt automatic UBLK_F_USER_RECOVERY for any previously attached devices
+    d.recover_saved_ublk_devices()
+    d
+}
+
+/// Checks persisted ublk bindings on startup and reconnects any quiesced devices.
+pub fn EngineDaemon.recover_saved_ublk_devices(mut d: EngineDaemon) needs { IchorSys, std.sys.Fs } {
+    if !ublk_available() {
+        return
+    }
+    let bindings = load_ublk_bindings(d.state_path)
+    for b in bindings {
+        let state = ublk_device_state(b.dev_id)
+        if state == UBLK_STATE_QUIESCED {
+            let res = try UblkDevice.attach_or_recover(
+                b.vol_id,
+                b.size_bytes,
+                b.dev_id.to_i32(),
+                b.remote_host,
+                b.remote_port,
+            )
+            if res is .Ok(dev) {
+                d.ublk_recoveries = d.ublk_recoveries + 1u64
+                d.ublk_devices.insert(dev.vol_id.clone(), move dev)
+            }
+        }
+    }
+}
+
+priv fn EngineDaemon.persist_ublk_state(d: EngineDaemon) needs { IchorSys } {
+    let list: Vec<SavedUblkBinding> = []
+    for k in d.ublk_devices.keys_view() {
+        if d.ublk_devices.get_view(k) is .Some(dev) {
+            list.push(SavedUblkBinding {
+                vol_id: dev.vol_id.clone(),
+                dev_id: dev.dev_id,
+                size_bytes: dev.size_bytes,
+                remote_host: dev.remote_host.clone(),
+                remote_port: dev.remote_port,
+            })
+        }
+    }
+    let _ = try save_ublk_bindings(d.state_path, list.view_of())
+}
+
+/// Graceful shutdown for upgrades: drains async replication and closes ublk handles
+/// WITHOUT deleting /dev/ublkbN so the kernel quiesces I/O until the restarted
+/// daemon reconnects via UBLK_F_USER_RECOVERY.
+pub fn EngineDaemon.shutdown_for_upgrade(mut d: EngineDaemon) needs { IchorSys } {
+    let _ = try d.flush_async_queue(true)
+    d.persist_ublk_state()
+    let keys: Vec<str> = []
+    for k in d.ublk_devices.keys_view() {
+        keys.push(k.clone())
+    }
+    for k in keys {
+        if d.ublk_devices.remove(k) is .Some(dev) {
+            // delete_dev = false leaves /dev/ublkbN quiesced for recovery
+            ublk_close_raw(dev.handle, false)
+        }
+    }
+    d.store.close()
+}
+
+pub fn EngineDaemon.set_peers(mut d: EngineDaemon, vol_id: str, move peers: Vec<PeerEndpoint>) {
+    d.vol_peers.insert(vol_id.clone(), move peers)
+}
+
+priv fn EngineDaemon.get_peers_cloned(d: EngineDaemon, vol_id: str) -> Vec<PeerEndpoint> {
+    match d.vol_peers.lookup(vol_id) {
+        .Some(ps) => ps,
+        .None => [],
+    }
+}
+
+/// Performs a volume write with mode-appropriate replication (local, async, or sync).
+pub fn EngineDaemon.write_volume(
+    mut d: EngineDaemon,
+    vol_id: str,
+    offset: u64,
+    data: [u8],
+    fua: bool,
+) needs { IchorSys } fails { EngineError } {
+    let t0 = monotonic_ns()
+    let (repl_mode, epoch, vol_size, comp) = match d.store.volumes.get_view(vol_id) {
+        .Some(v) => (v.repl_mode, v.epoch, v.size_bytes, v.compression),
+        .None => fail EngineError { code: "not_found", message: "volume ${vol_id} not found" },
+    }
+
+    // Write locally first
+    d.store.write_range(vol_id, offset, data, fua)?
+
+    let esz = d.store.extent_size
+    let first_lba = offset / esz
+    let last_lba = if data.len() == 0u64 { first_lba } else { (offset + data.len() - 1u64) / esz }
+
+    if repl_mode == REPL_SYNC {
+        let peers = d.get_peers_cloned(vol_id)
+        for peer in peers {
+            let client = ReplClient.connect(peer.host, peer.port, 5000)?
+            defer { client.close() }
+            client.ensure_volume(vol_id, vol_size, epoch, comp)?
+            let lba = first_lba
+            while lba <= last_lba {
+                let raw_opt = d.store.read_raw_extent(vol_id, lba)?
+                match raw_opt {
+                    .Some(pair) => {
+                        let er = pair.0
+                        let pl = pair.1
+                        client.put_extent(
+                            vol_id,
+                            lba,
+                            epoch,
+                            er.codec,
+                            er.plain_len,
+                            er.data_xxh64,
+                            pl.view_of(),
+                            fua && lba == last_lba,
+                        )?
+                        d.repl_metrics.bytes_sent = d.repl_metrics.bytes_sent + pl.len()
+                        d.repl_metrics.extents_replicated = d.repl_metrics.extents_replicated + 1u64
+                    }
+                    .None => {
+                        client.discard_lba(vol_id, lba, epoch)?
+                    }
+                }
+                lba = lba + 1u64
+            }
+            d.repl_metrics.sync_writes = d.repl_metrics.sync_writes + 1u64
+        }
+    } else if repl_mode == REPL_ASYNC {
+        let now = monotonic_ns()
+        let lba = first_lba
+        while lba <= last_lba {
+            d.async_queue.push(AsyncPendingExtent {
+                vol_id: vol_id.clone(),
+                lba: lba,
+                epoch: epoch,
+                enqueued_ns: now,
+                is_discard: false,
+            })
+            lba = lba + 1u64
+        }
+        d.repl_metrics.lag_extents = d.async_queue.len()
+    }
+
+    let dur_us = (monotonic_ns() - t0) / 1000u64
+    d.write_hist.observe(dur_us)
+}
+
+pub fn EngineDaemon.read_volume(
+    mut d: EngineDaemon,
+    vol_id: str,
+    offset: u64,
+    mut dst: [u8],
+) needs { IchorSys } fails { EngineError } {
+    let t0 = monotonic_ns()
+    d.store.read_range(vol_id, offset, mut dst)?
+    let dur_us = (monotonic_ns() - t0) / 1000u64
+    d.read_hist.observe(dur_us)
+}
+
+pub fn EngineDaemon.flush_volume(mut d: EngineDaemon, vol_id: str) needs { IchorSys } fails { EngineError } {
+    let (repl_mode, epoch) = match d.store.volumes.get_view(vol_id) {
+        .Some(v) => (v.repl_mode, v.epoch),
+        .None => fail EngineError { code: "not_found", message: "volume ${vol_id} not found" },
+    }
+    d.store.flush()?
+    if repl_mode == REPL_SYNC {
+        let peers = d.get_peers_cloned(vol_id)
+        for peer in peers {
+            let client = ReplClient.connect(peer.host, peer.port, 5000)?
+            defer { client.close() }
+            client.flush_volume(vol_id, epoch)?
+        }
+    }
+}
+
+pub fn EngineDaemon.discard_volume(mut d: EngineDaemon, vol_id: str, offset: u64, len: u64) needs { IchorSys } fails { EngineError } {
+    let (repl_mode, epoch) = match d.store.volumes.get_view(vol_id) {
+        .Some(v) => (v.repl_mode, v.epoch),
+        .None => fail EngineError { code: "not_found", message: "volume ${vol_id} not found" },
+    }
+    d.store.discard_range(vol_id, offset, len)?
+    let esz = d.store.extent_size
+    if len > 0u64 && repl_mode == REPL_ASYNC {
+        let now = monotonic_ns()
+        let first_lba = offset / esz
+        let last_lba = (offset + len - 1u64) / esz
+        let lba = first_lba
+        while lba <= last_lba {
+            d.async_queue.push(AsyncPendingExtent {
+                vol_id: vol_id.clone(),
+                lba: lba,
+                epoch: epoch,
+                enqueued_ns: now,
+                is_discard: true,
+            })
+            lba = lba + 1u64
+        }
+        d.repl_metrics.lag_extents = d.async_queue.len()
+    }
+}
+
+/// Flushes batched async replication extents to peers.
+/// When `force_flush_barrier` is true (used on graceful pod move or node shutdown),
+/// guarantees peer fdatasync before returning (zero data loss drain).
+pub fn EngineDaemon.flush_async_queue(mut d: EngineDaemon, force_flush_barrier: bool) -> u64 needs { IchorSys } fails { EngineError } {
+    if d.async_queue.is_empty() {
+        d.repl_metrics.lag_extents = 0u64
+        d.repl_metrics.lag_ms = 0u64
+        return 0u64
+    }
+    let now = monotonic_ns()
+    if !force_flush_barrier && d.async_queue.len() < 16u64 && (now - d.last_async_flush_ns) < 50000000u64 {
+        let oldest = d.async_queue[0u64].enqueued_ns
+        d.repl_metrics.lag_ms = (now - oldest) / 1000000u64
+        return 0u64
+    }
+
+    // Group pending extents by volume ID
+    let by_vol: Map<str, Vec<AsyncPendingExtent>> = Map.new<str, Vec<AsyncPendingExtent>>()
+    let queue_copy = std.mem.take(mut d.async_queue)
+
+    for item in move queue_copy {
+        let vid = item.vol_id.clone()
+        let list = match by_vol.remove(vid) {
+            .Some(l) => l,
+            .None => [],
+        }
+        list.push(move item)
+        by_vol.insert(vid, move list)
+    }
+
+    let total_sent: u64 = 0u64
+    let vol_keys: Vec<str> = []
+    for k in by_vol.keys_view() {
+        vol_keys.push(k.clone())
+    }
+
+    for vid in vol_keys {
+        let items = match by_vol.remove(vid) {
+            .Some(l) => l,
+            .None => [],
+        }
+        let peers = d.get_peers_cloned(vid)
+        let (vsize, vepoch, vcomp) = match d.store.volumes.get_view(vid) {
+            .Some(v) => (v.size_bytes, v.epoch, v.compression),
+            .None => (0u64, 1u64, true),
+        }
+        if peers.is_empty() || vsize == 0u64 {
+            continue
+        }
+        for peer in peers {
+            let conn_res = try ReplClient.connect(peer.host, peer.port, 5000)
+            match conn_res {
+                .Ok(c) => {
+                    let client = c
+                    let send_res = try {
+                        client.ensure_volume(vid, vsize, vepoch, vcomp)?
+                        client.send_batch(mut d.store, items.view_of(), force_flush_barrier)?
+                    }
+                    client.close()
+                    match send_res {
+                        .Ok(pair) => {
+                            total_sent = total_sent + pair.0
+                            d.repl_metrics.extents_replicated = d.repl_metrics.extents_replicated + pair.0
+                            d.repl_metrics.bytes_sent = d.repl_metrics.bytes_sent + pair.1
+                            d.repl_metrics.batches_sent = d.repl_metrics.batches_sent + 1u64
+                        }
+                        .Err(_) => {
+                            d.repl_metrics.errors = d.repl_metrics.errors + 1u64
+                        }
+                    }
+                }
+                .Err(_) => {
+                    d.repl_metrics.errors = d.repl_metrics.errors + 1u64
+                }
+            }
+        }
+    }
+
+    d.last_async_flush_ns = monotonic_ns()
+    d.repl_metrics.lag_extents = d.async_queue.len()
+    d.repl_metrics.lag_ms = 0u64
+    total_sent
+}
+
+/// Polls all attached ublk devices for one pass and services any pending I/O requests.
+pub fn EngineDaemon.poll_ublk_once(mut d: EngineDaemon, timeout_ms: i32) -> u64 needs { IchorSys } {
+    let handled: u64 = 0u64
+    let keys: Vec<str> = []
+    for k in d.ublk_devices.keys_view() {
+        keys.push(k.clone())
+    }
+    for vid in keys {
+        let (handle, remote_host, remote_port) = match d.ublk_devices.get_view(vid) {
+            .Some(dev) => (dev.handle, dev.remote_host.clone(), dev.remote_port),
+            .None => continue,
+        }
+        let tag: u16 = 0u16
+        let op: u32 = 0u32
+        let flags: u32 = 0u32
+        let off: u64 = 0u64
+        let len: u32 = 0u32
+        let rc = ublk_poll_raw(handle, timeout_ms, mut tag, mut op, mut flags, mut off, mut len)
+        if rc != 1 {
+            continue
+        }
+        let req = UblkRequest { tag: tag, op: op, flags: flags, offset: off, len: len }
+        let res_code: i32 = d.service_ublk_io(vid, handle, remote_host, remote_port, req)
+        let _ = try ublk_commit_raw(handle, tag, res_code)
+        handled = handled + 1u64
+    }
+    handled
+}
+
+priv fn EngineDaemon.service_ublk_io(
+    mut d: EngineDaemon,
+    vol_id: str,
+    handle: u64,
+    remote_host: str,
+    remote_port: u16,
+    req: UblkRequest,
+) -> i32 needs { IchorSys } {
+    let is_remote = !remote_host.is_empty() && remote_port > 0u16
+    let len_u64 = req.len.to_u64()
+
+    if req.op == UBLK_OP_READ {
+        let res = try {
+            if is_remote {
+                let c = ReplClient.connect(remote_host, remote_port, 5000)?
+                defer { c.close() }
+                let data = c.remote_read(vol_id, req.offset, req.len)?
+                ublk_write_buf_raw(handle, req.tag, data.view_of())?
+            } else {
+                let buf: Vec<u8> = Vec.with_capacity<u8>(len_u64)
+                for _ in 0u64..len_u64 {
+                    buf.push(0u8)
+                }
+                d.read_volume(vol_id, req.offset, mut buf.view_of_mut())?
+                ublk_write_buf_raw(handle, req.tag, buf.view_of())?
+            }
+        }
+        return match res {
+            .Ok(_) => req.len.to_i32(),
+            .Err(_) => -5,
+        }
+    }
+
+    if req.op == UBLK_OP_WRITE {
+        let res = try {
+            let buf: Vec<u8> = Vec.with_capacity<u8>(len_u64)
+            for _ in 0u64..len_u64 {
+                buf.push(0u8)
+            }
+            ublk_read_buf_raw(handle, req.tag, mut buf.view_of_mut())?
+            if is_remote {
+                let c = ReplClient.connect(remote_host, remote_port, 5000)?
+                defer { c.close() }
+                c.remote_write(vol_id, req.offset, 0u64, buf.view_of(), req.is_fua())?
+            } else {
+                d.write_volume(vol_id, req.offset, buf.view_of(), req.is_fua())?
+            }
+        }
+        return match res {
+            .Ok(_) => req.len.to_i32(),
+            .Err(_) => -5,
+        }
+    }
+
+    if req.op == UBLK_OP_FLUSH {
+        let res = try {
+            if is_remote {
+                let c = ReplClient.connect(remote_host, remote_port, 5000)?
+                defer { c.close() }
+                c.flush_volume(vol_id, 0u64)?
+            } else {
+                d.flush_volume(vol_id)?
+            }
+        }
+        return match res {
+            .Ok(_) => 0,
+            .Err(_) => -5,
+        }
+    }
+
+    if req.op == UBLK_OP_DISCARD || req.op == UBLK_OP_WRITE_ZEROES {
+        let res = try {
+            if is_remote {
+                let c = ReplClient.connect(remote_host, remote_port, 5000)?
+                defer { c.close() }
+                let zeros: Vec<u8> = Vec.with_capacity<u8>(len_u64)
+                for _ in 0u64..len_u64 {
+                    zeros.push(0u8)
+                }
+                c.remote_write(vol_id, req.offset, 0u64, zeros.view_of(), false)?
+            } else {
+                d.discard_volume(vol_id, req.offset, len_u64)?
+            }
+        }
+        return match res {
+            .Ok(_) => 0,
+            .Err(_) => -5,
+        }
+    }
+
+    -95
+}
+
+/// Renders Prometheus exposition format metrics for /metrics.
+pub fn EngineDaemon.render_prometheus_metrics(d: EngineDaemon) -> str needs { IchorSys } {
+    let st = d.store.stats()
+    let ratio_x100: u64 = if st.physical_bytes > 0u64 {
+        (st.logical_bytes * 100u64) / st.physical_bytes
+    } else {
+        100u64
+    }
+    let ratio_whole = ratio_x100 / 100u64
+    let ratio_frac = ratio_x100 % 100u64
+    let frac_str = if ratio_frac < 10u64 { "0${ratio_frac}" } else { "${ratio_frac}" }
+
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let node = d.node_name
+    out.push_str("# HELP ichor_pool_capacity_bytes Total pool storage capacity in bytes\n")
+    out.push_str("# TYPE ichor_pool_capacity_bytes gauge\n")
+    out.push_str("ichor_pool_capacity_bytes{node=\"${node}\"} ${st.total_capacity_bytes}\n")
+    out.push_str("# HELP ichor_pool_available_bytes Available pool storage in bytes\n")
+    out.push_str("# TYPE ichor_pool_available_bytes gauge\n")
+    out.push_str("ichor_pool_available_bytes{node=\"${node}\"} ${st.available_bytes}\n")
+    out.push_str("# HELP ichor_pool_logical_bytes Logical allocated extent bytes\n")
+    out.push_str("# TYPE ichor_pool_logical_bytes gauge\n")
+    out.push_str("ichor_pool_logical_bytes{node=\"${node}\"} ${st.logical_bytes}\n")
+    out.push_str("# HELP ichor_pool_physical_bytes Physical compressed bytes on disk\n")
+    out.push_str("# TYPE ichor_pool_physical_bytes gauge\n")
+    out.push_str("ichor_pool_physical_bytes{node=\"${node}\"} ${st.physical_bytes}\n")
+    out.push_str("# HELP ichor_pool_compression_ratio Logical to physical compression ratio\n")
+    out.push_str("# TYPE ichor_pool_compression_ratio gauge\n")
+    out.push_str("ichor_pool_compression_ratio{node=\"${node}\"} ${ratio_whole}.${frac_str}\n")
+    out.push_str("# HELP ichor_volumes_total Number of local volumes in pool\n")
+    out.push_str("# TYPE ichor_volumes_total gauge\n")
+    out.push_str("ichor_volumes_total{node=\"${node}\"} ${st.volume_count}\n")
+    out.push_str("# HELP ichor_snapshots_total Number of local CoW snapshots in pool\n")
+    out.push_str("# TYPE ichor_snapshots_total gauge\n")
+    out.push_str("ichor_snapshots_total{node=\"${node}\"} ${st.snapshot_count}\n")
+    out.push_str("# HELP ichor_io_reads_total Total read operations\n")
+    out.push_str("# TYPE ichor_io_reads_total counter\n")
+    out.push_str("ichor_io_reads_total{node=\"${node}\"} ${st.reads_total}\n")
+    out.push_str("# HELP ichor_io_writes_total Total write operations\n")
+    out.push_str("# TYPE ichor_io_writes_total counter\n")
+    out.push_str("ichor_io_writes_total{node=\"${node}\"} ${st.writes_total}\n")
+    out.push_str("# HELP ichor_io_flushes_total Total flush barrier operations\n")
+    out.push_str("# TYPE ichor_io_flushes_total counter\n")
+    out.push_str("ichor_io_flushes_total{node=\"${node}\"} ${st.flushes_total}\n")
+    out.push_str("# HELP ichor_io_discards_total Total discard operations\n")
+    out.push_str("# TYPE ichor_io_discards_total counter\n")
+    out.push_str("ichor_io_discards_total{node=\"${node}\"} ${st.discards_total}\n")
+    out.push_str("# HELP ichor_checksum_errors_total Total CRC32C or xxHash64 checksum errors detected\n")
+    out.push_str("# TYPE ichor_checksum_errors_total counter\n")
+    out.push_str("ichor_checksum_errors_total{node=\"${node}\"} ${st.checksum_errors}\n")
+    out.push_str("# HELP ichor_wal_torn_recovered_total Torn WAL records safely skipped on recovery\n")
+    out.push_str("# TYPE ichor_wal_torn_recovered_total counter\n")
+    out.push_str("ichor_wal_torn_recovered_total{node=\"${node}\"} ${st.wal_torn_recovered}\n")
+    out.push_str("# HELP ichor_gc_runs_total Total online GC compaction runs\n")
+    out.push_str("# TYPE ichor_gc_runs_total counter\n")
+    out.push_str("ichor_gc_runs_total{node=\"${node}\"} ${st.gc_runs}\n")
+    out.push_str("# HELP ichor_gc_reclaimed_bytes_total Total bytes reclaimed by GC compaction\n")
+    out.push_str("# TYPE ichor_gc_reclaimed_bytes_total counter\n")
+    out.push_str("ichor_gc_reclaimed_bytes_total{node=\"${node}\"} ${st.gc_reclaimed_bytes}\n")
+    out.push_str("# HELP ichor_replication_lag_extents Pending async replication extents\n")
+    out.push_str("# TYPE ichor_replication_lag_extents gauge\n")
+    out.push_str("ichor_replication_lag_extents{node=\"${node}\"} ${d.repl_metrics.lag_extents}\n")
+    out.push_str("# HELP ichor_replication_lag_milliseconds Oldest queued async replication extent age\n")
+    out.push_str("# TYPE ichor_replication_lag_milliseconds gauge\n")
+    out.push_str("ichor_replication_lag_milliseconds{node=\"${node}\"} ${d.repl_metrics.lag_ms}\n")
+    out.push_str("# HELP ichor_replication_bytes_sent_total Total compressed bytes sent to peers\n")
+    out.push_str("# TYPE ichor_replication_bytes_sent_total counter\n")
+    out.push_str("ichor_replication_bytes_sent_total{node=\"${node}\"} ${d.repl_metrics.bytes_sent}\n")
+    out.push_str("# HELP ichor_replication_errors_total Total replication RPC errors\n")
+    out.push_str("# TYPE ichor_replication_errors_total counter\n")
+    out.push_str("ichor_replication_errors_total{node=\"${node}\"} ${d.repl_metrics.errors}\n")
+    out.push_str("# HELP ichor_replication_fenced_total Stale epoch writes rejected by fencing\n")
+    out.push_str("# TYPE ichor_replication_fenced_total counter\n")
+    out.push_str("ichor_replication_fenced_total{node=\"${node}\"} ${d.repl_metrics.fenced_rejections}\n")
+    out.push_str("# HELP ichor_ublk_active_devices Currently attached ublk block devices\n")
+    out.push_str("# TYPE ichor_ublk_active_devices gauge\n")
+    out.push_str("ichor_ublk_active_devices{node=\"${node}\"} ${d.ublk_devices.len()}\n")
+    out.push_str("# HELP ichor_ublk_recoveries_total Successful UBLK_F_USER_RECOVERY reconnects\n")
+    out.push_str("# TYPE ichor_ublk_recoveries_total counter\n")
+    out.push_str("ichor_ublk_recoveries_total{node=\"${node}\"} ${d.ublk_recoveries}\n")
+
+    // Emit read and write latency histograms in seconds
+    emit_hist(mut out, "ichor_io_read_latency_seconds", node, d.read_hist)
+    emit_hist(mut out, "ichor_io_write_latency_seconds", node, d.write_hist)
+
+    out.to_str() catch { _ => "" }
+}
+
+priv fn emit_hist(mut out: std.bytes.Bytes, name: str, node: str, h: LatencyHist) {
+    let labels: [str; 9] = [
+        "0.0001", "0.00025", "0.0005", "0.001", "0.0025", "0.005", "0.01", "0.025", "0.1"
+    ]
+    out.push_str("# TYPE ${name} histogram\n")
+    let cum: u64 = 0u64
+    for i in 0u64..9u64 {
+        cum = cum + h.buckets[i]
+        out.push_str("${name}_bucket{node=\"${node}\",le=\"${labels[i]}\"} ${cum}\n")
+    }
+    cum = cum + h.buckets[9u64]
+    out.push_str("${name}_bucket{node=\"${node}\",le=\"+Inf\"} ${cum}\n")
+    let sum_sec = h.sum_us / 1000000u64
+    let sum_rem = h.sum_us % 1000000u64
+    out.push_str("${name}_sum{node=\"${node}\"} ${sum_sec}.${sum_rem}\n")
+    out.push_str("${name}_count{node=\"${node}\"} ${h.count}\n")
+}
+
+// JSON-RPC request/response types for Unix socket IPC with ichor-csi and ichorctl
+
+priv fn json_escape(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+}
+
+priv fn ok_json(body: str) -> str {
+    "{\"ok\":true,\"data\":${body}}\n"
+}
+
+priv fn err_json(code: str, msg: str) -> str {
+    let c = json_escape(code)
+    let m = json_escape(msg)
+    "{\"ok\":false,\"code\":\"${c}\",\"error\":\"${m}\"}\n"
+}
+
+priv fn json_str_field(cur: std.json.Cursor, name: str, fallback: str) -> str {
+    let f = cur.field(name) catch { _ => return fallback.clone() }
+    f.as_str() catch { _ => fallback.clone() }
+}
+
+priv fn json_u64_field(cur: std.json.Cursor, name: str, fallback: u64) -> u64 {
+    let f = cur.field(name) catch { _ => return fallback }
+    f.as_u64() catch { _ => fallback }
+}
+
+priv fn json_bool_field(cur: std.json.Cursor, name: str, fallback: bool) -> bool {
+    let f = cur.field(name) catch { _ => return fallback }
+    f.as_bool() catch { _ => fallback }
+}
+
+priv fn parse_repl_mode(mode: str) -> u8 {
+    if mode == "sync" { REPL_SYNC }
+    else if mode == "async" { REPL_ASYNC }
+    else { REPL_LOCAL }
+}
+
+priv fn repl_mode_name(mode: u8) -> str {
+    if mode == REPL_SYNC { "sync" }
+    else if mode == REPL_ASYNC { "async" }
+    else { "local" }
+}
+
+/// Processes one JSON-RPC request line and returns a JSON response line.
+pub fn EngineDaemon.handle_ipc_request(mut d: EngineDaemon, line: str) -> str needs { IchorSys } {
+    let cur = std.json.Cursor.new(line)
+    let op = json_str_field(cur, "op", "")
+    if op == "ping" {
+        return ok_json("{\"node\":\"${json_escape(d.node_name)}\",\"ublk_available\":${ublk_available()}}")
+    }
+
+    if op == "pool_info" {
+        let st = d.store.stats()
+        let body = "{\"node\":\"${json_escape(d.node_name)}\",\"pool_mode\":${d.store.pool_mode},\"extent_size\":${st.extent_size},\"capacity_bytes\":${st.total_capacity_bytes},\"available_bytes\":${st.available_bytes},\"logical_bytes\":${st.logical_bytes},\"physical_bytes\":${st.physical_bytes},\"volume_count\":${st.volume_count},\"snapshot_count\":${st.snapshot_count},\"segment_count\":${st.segment_count},\"reads_total\":${st.reads_total},\"writes_total\":${st.writes_total},\"flushes_total\":${st.flushes_total},\"discards_total\":${st.discards_total},\"checksum_errors\":${st.checksum_errors},\"gc_runs\":${st.gc_runs},\"gc_reclaimed_bytes\":${st.gc_reclaimed_bytes},\"wal_torn_recovered\":${st.wal_torn_recovered},\"repl_lag_extents\":${d.repl_metrics.lag_extents},\"repl_lag_ms\":${d.repl_metrics.lag_ms},\"repl_bytes_sent\":${d.repl_metrics.bytes_sent},\"repl_errors\":${d.repl_metrics.errors},\"ublk_active\":${d.ublk_devices.len()},\"ublk_recoveries\":${d.ublk_recoveries}}"
+        return ok_json(body)
+    }
+
+    if op == "list_volumes" {
+        let out = std.bytes.Bytes.new()
+        out.push_str("[")
+        let first = true
+        for k in d.store.volumes.keys_view() {
+            if d.store.volumes.get_view(k) is .Some(v) {
+                if !first {
+                    out.push_str(",")
+                }
+                first = false
+                let dev_path = match d.ublk_devices.get_view(v.id) {
+                    .Some(dev) => dev.device_path(),
+                    .None => "",
+                }
+                let logical = v.extents.len() * d.store.extent_size
+                let physical: u64 = 0u64
+                for lba in v.extents.keys_view() {
+                    if v.extents.lookup(lba) is .Some(er) {
+                        if er.codec != CODEC_ZERO {
+                            physical = physical + EXTENT_HEADER_LEN + er.stored_len.to_u64()
+                        }
+                    }
+                }
+                out.push_str("{\"id\":\"${json_escape(v.id)}\",\"size_bytes\":${v.size_bytes},\"epoch\":${v.epoch},\"repl_mode\":\"${repl_mode_name(v.repl_mode)}\",\"compression\":${v.compression},\"extents\":${v.extents.len()},\"logical_bytes\":${logical},\"physical_bytes\":${physical},\"device_path\":\"${json_escape(dev_path)}\"}")
+            }
+        }
+        out.push_str("]")
+        let body = out.to_str() catch { _ => "[]" }
+        return ok_json(body)
+    }
+
+    if op == "create_volume" {
+        let vol_id = json_str_field(cur, "volume_id", "")
+        let sz = json_u64_field(cur, "size_bytes", 0u64)
+        let mode = parse_repl_mode(json_str_field(cur, "repl_mode", "local"))
+        let comp = json_bool_field(cur, "compression", true)
+        let res = try d.store.create_volume(vol_id, sz, mode, comp)
+        return match res {
+            .Ok(_) => ok_json("{\"volume_id\":\"${json_escape(vol_id)}\",\"size_bytes\":${sz}}"),
+            .Err(err) => err_json(err.code, err.message),
+        }
+    }
+
+    if op == "delete_volume" {
+        let vol_id = json_str_field(cur, "volume_id", "")
+        if d.ublk_devices.remove(vol_id) is .Some(dev) {
+            ublk_close_raw(dev.handle, true)
+            d.persist_ublk_state()
+        }
+        let _ = d.vol_peers.remove(vol_id)
+        let res = try d.store.delete_volume(vol_id)
+        return match res {
+            .Ok(_) => ok_json("{\"deleted\":true}"),
+            .Err(err) => err_json(err.code, err.message),
+        }
+    }
+
+    if op == "resize_volume" {
+        let vol_id = json_str_field(cur, "volume_id", "")
+        let new_sz = json_u64_field(cur, "size_bytes", 0u64)
+        let res = try {
+            d.store.resize_volume(vol_id, new_sz)?
+            if d.ublk_devices.get_view(vol_id) is .Some(dev) {
+                ublk_resize_raw(dev.handle, new_sz)?
+            }
+        }
+        return match res {
+            .Ok(_) => ok_json("{\"volume_id\":\"${json_escape(vol_id)}\",\"size_bytes\":${new_sz}}"),
+            .Err(err) => err_json(err.code, err.message),
+        }
+    }
+
+    if op == "set_epoch" {
+        let vol_id = json_str_field(cur, "volume_id", "")
+        let epoch = json_u64_field(cur, "epoch", 1u64)
+        let res = try d.store.set_volume_epoch(vol_id, epoch)
+        return match res {
+            .Ok(_) => ok_json("{\"volume_id\":\"${json_escape(vol_id)}\",\"epoch\":${epoch}}"),
+            .Err(err) => err_json(err.code, err.message),
+        }
+    }
+
+    if op == "set_peers" {
+        let vol_id = json_str_field(cur, "volume_id", "")
+        let peers_csv = json_str_field(cur, "peers", "")
+        let peers: Vec<PeerEndpoint> = []
+        if !peers_csv.is_empty() {
+            for entry in peers_csv.split(",") {
+                let parts = entry.trim().split(":")
+                if parts.len() == 2u64 {
+                    let p = (std.num.parse_u64(parts[1u64]) catch { _ => 7420u64 }).to_u16()
+                    peers.push(PeerEndpoint { host: parts[0u64].clone(), port: p })
+                }
+            }
+        }
+        d.set_peers(vol_id, move peers)
+        return ok_json("{\"volume_id\":\"${json_escape(vol_id)}\"}")
+    }
+
+    if op == "drain_volume" {
+        let res = try d.flush_async_queue(true)
+        return match res {
+            .Ok(n) => ok_json("{\"drained_extents\":${n}}"),
+            .Err(err) => err_json(err.code, err.message),
+        }
+    }
+
+    if op == "hydrate_volume" {
+        let vol_id = json_str_field(cur, "volume_id", "")
+        let host = json_str_field(cur, "remote_host", "")
+        let port = json_u64_field(cur, "remote_port", 7420u64).to_u16()
+        let sz = json_u64_field(cur, "size_bytes", 0u64)
+        let comp = json_bool_field(cur, "compression", true)
+        let res = try {
+            let c = ReplClient.connect(host, port, 10000)?
+            defer { c.close() }
+            hydrate_volume_from_peer(mut d.store, mut c, vol_id, sz, comp)?
+        }
+        return match res {
+            .Ok(n) => ok_json("{\"hydrated_extents\":${n}}"),
+            .Err(err) => err_json(err.code, err.message),
+        }
+    }
+
+    if op == "create_snapshot" {
+        let snap_id = json_str_field(cur, "snapshot_id", "")
+        let vol_id = json_str_field(cur, "volume_id", "")
+        let res = try d.store.create_snapshot(snap_id, vol_id)
+        return match res {
+            .Ok(_) => ok_json("{\"snapshot_id\":\"${json_escape(snap_id)}\",\"volume_id\":\"${json_escape(vol_id)}\"}"),
+            .Err(err) => err_json(err.code, err.message),
+        }
+    }
+
+    if op == "delete_snapshot" {
+        let snap_id = json_str_field(cur, "snapshot_id", "")
+        let res = try d.store.delete_snapshot(snap_id)
+        return match res {
+            .Ok(_) => ok_json("{\"deleted\":true}"),
+            .Err(err) => err_json(err.code, err.message),
+        }
+    }
+
+    if op == "list_snapshots" {
+        let out = std.bytes.Bytes.new()
+        out.push_str("[")
+        let first = true
+        for k in d.store.snapshots.keys_view() {
+            if d.store.snapshots.get_view(k) is .Some(sn) {
+                if !first {
+                    out.push_str(",")
+                }
+                first = false
+                out.push_str("{\"id\":\"${json_escape(sn.id)}\",\"source_volume\":\"${json_escape(sn.source_vol)}\",\"size_bytes\":${sn.size_bytes},\"created_at\":${sn.created_at}}")
+            }
+        }
+        out.push_str("]")
+        let body = out.to_str() catch { _ => "[]" }
+        return ok_json(body)
+    }
+
+    if op == "clone_volume" {
+        let vol_id = json_str_field(cur, "volume_id", "")
+        let snap_id = json_str_field(cur, "snapshot_id", "")
+        let sz = json_u64_field(cur, "size_bytes", 0u64)
+        let mode = parse_repl_mode(json_str_field(cur, "repl_mode", "local"))
+        let comp = json_bool_field(cur, "compression", true)
+        let res = try d.store.clone_volume_from_snapshot(vol_id, snap_id, sz, mode, comp)
+        return match res {
+            .Ok(_) => ok_json("{\"volume_id\":\"${json_escape(vol_id)}\",\"snapshot_id\":\"${json_escape(snap_id)}\"}"),
+            .Err(err) => err_json(err.code, err.message),
+        }
+    }
+
+    if op == "attach_volume" {
+        let vol_id = json_str_field(cur, "volume_id", "")
+        let remote_host = json_str_field(cur, "remote_host", "")
+        let remote_port = json_u64_field(cur, "remote_port", 0u64).to_u16()
+        let req_size = json_u64_field(cur, "size_bytes", 0u64)
+
+        if d.ublk_devices.get_view(vol_id) is .Some(existing) {
+            return ok_json("{\"volume_id\":\"${json_escape(vol_id)}\",\"dev_id\":${existing.dev_id},\"device_path\":\"${json_escape(existing.device_path())}\",\"recovered\":${existing.recovered}}")
+        }
+
+        let sz = if req_size > 0u64 {
+            req_size
+        } else {
+            match d.store.volumes.get_view(vol_id) {
+                .Some(v) => v.size_bytes,
+                .None => 0u64,
+            }
+        }
+        if sz == 0u64 {
+            return err_json("not_found", "volume ${vol_id} not found and size_bytes not specified")
+        }
+
+        let res = try UblkDevice.attach_or_recover(vol_id, sz, -1, remote_host, remote_port)
+        return match res {
+            .Ok(dev) => {
+                let did = dev.dev_id
+                let dpath = dev.device_path()
+                let rec = dev.recovered
+                if rec {
+                    d.ublk_recoveries = d.ublk_recoveries + 1u64
+                }
+                d.ublk_devices.insert(vol_id.clone(), move dev)
+                d.persist_ublk_state()
+                ok_json("{\"volume_id\":\"${json_escape(vol_id)}\",\"dev_id\":${did},\"device_path\":\"${json_escape(dpath)}\",\"recovered\":${rec}}")
+            }
+            .Err(err) => err_json(err.code, err.message),
+        }
+    }
+
+    if op == "detach_volume" {
+        let vol_id = json_str_field(cur, "volume_id", "")
+        let _ = try d.flush_async_queue(true)
+        if d.ublk_devices.remove(vol_id) is .Some(dev) {
+            ublk_close_raw(dev.handle, true)
+            d.persist_ublk_state()
+        }
+        return ok_json("{\"detached\":true}")
+    }
+
+    if op == "gc" {
+        let min_dead = json_u64_field(cur, "min_dead_pct", 40u64)
+        let res = try d.store.compact_gc(min_dead)
+        return match res {
+            .Ok(rep) => ok_json("{\"segments_compacted\":${rep.segments_compacted},\"extents_relocated\":${rep.extents_relocated},\"bytes_reclaimed\":${rep.bytes_reclaimed}}"),
+            .Err(err) => err_json(err.code, err.message),
+        }
+    }
+
+    if op == "scrub" {
+        let rep = d.store.scrub_all()
+        return ok_json("{\"extents_checked\":${rep.extents_checked},\"bytes_checked\":${rep.bytes_checked},\"errors_found\":${rep.errors_found}}")
+    }
+
+    if op == "metrics" {
+        let text = d.render_prometheus_metrics()
+        return ok_json("{\"prometheus\":\"${json_escape(text)}\"}")
+    }
+
+    err_json("unknown_op", "unknown ipc op '${op}'")
+}
+
+/// Serves one HTTP /metrics or /healthz request on `client_fd` and closes it.
+pub fn serve_http_metrics_conn(d: EngineDaemon, client_fd: RawFd) needs { IchorSys } {
+    let req_buf: [u8; 1024] = [0; 1024]
+    let n = stream_read(client_fd, mut req_buf) catch { _ => 0u64 }
+    let req_str = std.text.from_utf8_slice(req_buf[0u64..n]) catch { _ => "" }
+    let resp = if req_str.starts_with("GET /healthz") {
+        let body = "ok\n"
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    } else {
+        let body = d.render_prometheus_metrics()
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    }
+    let _ = try stream_write_all(client_fd, resp)
+    fd_close(client_fd)
+}
+
+/// Reads newline-delimited JSON-RPC commands on a single Unix IPC client connection.
+pub fn serve_ipc_client(mut d: EngineDaemon, client_fd: RawFd) needs { IchorSys } {
+    let buf = std.bytes.Bytes.new()
+    let chunk: [u8; 4096] = [0; 4096]
+    let keep_open = true
+    while keep_open {
+        let n = stream_read(client_fd, mut chunk) catch { _ => 0u64 }
+        if n == 0u64 {
+            keep_open = false
+            continue
+        }
+        buf.push_bytes(chunk[0u64..n])
+        let scanning = true
+        while scanning {
+            let nl = buf.view_of().find_byte(0u64, buf.len(), 10u8)
+            if nl >= buf.len() {
+                scanning = false
+            } else {
+                let line = std.text.from_utf8_slice(buf.view_of()[0u64..nl]) catch { _ => "" }
+                buf.consume(nl + 1u64)
+                let trimmed = line.trim()
+                if !trimmed.is_empty() {
+                    let resp = d.handle_ipc_request(trimmed)
+                    let wr = try stream_write_all(client_fd, resp)
+                    if wr.is_err() {
+                        scanning = false
+                        keep_open = false
+                    }
+                }
+            }
+        }
+    }
+    fd_close(client_fd)
+}

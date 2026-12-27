@@ -1,0 +1,107 @@
+{{- if .Values.monitoring.serviceMonitor.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "ichor.fullname" . }}-node
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ichor.labels" . | nindent 4 }}
+    app.kubernetes.io/component: node
+    {{- with .Values.monitoring.serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "ichor.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: node
+  endpoints:
+    - port: engine-metrics
+      path: /metrics
+      honorLabels: true
+      interval: {{ .Values.monitoring.serviceMonitor.interval }}
+      scrapeTimeout: {{ .Values.monitoring.serviceMonitor.scrapeTimeout }}
+    - port: csi-metrics
+      path: /metrics
+      interval: {{ .Values.monitoring.serviceMonitor.interval }}
+      scrapeTimeout: {{ .Values.monitoring.serviceMonitor.scrapeTimeout }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "ichor.fullname" . }}-controller
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ichor.labels" . | nindent 4 }}
+    app.kubernetes.io/component: controller
+    {{- with .Values.monitoring.serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "ichor.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: controller
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ .Values.monitoring.serviceMonitor.interval }}
+      scrapeTimeout: {{ .Values.monitoring.serviceMonitor.scrapeTimeout }}
+{{- end }}
+{{- if .Values.monitoring.prometheusRule.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "ichor.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ichor.labels" . | nindent 4 }}
+    {{- with .Values.monitoring.prometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: ichor.storage
+      interval: 30s
+      rules:
+        - alert: IchorChecksumErrorDetected
+          expr: increase(ichor_checksum_errors_total[5m]) > 0
+          labels:
+            severity: critical
+          annotations:
+            summary: "Ichor detected silent bitrot or checksum failure on {{ "{{" }} $labels.node {{ "}}" }}"
+            description: "CRC32C or xxHash64 verification failed on node {{ "{{" }} $labels.node {{ "}}" }}. Run ichorctl scrub and inspect underlying media."
+        - alert: IchorPoolUsageHigh
+          expr: (1 - (ichor_pool_available_bytes / clamp_min(ichor_pool_capacity_bytes, 1))) > {{ .Values.monitoring.prometheusRule.poolUsageWarningRatio }}
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Ichor pool usage above threshold on {{ "{{" }} $labels.node {{ "}}" }}"
+            description: "Pool space on {{ "{{" }} $labels.node {{ "}}" }} is filling up. Current usage is {{ "{{" }} $value | humanizePercentage {{ "}}" }}."
+        - alert: IchorPoolUsageCritical
+          expr: (1 - (ichor_pool_available_bytes / clamp_min(ichor_pool_capacity_bytes, 1))) > {{ .Values.monitoring.prometheusRule.poolUsageCriticalRatio }}
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Ichor pool critically full on {{ "{{" }} $labels.node {{ "}}" }}"
+            description: "Pool space on {{ "{{" }} $labels.node {{ "}}" }} exceeded critical threshold at {{ "{{" }} $value | humanizePercentage {{ "}}" }}."
+        - alert: IchorReplicationLagHigh
+          expr: (ichor_replication_lag_milliseconds / 1000) > {{ .Values.monitoring.prometheusRule.replicationLagWarningSeconds }}
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Ichor async replication lag high on {{ "{{" }} $labels.node {{ "}}" }}"
+            description: "Async replication lag exceeded {{ .Values.monitoring.prometheusRule.replicationLagWarningSeconds }}s on {{ "{{" }} $labels.node {{ "}}" }}."
+        - alert: IchorReplicationErrors
+          expr: increase(ichor_replication_errors_total[5m]) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Ichor replication errors on {{ "{{" }} $labels.node {{ "}}" }}"
+            description: "Peer replication RPC failures observed on {{ "{{" }} $labels.node {{ "}}" }}."
+{{- end }}

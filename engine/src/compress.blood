@@ -1,0 +1,115 @@
+/// Inline extent compression using native Blood Zstandard with automatic
+/// incompressible block bypass and zero-extent fast path.
+namespace ichor_engine
+
+pub const CODEC_RAW: u8 = 0u8
+pub const CODEC_ZSTD: u8 = 1u8
+pub const CODEC_ZERO: u8 = 2u8
+
+/// Minimum byte savings required to prefer zstd over raw storage.
+pub const MIN_COMPRESSION_SAVINGS: u64 = 256u64
+
+pub struct CompressedExtent {
+    pub codec: u8
+    pub payload: Vec<u8>
+}
+
+pub struct CodecScratch {
+    pub comp: std.compress.zstd.CompressScratch
+    pub decomp: std.compress.zstd.DecompressScratch
+    pub tmp: Vec<u8>
+}
+
+pub fn CodecScratch.new() -> CodecScratch {
+    CodecScratch {
+        comp: std.compress.zstd.CompressScratch.new(),
+        decomp: std.compress.zstd.DecompressScratch.new(),
+        tmp: Vec.with_capacity<u8>(65536u64),
+    }
+}
+
+/// Compresses a logical extent payload.
+/// All-zero blocks collapse to CODEC_ZERO with an empty payload.
+/// Blocks that do not save at least MIN_COMPRESSION_SAVINGS bytes stay CODEC_RAW.
+pub fn compress_extent(plain: [u8], enable_zstd: bool, mut scratch: CodecScratch) -> CompressedExtent {
+    if is_all_zero(plain) {
+        return CompressedExtent { codec: CODEC_ZERO, payload: [] }
+    }
+    if !enable_zstd || plain.len() < 512u64 {
+        let out: Vec<u8> = Vec.with_capacity<u8>(plain.len())
+        for b in plain {
+            out.push(b)
+        }
+        return CompressedExtent { codec: CODEC_RAW, payload: out }
+    }
+
+    scratch.tmp.clear()
+    let zlen = std.compress.zstd.compress_with_scratch_into(plain, mut scratch.comp, mut scratch.tmp)
+    if zlen > 0u64 && zlen + MIN_COMPRESSION_SAVINGS <= plain.len() {
+        let out: Vec<u8> = Vec.with_capacity<u8>(zlen)
+        for i in 0u64..zlen {
+            out.push(scratch.tmp[i])
+        }
+        return CompressedExtent { codec: CODEC_ZSTD, payload: out }
+    }
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(plain.len())
+    for b in plain {
+        out.push(b)
+    }
+    CompressedExtent { codec: CODEC_RAW, payload: out }
+}
+
+/// Decompresses an extent payload into a Vec<u8> of exact length `expected_len`.
+pub fn decompress_extent(
+    codec: u8,
+    stored: [u8],
+    expected_len: u64,
+    mut scratch: CodecScratch,
+) -> Vec<u8> fails { EngineError } {
+    if codec == CODEC_ZERO {
+        let zeros: Vec<u8> = Vec.with_capacity<u8>(expected_len)
+        for _ in 0u64..expected_len {
+            zeros.push(0u8)
+        }
+        return zeros
+    }
+    if codec == CODEC_RAW {
+        if stored.len() != expected_len {
+            fail EngineError {
+                code: "corrupt",
+                message: "raw extent length mismatch: got ${stored.len()}, want ${expected_len}",
+            }
+        }
+        let out: Vec<u8> = Vec.with_capacity<u8>(expected_len)
+        for b in stored {
+            out.push(b)
+        }
+        return out
+    }
+    if codec == CODEC_ZSTD {
+        let out: Vec<u8> = Vec.with_capacity<u8>(expected_len)
+        let n = std.compress.zstd.decompress_with_scratch_into(
+            stored,
+            expected_len,
+            mut scratch.decomp,
+            mut out,
+        ) catch {
+            _ => fail EngineError {
+                code: "corrupt",
+                message: "zstd decompression failed",
+            }
+        }
+        if n != expected_len {
+            fail EngineError {
+                code: "corrupt",
+                message: "zstd output length mismatch: got ${n}, want ${expected_len}",
+            }
+        }
+        return out
+    }
+    fail EngineError {
+        code: "corrupt",
+        message: "unknown extent codec ${codec}",
+    }
+}

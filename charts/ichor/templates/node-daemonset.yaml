@@ -1,0 +1,200 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "ichor.fullname" . }}-node
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ichor.labels" . | nindent 4 }}
+    app.kubernetes.io/component: node
+spec:
+  selector:
+    matchLabels:
+      {{- include "ichor.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: node
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        {{- include "ichor.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: node
+    spec:
+      serviceAccountName: {{ include "ichor.fullname" . }}-node
+      {{- if .Values.node.priorityClassName }}
+      priorityClassName: {{ .Values.node.priorityClassName }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.node.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.node.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: ichor-engine
+          image: {{ include "ichor.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - /usr/local/bin/ichor-engine
+          args:
+            - daemon
+            - --pool
+            - {{ .Values.node.poolPath | quote }}
+            - --pool-mode
+            - {{ .Values.node.poolMode | quote }}
+            - --segment-mb
+            - {{ .Values.node.segmentMiB | quote }}
+            - --sock
+            - /var/run/ichor/engine.sock
+            - --repl-addr
+            - {{ printf "0.0.0.0:%d" (int .Values.node.replPort) | quote }}
+            - --metrics-addr
+            - {{ printf "0.0.0.0:%d" (int .Values.node.engineMetricsPort) | quote }}
+            - --node-name
+            - $(NODE_NAME)
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          ports:
+            - name: repl
+              containerPort: {{ .Values.node.replPort }}
+              protocol: TCP
+            - name: engine-metrics
+              containerPort: {{ .Values.node.engineMetricsPort }}
+              protocol: TCP
+          securityContext:
+            privileged: true
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: engine-metrics
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          resources:
+            {{- toYaml .Values.node.engineResources | nindent 12 }}
+          volumeMounts:
+            - name: pool-dir
+              mountPath: {{ .Values.node.poolPath }}
+            - name: ichor-run
+              mountPath: /var/run/ichor
+            - name: host-dev
+              mountPath: /dev
+        - name: ichor-node-csi
+          image: {{ include "ichor.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - /usr/local/bin/ichor-csi
+          args:
+            - --mode=node
+            - --endpoint=unix:///csi/csi.sock
+            - --node-id=$(NODE_NAME)
+            - --pod-ip=$(POD_IP)
+            - --engine-sock=/var/run/ichor/engine.sock
+            - --pool-path={{ .Values.node.poolPath }}
+            - --pool-mode={{ .Values.node.poolMode }}
+            - --agent-addr=:{{ .Values.node.agentPort }}
+            - --repl-port={{ .Values.node.replPort }}
+            - --metrics-addr=:{{ .Values.node.csiMetricsPort }}
+            - --namespace={{ .Release.Namespace }}
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            {{- range $k, $v := .Values.node.env }}
+            - name: {{ $k }}
+              value: {{ $v | quote }}
+            {{- end }}
+          ports:
+            - name: agent
+              containerPort: {{ .Values.node.agentPort }}
+              protocol: TCP
+            - name: csi-metrics
+              containerPort: {{ .Values.node.csiMetricsPort }}
+              protocol: TCP
+            - name: healthz
+              containerPort: 9808
+              protocol: TCP
+          securityContext:
+            privileged: true
+            capabilities:
+              add: ["SYS_ADMIN"]
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: healthz
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          resources:
+            {{- toYaml .Values.node.csiResources | nindent 12 }}
+          volumeMounts:
+            - name: plugin-dir
+              mountPath: /csi
+            - name: ichor-run
+              mountPath: /var/run/ichor
+            - name: kubelet-dir
+              mountPath: {{ .Values.node.kubeletDir }}
+              mountPropagation: Bidirectional
+            - name: host-dev
+              mountPath: /dev
+        - name: csi-node-driver-registrar
+          image: {{ .Values.sidecars.nodeDriverRegistrar.image }}
+          args:
+            - --csi-address=/csi/csi.sock
+            - --kubelet-registration-path={{ .Values.node.kubeletDir }}/plugins/{{ .Values.driverName }}/csi.sock
+          resources:
+            {{- toYaml .Values.sidecars.nodeDriverRegistrar.resources | nindent 12 }}
+          volumeMounts:
+            - name: plugin-dir
+              mountPath: /csi
+            - name: registration-dir
+              mountPath: /registration
+        - name: liveness-probe
+          image: {{ .Values.sidecars.livenessProbe.image }}
+          args:
+            - --csi-address=/csi/csi.sock
+            - --health-port=9808
+          resources:
+            {{- toYaml .Values.sidecars.livenessProbe.resources | nindent 12 }}
+          volumeMounts:
+            - name: plugin-dir
+              mountPath: /csi
+      volumes:
+        - name: pool-dir
+          hostPath:
+            path: {{ .Values.node.poolPath }}
+            type: DirectoryOrCreate
+        - name: ichor-run
+          hostPath:
+            path: /var/run/ichor
+            type: DirectoryOrCreate
+        - name: plugin-dir
+          hostPath:
+            path: {{ .Values.node.kubeletDir }}/plugins/{{ .Values.driverName }}
+            type: DirectoryOrCreate
+        - name: registration-dir
+          hostPath:
+            path: {{ .Values.node.kubeletDir }}/plugins_registry
+            type: Directory
+        - name: kubelet-dir
+          hostPath:
+            path: {{ .Values.node.kubeletDir }}
+            type: Directory
+        - name: host-dev
+          hostPath:
+            path: /dev
+            type: Directory

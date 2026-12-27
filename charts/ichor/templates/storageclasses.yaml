@@ -1,0 +1,25 @@
+{{- if .Values.storageClasses.create }}
+{{- $root := . -}}
+{{- range $sc := .Values.storageClasses.classes }}
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: {{ $sc.name }}
+  labels:
+    {{- include "ichor.labels" $root | nindent 4 }}
+  {{- if eq $root.Values.storageClasses.defaultClass $sc.name }}
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "true"
+  {{- end }}
+provisioner: {{ $root.Values.driverName }}
+reclaimPolicy: {{ default "Delete" $sc.reclaimPolicy }}
+volumeBindingMode: {{ default "WaitForFirstConsumer" $sc.volumeBindingMode }}
+allowVolumeExpansion: true
+parameters:
+  ichor.janpuc.com/replication: {{ $sc.replication | quote }}
+  ichor.janpuc.com/replicas: {{ $sc.replicas | quote }}
+  ichor.janpuc.com/compression: {{ default "true" $sc.compression | quote }}
+  csi.storage.k8s.io/fstype: {{ default $root.Values.storageClasses.fsType $sc.fsType | quote }}
+{{- end }}
+{{- end }}

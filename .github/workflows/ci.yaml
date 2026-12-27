@@ -1,0 +1,159 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+  pull_request:
+    paths-ignore:
+      - "**/*.md"
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  BLOOD_VERSION: "0.0.22"
+
+jobs:
+  blood-engine:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native compiler dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends clang lld libc6-dev linux-libc-dev
+
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/opt/blood-${{ env.BLOOD_VERSION }}
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood toolchain
+        run: |
+          mkdir -p "$HOME/.local/opt/blood-${BLOOD_VERSION}" "$HOME/.local/bin"
+          if [ ! -x "$HOME/.local/opt/blood-${BLOOD_VERSION}/blood" ]; then
+            curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" \
+              | tar -xzf - -C "$HOME/.local/opt/blood-${BLOOD_VERSION}"
+          fi
+          ln -sf "$HOME/.local/opt/blood-${BLOOD_VERSION}/blood" "$HOME/.local/bin/blood"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          blood --version
+
+      - name: Check, test, and fuzz Blood storage engine
+        run: |
+          blood check
+          blood test --show-output
+          blood test --seeds 0:32
+
+      - name: Build release ichor-engine binary and run quick self-benchmark
+        run: |
+          blood build ichor_engine.main --release -o ichor-engine
+          ls -lh ichor-engine
+          ./ichor-engine --version
+          ./ichor-engine bench --pool /tmp/ci-bench-pool --size-mb 8
+
+      - name: Upload built ichor-engine for csi-sanity job
+        uses: actions/upload-artifact@v4
+        with:
+          name: ichor-engine-linux-amd64
+          path: ichor-engine
+          retention-days: 1
+
+  csi-sanity:
+    needs: [blood-engine]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: true
+
+      - name: Download compiled ichor-engine
+        uses: actions/download-artifact@v4
+        with:
+          name: ichor-engine-linux-amd64
+          path: .
+
+      - name: Run Go vet, unit tests, and Kubernetes csi-sanity against live Blood engine
+        env:
+          ICHOR_ENGINE_BIN: ${{ github.workspace }}/ichor-engine
+        run: |
+          chmod +x ./ichor-engine
+          go vet ./...
+          go test -v -race -timeout 5m ./...
+          go build ./cmd/ichor-csi
+          go build ./cmd/ichorctl
+
+  lint-chart-and-workflows:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+
+      - name: Lint and template Helm chart
+        run: |
+          helm lint charts/ichor
+          helm template ichor charts/ichor \
+            --namespace ichor-system \
+            --set monitoring.serviceMonitor.enabled=true \
+            --set monitoring.prometheusRule.enabled=true >/dev/null
+
+      - name: Run actionlint
+        uses: rhysd/actionlint@v1.7.7
+
+  container:
+    needs: [csi-sanity, lint-chart-and-workflows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR on main branch push
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image tags and outputs
+        id: meta
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            echo "push=true" >> "$GITHUB_OUTPUT"
+            echo "outputs=type=registry,compression=zstd,compression-level=19,force-compression=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "tags<<EOF"
+              echo "ghcr.io/${GITHUB_REPOSITORY_OWNER}/ichor:main"
+              echo "ghcr.io/${GITHUB_REPOSITORY_OWNER}/ichor:sha-${SHORT_SHA}"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "push=false" >> "$GITHUB_OUTPUT"
+            echo "outputs=type=cacheonly" >> "$GITHUB_OUTPUT"
+            echo "tags=ghcr.io/${GITHUB_REPOSITORY_OWNER}/ichor:pr-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build container image with Buildx GHA cache and zstd compression
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          push: ${{ steps.meta.outputs.push }}
+          tags: ${{ steps.meta.outputs.tags }}
+          outputs: ${{ steps.meta.outputs.outputs }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

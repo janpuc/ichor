@@ -1,0 +1,146 @@
+driverName: ichor.janpuc.com
+
+image:
+  repository: ghcr.io/janpuc/ichor
+  tag: ""
+  digest: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+sidecars:
+  provisioner:
+    image: registry.k8s.io/sig-storage/csi-provisioner:v5.2.0
+    resources:
+      requests:
+        cpu: 5m
+        memory: 24Mi
+      limits:
+        memory: 96Mi
+  attacher:
+    image: registry.k8s.io/sig-storage/csi-attacher:v4.8.1
+    resources:
+      requests:
+        cpu: 5m
+        memory: 24Mi
+      limits:
+        memory: 96Mi
+  resizer:
+    image: registry.k8s.io/sig-storage/csi-resizer:v1.13.2
+    resources:
+      requests:
+        cpu: 5m
+        memory: 24Mi
+      limits:
+        memory: 96Mi
+  snapshotter:
+    image: registry.k8s.io/sig-storage/csi-snapshotter:v8.2.1
+    resources:
+      requests:
+        cpu: 5m
+        memory: 24Mi
+      limits:
+        memory: 96Mi
+  nodeDriverRegistrar:
+    image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.13.0
+    resources:
+      requests:
+        cpu: 5m
+        memory: 16Mi
+      limits:
+        memory: 64Mi
+  livenessProbe:
+    image: registry.k8s.io/sig-storage/livenessprobe:v2.15.0
+    resources:
+      requests:
+        cpu: 5m
+        memory: 16Mi
+      limits:
+        memory: 64Mi
+
+node:
+  poolPath: /var/lib/ichor/pool
+  poolMode: auto
+  segmentMiB: 64
+  kubeletDir: /var/lib/kubelet
+  replPort: 7420
+  agentPort: 7421
+  engineMetricsPort: 9420
+  csiMetricsPort: 9421
+  priorityClassName: system-node-critical
+  nodeSelector: {}
+  tolerations:
+    - operator: Exists
+  engineResources:
+    requests:
+      cpu: 10m
+      memory: 16Mi
+    limits:
+      memory: 128Mi
+  csiResources:
+    requests:
+      cpu: 5m
+      memory: 24Mi
+    limits:
+      memory: 96Mi
+  env:
+    GOGC: "25"
+    GOMEMLIMIT: 64MiB
+
+controller:
+  replicas: 2
+  metricsPort: 9421
+  nodeSelector: {}
+  tolerations: []
+  antiAffinity: true
+  resources:
+    requests:
+      cpu: 10m
+      memory: 24Mi
+    limits:
+      memory: 128Mi
+  env:
+    GOGC: "25"
+    GOMEMLIMIT: 64MiB
+
+storageClasses:
+  create: true
+  defaultClass: ""
+  fsType: ext4
+  classes:
+    - name: ichor-local
+      replication: local
+      replicas: "1"
+      compression: "true"
+      reclaimPolicy: Delete
+      volumeBindingMode: WaitForFirstConsumer
+    - name: ichor-async
+      replication: async
+      replicas: "2"
+      compression: "true"
+      reclaimPolicy: Delete
+      volumeBindingMode: WaitForFirstConsumer
+    - name: ichor-sync
+      replication: sync
+      replicas: "2"
+      compression: "true"
+      reclaimPolicy: Delete
+      volumeBindingMode: WaitForFirstConsumer
+
+volumeSnapshotClass:
+  create: true
+  name: ichor-snapshot
+  deletionPolicy: Delete
+
+monitoring:
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 10s
+    labels: {}
+  prometheusRule:
+    enabled: false
+    labels: {}
+    poolUsageWarningRatio: 0.75
+    poolUsageCriticalRatio: 0.90
+    replicationLagWarningSeconds: 30

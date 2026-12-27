@@ -1,0 +1,174 @@
+/// Stage 2 integration tests: sync replication + epoch fencing, async batched
+/// replication + zero-data-loss drain, remote attach + local hydration,
+/// Unix socket JSON-RPC IPC, Prometheus metrics, and ublk binding persistence.
+namespace ichor_engine
+
+test "sync replication epoch fencing and remote attach hydration over tcp" {
+    provide { std.sys.Host, IchorSys, std.tasks.PoolTasks } {
+        let tmp_p = std.r#test.TempDir.with_prefix("ichor-primary-")?
+        let root_p = tmp_p.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move tmp_p) }
+
+        let tmp_r = std.r#test.TempDir.with_prefix("ichor-replica-")?
+        let root_r = tmp_r.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move tmp_r) }
+
+        let tmp_h = std.r#test.TempDir.with_prefix("ichor-hydrate-")?
+        let root_h = tmp_h.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move tmp_h) }
+
+        let (listen_fd, port) = tcp_listen("127.0.0.1", 0u16)?
+        let stop_flag = std.sync.Atomic.new(false)
+
+        // Start replica TCP server in a scoped background task
+        scope {
+            let srv = fork {
+                let rstore = PoolStore.open_dir(root_r, DEFAULT_EXTENT_SIZE, 262144u64)?
+                let rmet = ReplMetrics.new()
+                while !stop_flag.load(std.sync.Ordering.Acquire) {
+                    if tcp_accept(listen_fd, 25)? is .Some(cfd) {
+                        let alive = true
+                        while alive {
+                            let fopt = read_repl_frame(cfd) catch { _ => .None }
+                            match fopt {
+                                .Some(frame) => {
+                                    let _ = try handle_repl_frame(mut rstore, mut rmet, cfd, frame)
+                                }
+                                .None => {
+                                    alive = false
+                                }
+                            }
+                        }
+                        fd_close(cfd)
+                    }
+                }
+                let rstats = rstore.stats()
+                let fenced = rmet.fenced_rejections
+                rstore.close()
+                (rstats.volume_count, fenced)
+            }
+
+            let client_res = try {
+                // 1. Primary writes in SYNC mode to replica
+                let primary = EngineDaemon.open("node-0", root_p, "dir", DEFAULT_EXTENT_SIZE, 262144u64)?
+                primary.store.create_volume("sync-db", 524288u64, REPL_SYNC, true)?
+                primary.store.set_volume_epoch("sync-db", 5u64)?
+                primary.set_peers("sync-db", move [PeerEndpoint { host: "127.0.0.1", port: port }])
+
+                let blk = make_pattern(65536u64, 21u8)
+                primary.write_volume("sync-db", 0u64, blk.view_of(), true)?
+                assert primary.repl_metrics.sync_writes == 1u64
+                assert primary.repl_metrics.extents_replicated >= 1u64
+
+                // 2. Verify epoch fencing: stale primary with epoch 2 MUST be rejected
+                let stale_client = ReplClient.connect("127.0.0.1", port, 3000)?
+                let bad_blk = make_pattern(65536u64, 99u8)
+                let fenced_res = try stale_client.put_extent(
+                    "sync-db",
+                    0u64,
+                    2u64,
+                    CODEC_RAW,
+                    65536u32,
+                    data_xxh64(bad_blk.view_of()),
+                    bad_blk.view_of(),
+                    true,
+                )
+                stale_client.close()
+                assert fenced_res.is_err()
+
+                // 3. Verify remote attach read from replica returns intact epoch-5 data
+                let rem = ReplClient.connect("127.0.0.1", port, 3000)?
+                let remote_data = rem.remote_read("sync-db", 0u64, 65536u32)?
+                assert data_xxh64(remote_data.view_of()) == data_xxh64(blk.view_of())
+
+                // 4. Verify background local hydration into a brand-new 3rd node pool
+                let hstore = PoolStore.open_dir(root_h, DEFAULT_EXTENT_SIZE, 262144u64)?
+                let hydrated = hydrate_volume_from_peer(mut hstore, mut rem, "sync-db", 524288u64, true)?
+                rem.close()
+                assert hydrated == 1u64
+                let hout: Vec<u8> = Vec.with_capacity<u8>(65536u64)
+                for _ in 0u64..65536u64 {
+                    hout.push(0u8)
+                }
+                hstore.read_range("sync-db", 0u64, mut hout.view_of_mut())?
+                assert data_xxh64(hout.view_of()) == data_xxh64(blk.view_of())
+                hstore.close()
+
+                // 5. Verify ASYNC batched replication + zero-data-loss drain
+                primary.store.create_volume("async-cache", 524288u64, REPL_ASYNC, true)?
+                primary.set_peers("async-cache", move [PeerEndpoint { host: "127.0.0.1", port: port }])
+                let ablk = make_pattern(65536u64, 77u8)
+                primary.write_volume("async-cache", 65536u64, ablk.view_of(), false)?
+                assert primary.repl_metrics.lag_extents == 1u64
+                let drained = primary.flush_async_queue(true)?
+                assert drained == 1u64
+                assert primary.repl_metrics.lag_extents == 0u64
+
+                let verify_async = ReplClient.connect("127.0.0.1", port, 3000)?
+                let async_read = verify_async.remote_read("async-cache", 65536u64, 65536u32)?
+                verify_async.close()
+                assert data_xxh64(async_read.view_of()) == data_xxh64(ablk.view_of())
+
+                primary.store.close()
+            }
+            stop_flag.store(true, std.sync.Ordering.Release)
+            let (vol_cnt, fenced_cnt) = std.tasks.Task.join(move srv)?
+            client_res?
+            assert vol_cnt == 2u64
+            assert fenced_cnt >= 1u64
+        }
+        fd_close(listen_fd)
+    }
+}
+
+test "ipc json rpc prometheus metrics and ublk state persistence" {
+    provide { std.sys.Host, IchorSys } {
+        let tmp = std.r#test.TempDir.with_prefix("ichor-ipc-")?
+        let root = tmp.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let d = EngineDaemon.open("k8s-0", root, "dir", DEFAULT_EXTENT_SIZE, 262144u64)?
+
+        let r1 = d.handle_ipc_request("{\"op\":\"ping\"}")
+        assert r1.contains("\"ok\":true")
+        assert r1.contains("\"node\":\"k8s-0\"")
+
+        let r2 = d.handle_ipc_request("{\"op\":\"create_volume\",\"volume_id\":\"pvc-1\",\"size_bytes\":1048576,\"repl_mode\":\"local\",\"compression\":true}")
+        assert r2.contains("\"ok\":true")
+
+        let r3 = d.handle_ipc_request("{\"op\":\"create_snapshot\",\"snapshot_id\":\"snap-1\",\"volume_id\":\"pvc-1\"}")
+        assert r3.contains("\"ok\":true")
+
+        let r4 = d.handle_ipc_request("{\"op\":\"clone_volume\",\"volume_id\":\"pvc-2\",\"snapshot_id\":\"snap-1\",\"size_bytes\":1048576}")
+        assert r4.contains("\"ok\":true")
+
+        let r5 = d.handle_ipc_request("{\"op\":\"list_volumes\"}")
+        assert r5.contains("pvc-1")
+        assert r5.contains("pvc-2")
+
+        let r6 = d.handle_ipc_request("{\"op\":\"scrub\"}")
+        assert r6.contains("\"errors_found\":0")
+
+        let prom = d.render_prometheus_metrics()
+        assert prom.contains("ichor_pool_capacity_bytes{node=\"k8s-0\"}")
+        assert prom.contains("ichor_volumes_total{node=\"k8s-0\"} 2")
+        assert prom.contains("ichor_snapshots_total{node=\"k8s-0\"} 1")
+        assert prom.contains("ichor_io_write_latency_seconds_count")
+
+        // Verify ublk binding persistence for UBLK_F_USER_RECOVERY
+        let spath = "${root}/ublk-state.tsv"
+        let bindings: Vec<SavedUblkBinding> = [
+            SavedUblkBinding { vol_id: "pvc-1", dev_id: 3u32, size_bytes: 1048576u64, remote_host: "", remote_port: 0u16 },
+            SavedUblkBinding { vol_id: "pvc-2", dev_id: 4u32, size_bytes: 2097152u64, remote_host: "192.168.69.11", remote_port: 7420u16 },
+        ]
+        save_ublk_bindings(spath, bindings.view_of())?
+        let loaded = load_ublk_bindings(spath)
+        assert loaded.len() == 2u64
+        assert loaded[0u64].vol_id == "pvc-1"
+        assert loaded[0u64].dev_id == 3u32
+        assert loaded[1u64].remote_host == "192.168.69.11"
+        assert loaded[1u64].remote_port == 7420u16
+
+        d.store.close()
+    }
+}

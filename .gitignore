@@ -1,0 +1,6 @@
+.blood/
+/ichor-engine
+/ichor-csi
+/ichorctl
+*.tgz
+/tmp/

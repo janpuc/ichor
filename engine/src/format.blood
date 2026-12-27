@@ -1,0 +1,303 @@
+/// On-disk binary format for superblock, extent frames, and WAL records.
+namespace ichor_engine
+
+pub const SUPER_MAGIC: u64 = 0x4943484F52534231u64
+pub const EXTENT_MAGIC: u32 = 0x49434558u32
+pub const WAL_MAGIC: u32 = 0x4943574Cu32
+pub const FORMAT_VERSION: u16 = 1u16
+
+/// Default logical extent size: 64 KiB.
+pub const DEFAULT_EXTENT_SIZE: u32 = 65536u32
+/// Default maximum segment file or block-pool slot size: 64 MiB.
+pub const DEFAULT_SEGMENT_SIZE: u64 = 67108864u64
+/// Fixed on-disk header size for an ExtentFrame (bytes).
+pub const EXTENT_HEADER_LEN: u64 = 48u64
+/// Fixed on-disk header size for a WalRecord (bytes).
+pub const WAL_HEADER_LEN: u64 = 32u64
+/// Fixed size for superblock serialization (4 KiB sector).
+pub const SUPERBLOCK_SIZE: u64 = 4096u64
+
+/// Pool backend storage mode.
+pub const POOL_MODE_DIR: u8 = 0u8
+pub const POOL_MODE_BLOCK: u8 = 1u8
+
+/// WAL operation types.
+pub const WAL_OP_CREATE_VOL: u16 = 1u16
+pub const WAL_OP_DELETE_VOL: u16 = 2u16
+pub const WAL_OP_RESIZE_VOL: u16 = 3u16
+pub const WAL_OP_PUT_EXTENT: u16 = 4u16
+pub const WAL_OP_DISCARD_EXTENT: u16 = 5u16
+pub const WAL_OP_CREATE_SNAP: u16 = 6u16
+pub const WAL_OP_DELETE_SNAP: u16 = 7u16
+pub const WAL_OP_CLONE_VOL: u16 = 8u16
+pub const WAL_OP_SET_EPOCH: u16 = 9u16
+pub const WAL_OP_GC_RELOCATE: u16 = 10u16
+pub const WAL_OP_CHECKPOINT: u16 = 11u16
+pub const WAL_OP_GC_RELOCATE_SNAP: u16 = 12u16
+
+@derive(Copy, Eq)
+pub struct Superblock {
+    pub version: u16
+    pub pool_mode: u8
+    pub flags: u8
+    pub extent_size: u32
+    pub segment_size: u64
+    pub generation: u64
+    pub checkpoint_lsn: u64
+    pub next_seg_id: u64
+    pub wal_region_offset: u64
+    pub wal_region_len: u64
+    pub data_region_offset: u64
+    pub total_device_bytes: u64
+}
+
+@derive(Copy, Eq)
+pub struct ExtentHeader {
+    pub version: u16
+    pub codec: u8
+    pub flags: u8
+    pub vol_hash: u64
+    pub lba: u64
+    pub plain_len: u32
+    pub stored_len: u32
+    pub data_xxh64: u64
+    pub frame_crc32c: u32
+}
+
+@derive(Copy, Eq)
+pub struct WalHeader {
+    pub op: u16
+    pub flags: u16
+    pub payload_len: u32
+    pub lsn: u64
+    pub epoch: u64
+    pub crc32c: u32
+}
+
+/// Encodes a Superblock into a 4096-byte sector with trailing CRC32C.
+pub fn encode_superblock(sb: Superblock) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(SUPERBLOCK_SIZE)
+    b.push_u64_le(SUPER_MAGIC)
+    b.push_u16_le(sb.version)
+    b.push_byte(sb.pool_mode)
+    b.push_byte(sb.flags)
+    b.push_u32_le(sb.extent_size)
+    b.push_u64_le(sb.segment_size)
+    b.push_u64_le(sb.generation)
+    b.push_u64_le(sb.checkpoint_lsn)
+    b.push_u64_le(sb.next_seg_id)
+    b.push_u64_le(sb.wal_region_offset)
+    b.push_u64_le(sb.wal_region_len)
+    b.push_u64_le(sb.data_region_offset)
+    b.push_u64_le(sb.total_device_bytes)
+    let crc = frame_crc32c(b.view_of())
+    b.push_u32_le(crc)
+    b.resize(SUPERBLOCK_SIZE, 0u8)
+    b.into_vec()
+}
+
+/// Decodes and checksum-verifies a Superblock from a 4096-byte buffer.
+pub fn decode_superblock(raw: [u8]) -> Superblock fails { EngineError } {
+    if raw.len() < 84u64 {
+        fail EngineError { code: "corrupt", message: "superblock too short" }
+    }
+    let r = std.bytes.Reader.new(raw)
+    let magic = r.u64_le() ?? 0u64
+    if magic != SUPER_MAGIC {
+        fail EngineError { code: "corrupt", message: "bad superblock magic" }
+    }
+    let version = r.u16_le() ?? 0u16
+    if version != FORMAT_VERSION {
+        fail EngineError { code: "corrupt", message: "unsupported superblock version ${version}" }
+    }
+    let pool_mode = r.u8() ?? 0u8
+    let flags = r.u8() ?? 0u8
+    let extent_size = r.u32_le() ?? 0u32
+    let segment_size = r.u64_le() ?? 0u64
+    let generation = r.u64_le() ?? 0u64
+    let checkpoint_lsn = r.u64_le() ?? 0u64
+    let next_seg_id = r.u64_le() ?? 0u64
+    let wal_region_offset = r.u64_le() ?? 0u64
+    let wal_region_len = r.u64_le() ?? 0u64
+    let data_region_offset = r.u64_le() ?? 0u64
+    let total_device_bytes = r.u64_le() ?? 0u64
+    let got_crc = r.u32_le() ?? 0u32
+    let want_crc = frame_crc32c(raw[0u64..80u64])
+    if got_crc != want_crc {
+        fail EngineError { code: "corrupt", message: "superblock crc32c mismatch" }
+    }
+    Superblock {
+        version: version,
+        pool_mode: pool_mode,
+        flags: flags,
+        extent_size: extent_size,
+        segment_size: segment_size,
+        generation: generation,
+        checkpoint_lsn: checkpoint_lsn,
+        next_seg_id: next_seg_id,
+        wal_region_offset: wal_region_offset,
+        wal_region_len: wal_region_len,
+        data_region_offset: data_region_offset,
+        total_device_bytes: total_device_bytes,
+    }
+}
+
+/// Encodes a complete ExtentFrame (48-byte header + payload bytes) with CRC32C.
+pub fn encode_extent_frame(
+    vol_hash: u64,
+    lba: u64,
+    codec: u8,
+    plain_len: u32,
+    data_hash: u64,
+    payload: [u8],
+) -> Vec<u8> {
+    let total = EXTENT_HEADER_LEN + payload.len()
+    let b = std.bytes.Bytes.with_capacity(total)
+    b.push_u32_le(EXTENT_MAGIC)
+    b.push_u16_le(FORMAT_VERSION)
+    b.push_byte(codec)
+    b.push_byte(0u8)
+    b.push_u64_le(vol_hash)
+    b.push_u64_le(lba)
+    b.push_u32_le(plain_len)
+    b.push_u32_le(payload.len().to_u32())
+    b.push_u64_le(data_hash)
+    // Reserve 4 bytes for CRC32C + 4 bytes padding to 48-byte header alignment
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_bytes(payload)
+
+    // Compute CRC32C over header[0..40] + payload
+    let crc = frame_crc32c(b.view_of()[0u64..40u64])
+    let crc2 = frame_crc32c_from(crc, payload)
+    b.put_u32_le(40u64, crc2)
+    b.into_vec()
+}
+
+/// Decodes and validates an ExtentHeader from a 48-byte slice.
+pub fn decode_extent_header(raw: [u8]) -> ExtentHeader fails { EngineError } {
+    if raw.len() < EXTENT_HEADER_LEN {
+        fail EngineError { code: "corrupt", message: "extent header truncated" }
+    }
+    let r = std.bytes.Reader.new(raw)
+    let magic = r.u32_le() ?? 0u32
+    if magic != EXTENT_MAGIC {
+        fail EngineError { code: "corrupt", message: "bad extent magic" }
+    }
+    let version = r.u16_le() ?? 0u16
+    if version != FORMAT_VERSION {
+        fail EngineError { code: "corrupt", message: "bad extent version" }
+    }
+    let codec = r.u8() ?? 0u8
+    let flags = r.u8() ?? 0u8
+    let vol_hash = r.u64_le() ?? 0u64
+    let lba = r.u64_le() ?? 0u64
+    let plain_len = r.u32_le() ?? 0u32
+    let stored_len = r.u32_le() ?? 0u32
+    let data_xxh64 = r.u64_le() ?? 0u64
+    let frame_crc = r.u32_le() ?? 0u32
+    ExtentHeader {
+        version: version,
+        codec: codec,
+        flags: flags,
+        vol_hash: vol_hash,
+        lba: lba,
+        plain_len: plain_len,
+        stored_len: stored_len,
+        data_xxh64: data_xxh64,
+        frame_crc32c: frame_crc,
+    }
+}
+
+/// Verifies an ExtentFrame header + payload CRC32C.
+pub fn verify_extent_frame(header_raw: [u8], payload: [u8]) -> ExtentHeader fails { EngineError } {
+    let hdr = decode_extent_header(header_raw)?
+    if payload.len() != hdr.stored_len.to_u64() {
+        fail EngineError { code: "corrupt", message: "extent payload length mismatch" }
+    }
+    let crc = frame_crc32c(header_raw[0u64..40u64])
+    let want = frame_crc32c_from(crc, payload)
+    if want != hdr.frame_crc32c {
+        fail EngineError { code: "bitrot", message: "extent frame crc32c mismatch" }
+    }
+    hdr
+}
+
+/// Encodes a framed WAL record (32-byte header + payload).
+pub fn encode_wal_record(op: u16, flags: u16, lsn: u64, epoch: u64, payload: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(WAL_HEADER_LEN + payload.len())
+    b.push_u32_le(WAL_MAGIC)
+    b.push_u16_le(op)
+    b.push_u16_le(flags)
+    b.push_u32_le(payload.len().to_u32())
+    b.push_u32_le(0u32)
+    b.push_u64_le(lsn)
+    b.push_u64_le(epoch)
+    b.push_bytes(payload)
+
+    // CRC32C over header[0..12] + header[16..32] + payload
+    let c1 = frame_crc32c(b.view_of()[0u64..12u64])
+    let c2 = frame_crc32c_from(c1, b.view_of()[16u64..32u64])
+    let c3 = frame_crc32c_from(c2, payload)
+    b.put_u32_le(12u64, c3)
+    b.into_vec()
+}
+
+/// Decodes a WAL header without checking payload CRC yet.
+pub fn decode_wal_header(raw: [u8]) -> WalHeader fails { EngineError } {
+    if raw.len() < WAL_HEADER_LEN {
+        fail EngineError { code: "truncated", message: "wal header truncated" }
+    }
+    let r = std.bytes.Reader.new(raw)
+    let magic = r.u32_le() ?? 0u32
+    if magic != WAL_MAGIC {
+        fail EngineError { code: "corrupt", message: "bad wal magic" }
+    }
+    let op = r.u16_le() ?? 0u16
+    let flags = r.u16_le() ?? 0u16
+    let payload_len = r.u32_le() ?? 0u32
+    let crc = r.u32_le() ?? 0u32
+    let lsn = r.u64_le() ?? 0u64
+    let epoch = r.u64_le() ?? 0u64
+    WalHeader {
+        op: op,
+        flags: flags,
+        payload_len: payload_len,
+        lsn: lsn,
+        epoch: epoch,
+        crc32c: crc,
+    }
+}
+
+/// Verifies WAL header + payload CRC32C.
+pub fn verify_wal_record(header_raw: [u8], payload: [u8]) -> WalHeader fails { EngineError } {
+    let hdr = decode_wal_header(header_raw)?
+    if payload.len() != hdr.payload_len.to_u64() {
+        fail EngineError { code: "truncated", message: "wal payload truncated" }
+    }
+    let c1 = frame_crc32c(header_raw[0u64..12u64])
+    let c2 = frame_crc32c_from(c1, header_raw[16u64..32u64])
+    let want = frame_crc32c_from(c2, payload)
+    if want != hdr.crc32c {
+        fail EngineError { code: "corrupt", message: "wal crc32c mismatch" }
+    }
+    hdr
+}
+
+/// Helper to push a length-prefixed UTF-8 string into Bytes.
+pub fn push_len_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+}
+
+/// Helper to read a length-prefixed UTF-8 string from a Reader.
+pub fn read_len_str(mut r: std.bytes.Reader) -> str fails { EngineError } {
+    let n = (r.u32_le() ?? 0u32).to_u64()
+    let slice = match r.take(n) {
+        .Some(v) => v,
+        .None => fail EngineError { code: "corrupt", message: "truncated string in wal payload" },
+    }
+    std.text.from_utf8_slice(slice) catch {
+        std.Malformed { .. } => fail EngineError { code: "corrupt", message: "invalid utf8 in wal payload" }
+    }
+}

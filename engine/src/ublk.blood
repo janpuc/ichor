@@ -1,0 +1,149 @@
+/// Typed Blood ublk device management with UBLK_F_USER_RECOVERY state tracking.
+namespace ichor_engine
+
+pub const UBLK_OP_READ: u32 = 0u32
+pub const UBLK_OP_WRITE: u32 = 1u32
+pub const UBLK_OP_FLUSH: u32 = 2u32
+pub const UBLK_OP_DISCARD: u32 = 3u32
+pub const UBLK_OP_WRITE_ZEROES: u32 = 5u32
+
+/// FUA flag bit after ublksrv_get_flags() shifts op_flags right by 8 bits.
+/// UBLK_IO_F_FUA is (1 << 13), so shifted right by 8 it is (1 << 5) = 32.
+pub const UBLK_FLAG_FUA_SHIFTED: u32 = 32u32
+
+pub const UBLK_STATE_DEAD: i32 = 0
+pub const UBLK_STATE_LIVE: i32 = 1
+pub const UBLK_STATE_QUIESCED: i32 = 2
+
+pub const DEFAULT_UBLK_QUEUE_DEPTH: u16 = 32u16
+pub const DEFAULT_UBLK_MAX_IO_BYTES: u32 = 262144u32
+
+@derive(Copy, Eq)
+pub struct UblkRequest {
+    pub tag: u16
+    pub op: u32
+    pub flags: u32
+    pub offset: u64
+    pub len: u32
+}
+
+pub struct UblkDevice {
+    pub vol_id: str
+    pub dev_id: u32
+    pub handle: u64
+    pub size_bytes: u64
+    pub remote_host: str
+    pub remote_port: u16
+    pub recovered: bool
+}
+
+pub fn UblkDevice.device_path(d: UblkDevice) -> str {
+    "/dev/ublkb${d.dev_id}"
+}
+
+pub fn UblkRequest.is_fua(r: UblkRequest) -> bool {
+    (r.flags & UBLK_FLAG_FUA_SHIFTED) != 0u32
+}
+
+/// Attaches a volume as a Linux /dev/ublkbN device.
+/// If `preferred_dev_id >= 0` and the existing device is in UBLK_S_DEV_QUIESCED
+/// state, reconnects seamlessly via UBLK_F_USER_RECOVERY without disrupting
+/// mounted filesystems.
+pub fn UblkDevice.attach_or_recover(
+    vol_id: str,
+    size_bytes: u64,
+    preferred_dev_id: i32,
+    remote_host: str,
+    remote_port: u16,
+) -> UblkDevice needs { IchorSys } fails { EngineError } {
+    if !ublk_available() {
+        fail EngineError {
+            code: "no_ublk",
+            message: "/dev/ublk-control not available (is ublk_drv loaded?)",
+        }
+    }
+    if preferred_dev_id >= 0 {
+        let state = ublk_device_state(preferred_dev_id.to_u32())
+        if state == UBLK_STATE_QUIESCED {
+            let h = ublk_recover_raw(
+                preferred_dev_id.to_u32(),
+                size_bytes,
+                DEFAULT_UBLK_QUEUE_DEPTH,
+                DEFAULT_UBLK_MAX_IO_BYTES,
+            )?
+            return UblkDevice {
+                vol_id: vol_id.clone(),
+                dev_id: preferred_dev_id.to_u32(),
+                handle: h,
+                size_bytes: size_bytes,
+                remote_host: remote_host.clone(),
+                remote_port: remote_port,
+                recovered: true,
+            }
+        }
+    }
+    let (h, dev_id) = ublk_create_raw(
+        preferred_dev_id,
+        size_bytes,
+        DEFAULT_UBLK_QUEUE_DEPTH,
+        DEFAULT_UBLK_MAX_IO_BYTES,
+    )?
+    UblkDevice {
+        vol_id: vol_id.clone(),
+        dev_id: dev_id,
+        handle: h,
+        size_bytes: size_bytes,
+        remote_host: remote_host.clone(),
+        remote_port: remote_port,
+        recovered: false,
+    }
+}
+
+/// Persisted mapping of volume_id -> ublk dev_id so restarts can recover quiesced devices.
+pub struct SavedUblkBinding {
+    pub vol_id: str
+    pub dev_id: u32
+    pub size_bytes: u64
+    pub remote_host: str
+    pub remote_port: u16
+}
+
+pub fn save_ublk_bindings(state_path: str, bindings: [SavedUblkBinding]) needs { IchorSys } fails { EngineError } {
+    let b = std.bytes.Bytes.new()
+    for item in bindings {
+        b.push_str("${item.vol_id}\t${item.dev_id}\t${item.size_bytes}\t${item.remote_host}\t${item.remote_port}\n")
+    }
+    let fd = fd_open(state_path, OPEN_RDWR | OPEN_CREAT | OPEN_TRUNC)?
+    if b.len() > 0u64 {
+        fd_pwrite_all(fd, 0u64, b.view_of())?
+    }
+    fd_fsync(fd)?
+    fd_close(fd)
+}
+
+pub fn load_ublk_bindings(state_path: str) -> Vec<SavedUblkBinding> needs { std.sys.Fs } {
+    let out: Vec<SavedUblkBinding> = []
+    let raw = std.sys.Fs.read_text(state_path) catch {
+        _ => return out
+    }
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let cols = trimmed.split("\t")
+        if cols.len() >= 5u64 {
+            let dev_id = (std.num.parse_u64(cols[1u64]) catch { _ => 0u64 }).to_u32()
+            let sz = std.num.parse_u64(cols[2u64]) catch { _ => 0u64 }
+            let rport = (std.num.parse_u64(cols[4u64]) catch { _ => 0u64 }).to_u16()
+            out.push(SavedUblkBinding {
+                vol_id: cols[0u64].clone(),
+                dev_id: dev_id,
+                size_bytes: sz,
+                remote_host: cols[3u64].clone(),
+                remote_port: rport,
+            })
+        }
+    }
+    out
+}

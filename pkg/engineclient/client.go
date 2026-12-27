@@ -1,0 +1,348 @@
+// Package engineclient communicates with the Blood ichor-engine daemon over a
+// local Unix domain socket or via a node agent HTTP bridge.
+package engineclient
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+)
+
+type PoolInfo struct {
+	Node             string `json:"node"`
+	PoolMode         uint8  `json:"pool_mode"`
+	ExtentSize       uint64 `json:"extent_size"`
+	CapacityBytes    uint64 `json:"capacity_bytes"`
+	AvailableBytes   uint64 `json:"available_bytes"`
+	LogicalBytes     uint64 `json:"logical_bytes"`
+	PhysicalBytes    uint64 `json:"physical_bytes"`
+	VolumeCount      uint64 `json:"volume_count"`
+	SnapshotCount    uint64 `json:"snapshot_count"`
+	SegmentCount     uint64 `json:"segment_count"`
+	ReadsTotal       uint64 `json:"reads_total"`
+	WritesTotal      uint64 `json:"writes_total"`
+	FlushesTotal     uint64 `json:"flushes_total"`
+	DiscardsTotal    uint64 `json:"discards_total"`
+	ChecksumErrors   uint64 `json:"checksum_errors"`
+	GcRuns           uint64 `json:"gc_runs"`
+	GcReclaimedBytes uint64 `json:"gc_reclaimed_bytes"`
+	WalTornRecovered uint64 `json:"wal_torn_recovered"`
+	ReplLagExtents   uint64 `json:"repl_lag_extents"`
+	ReplLagMs        uint64 `json:"repl_lag_ms"`
+	ReplBytesSent    uint64 `json:"repl_bytes_sent"`
+	ReplErrors       uint64 `json:"repl_errors"`
+	UblkActive       uint64 `json:"ublk_active"`
+	UblkRecoveries   uint64 `json:"ublk_recoveries"`
+}
+
+type VolumeInfo struct {
+	ID            string `json:"id"`
+	SizeBytes     uint64 `json:"size_bytes"`
+	Epoch         uint64 `json:"epoch"`
+	ReplMode      string `json:"repl_mode"`
+	Compression   bool   `json:"compression"`
+	Extents       uint64 `json:"extents"`
+	LogicalBytes  uint64 `json:"logical_bytes"`
+	PhysicalBytes uint64 `json:"physical_bytes"`
+	DevicePath    string `json:"device_path"`
+}
+
+type SnapshotInfo struct {
+	ID           string `json:"id"`
+	SourceVolume string `json:"source_volume"`
+	SizeBytes    uint64 `json:"size_bytes"`
+	CreatedAt    uint64 `json:"created_at"`
+}
+
+type AttachResult struct {
+	VolumeID   string `json:"volume_id"`
+	DevID      uint32 `json:"dev_id"`
+	DevicePath string `json:"device_path"`
+	Recovered  bool   `json:"recovered"`
+}
+
+type ScrubResult struct {
+	ExtentsChecked uint64 `json:"extents_checked"`
+	BytesChecked   uint64 `json:"bytes_checked"`
+	ErrorsFound    uint64 `json:"errors_found"`
+}
+
+type GcResult struct {
+	SegmentsCompacted uint64 `json:"segments_compacted"`
+	ExtentsRelocated  uint64 `json:"extents_relocated"`
+	BytesReclaimed    uint64 `json:"bytes_reclaimed"`
+}
+
+type PingResult struct {
+	Node          string `json:"node"`
+	UblkAvailable bool   `json:"ublk_available"`
+}
+
+type rpcEnvelope struct {
+	OK    bool            `json:"ok"`
+	Code  string          `json:"code"`
+	Error string          `json:"error"`
+	Data  json.RawMessage `json:"data"`
+}
+
+// EngineError preserves machine-readable error codes from ichor-engine.
+type EngineError struct {
+	Code    string
+	Message string
+}
+
+func (e *EngineError) Error() string {
+	return fmt.Sprintf("ichor-engine [%s]: %s", e.Code, e.Message)
+}
+
+func IsCode(err error, code string) bool {
+	var ee *EngineError
+	if errors.As(err, &ee) {
+		return ee.Code == code
+	}
+	return false
+}
+
+// Client talks either to a local Unix socket or to a remote HTTP node agent.
+type Client struct {
+	sockPath string
+	httpURL  string
+	httpCli  *http.Client
+	mu       sync.Mutex
+}
+
+func NewUnix(sockPath string) *Client {
+	return &Client{sockPath: sockPath}
+}
+
+func NewHTTP(baseURL string) *Client {
+	return &Client{
+		httpURL: strings.TrimRight(baseURL, "/"),
+		httpCli: &http.Client{Timeout: 30 * time.Second},
+	}
+}
+
+// Call executes one raw JSON-RPC request map against ichor-engine.
+func (c *Client) Call(ctx context.Context, req map[string]any, out any) error {
+	payload, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+	payload = append(payload, '\n')
+
+	var respBytes []byte
+	if c.httpURL != "" {
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.httpURL+"/v1/rpc", bytes.NewReader(payload))
+		if err != nil {
+			return err
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		resp, err := c.httpCli.Do(httpReq)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		respBytes, err = io.ReadAll(resp.Body)
+		if err != nil {
+			return err
+		}
+	} else {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+
+		var d net.Dialer
+		d.Timeout = 10 * time.Second
+		conn, err := d.DialContext(ctx, "unix", c.sockPath)
+		if err != nil {
+			return fmt.Errorf("dial engine unix socket %s: %w", c.sockPath, err)
+		}
+		defer conn.Close()
+		if deadline, ok := ctx.Deadline(); ok {
+			_ = conn.SetDeadline(deadline)
+		} else {
+			_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
+		}
+		if _, err := conn.Write(payload); err != nil {
+			return err
+		}
+		br := bufio.NewReader(conn)
+		respBytes, err = br.ReadBytes('\n')
+		if err != nil {
+			return err
+		}
+	}
+
+	var env rpcEnvelope
+	if err := json.Unmarshal(respBytes, &env); err != nil {
+		return fmt.Errorf("decode engine response: %w (raw: %q)", err, string(respBytes))
+	}
+	if !env.OK {
+		return &EngineError{Code: env.Code, Message: env.Error}
+	}
+	if out != nil && len(env.Data) > 0 {
+		if err := json.Unmarshal(env.Data, out); err != nil {
+			return fmt.Errorf("decode engine data: %w", err)
+		}
+	}
+	return nil
+}
+
+func (c *Client) Ping(ctx context.Context) (PingResult, error) {
+	var res PingResult
+	err := c.Call(ctx, map[string]any{"op": "ping"}, &res)
+	return res, err
+}
+
+func (c *Client) PoolInfo(ctx context.Context) (PoolInfo, error) {
+	var res PoolInfo
+	err := c.Call(ctx, map[string]any{"op": "pool_info"}, &res)
+	return res, err
+}
+
+func (c *Client) ListVolumes(ctx context.Context) ([]VolumeInfo, error) {
+	var res []VolumeInfo
+	err := c.Call(ctx, map[string]any{"op": "list_volumes"}, &res)
+	return res, err
+}
+
+func (c *Client) CreateVolume(ctx context.Context, volID string, sizeBytes uint64, replMode string, compression bool) error {
+	return c.Call(ctx, map[string]any{
+		"op":          "create_volume",
+		"volume_id":   volID,
+		"size_bytes":  sizeBytes,
+		"repl_mode":   replMode,
+		"compression": compression,
+	}, nil)
+}
+
+func (c *Client) DeleteVolume(ctx context.Context, volID string) error {
+	return c.Call(ctx, map[string]any{
+		"op":        "delete_volume",
+		"volume_id": volID,
+	}, nil)
+}
+
+func (c *Client) ResizeVolume(ctx context.Context, volID string, sizeBytes uint64) error {
+	return c.Call(ctx, map[string]any{
+		"op":         "resize_volume",
+		"volume_id":  volID,
+		"size_bytes": sizeBytes,
+	}, nil)
+}
+
+func (c *Client) SetEpoch(ctx context.Context, volID string, epoch uint64) error {
+	return c.Call(ctx, map[string]any{
+		"op":        "set_epoch",
+		"volume_id": volID,
+		"epoch":     epoch,
+	}, nil)
+}
+
+func (c *Client) SetPeers(ctx context.Context, volID string, peers []string) error {
+	return c.Call(ctx, map[string]any{
+		"op":        "set_peers",
+		"volume_id": volID,
+		"peers":     strings.Join(peers, ","),
+	}, nil)
+}
+
+func (c *Client) DrainVolume(ctx context.Context, volID string) (uint64, error) {
+	var res struct {
+		DrainedExtents uint64 `json:"drained_extents"`
+	}
+	err := c.Call(ctx, map[string]any{
+		"op":        "drain_volume",
+		"volume_id": volID,
+	}, &res)
+	return res.DrainedExtents, err
+}
+
+func (c *Client) HydrateVolume(ctx context.Context, volID, remoteHost string, remotePort uint16, sizeBytes uint64, compression bool) (uint64, error) {
+	var res struct {
+		HydratedExtents uint64 `json:"hydrated_extents"`
+	}
+	err := c.Call(ctx, map[string]any{
+		"op":          "hydrate_volume",
+		"volume_id":   volID,
+		"remote_host": remoteHost,
+		"remote_port": remotePort,
+		"size_bytes":  sizeBytes,
+		"compression": compression,
+	}, &res)
+	return res.HydratedExtents, err
+}
+
+func (c *Client) CreateSnapshot(ctx context.Context, snapID, volID string) error {
+	return c.Call(ctx, map[string]any{
+		"op":          "create_snapshot",
+		"snapshot_id": snapID,
+		"volume_id":   volID,
+	}, nil)
+}
+
+func (c *Client) DeleteSnapshot(ctx context.Context, snapID string) error {
+	return c.Call(ctx, map[string]any{
+		"op":          "delete_snapshot",
+		"snapshot_id": snapID,
+	}, nil)
+}
+
+func (c *Client) ListSnapshots(ctx context.Context) ([]SnapshotInfo, error) {
+	var res []SnapshotInfo
+	err := c.Call(ctx, map[string]any{"op": "list_snapshots"}, &res)
+	return res, err
+}
+
+func (c *Client) CloneVolume(ctx context.Context, newVolID, snapID string, sizeBytes uint64, replMode string, compression bool) error {
+	return c.Call(ctx, map[string]any{
+		"op":          "clone_volume",
+		"volume_id":   newVolID,
+		"snapshot_id": snapID,
+		"size_bytes":  sizeBytes,
+		"repl_mode":   replMode,
+		"compression": compression,
+	}, nil)
+}
+
+func (c *Client) AttachVolume(ctx context.Context, volID string, sizeBytes uint64, remoteHost string, remotePort uint16) (AttachResult, error) {
+	var res AttachResult
+	err := c.Call(ctx, map[string]any{
+		"op":          "attach_volume",
+		"volume_id":   volID,
+		"size_bytes":  sizeBytes,
+		"remote_host": remoteHost,
+		"remote_port": remotePort,
+	}, &res)
+	return res, err
+}
+
+func (c *Client) DetachVolume(ctx context.Context, volID string) error {
+	return c.Call(ctx, map[string]any{
+		"op":        "detach_volume",
+		"volume_id": volID,
+	}, nil)
+}
+
+func (c *Client) GC(ctx context.Context, minDeadPct uint64) (GcResult, error) {
+	var res GcResult
+	err := c.Call(ctx, map[string]any{
+		"op":           "gc",
+		"min_dead_pct": minDeadPct,
+	}, &res)
+	return res, err
+}
+
+func (c *Client) Scrub(ctx context.Context) (ScrubResult, error) {
+	var res ScrubResult
+	err := c.Call(ctx, map[string]any{"op": "scrub"}, &res)
+	return res, err
+}

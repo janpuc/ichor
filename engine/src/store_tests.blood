@@ -1,0 +1,248 @@
+/// Stage 1 unit tests: checksums, inline zstd compression, CoW snapshots/clones,
+/// DISCARD/GC compaction, bitrot detection, raw block-device pool mode, and
+/// torn-write crash-recovery fuzzing.
+namespace ichor_engine
+
+priv fn make_pattern(len: u64, seed: u8) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(len)
+    for i in 0u64..len {
+        // Compressible structured pattern (like database pages or JSON/logs)
+        let b = ((i / 64u64 + seed.to_u64()) & 31u64).to_u8()
+        v.push(b)
+    }
+    v
+}
+
+@overflow(wrap)
+priv fn make_pseudo_random(len: u64, seed: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(len)
+    let state = seed ^ 0x9E3779B97F4A7C15u64
+    for _ in 0u64..len {
+        state = state ^ (state << 13u64)
+        state = state ^ (state >> 7u64)
+        state = state ^ (state << 17u64)
+        v.push((state & 0xFFu64).to_u8())
+    }
+    v
+}
+
+test "checksum and zero block detection" {
+    let zeros: [u8; 4096] = [0; 4096]
+    assert is_all_zero(zeros)
+    let nonzero = make_pattern(4096u64, 7u8)
+    assert !is_all_zero(nonzero.view_of())
+
+    let h1 = data_xxh64(nonzero.view_of())
+    let c1 = frame_crc32c(nonzero.view_of())
+    nonzero[2048u64] = nonzero[2048u64] ^ 1u8
+    let h2 = data_xxh64(nonzero.view_of())
+    let c2 = frame_crc32c(nonzero.view_of())
+    assert h1 != h2
+    assert c1 != c2
+}
+
+test "inline zstd compression roundtrip and incompressible bypass" {
+    let scratch = CodecScratch.new()
+
+    // 1. All-zero block collapses to CODEC_ZERO with 0 stored bytes
+    let zeros: Vec<u8> = Vec.with_capacity<u8>(65536u64)
+    for _ in 0u64..65536u64 {
+        zeros.push(0u8)
+    }
+    let cz = compress_extent(zeros.view_of(), true, mut scratch)
+    assert cz.codec == CODEC_ZERO
+    assert cz.payload.len() == 0u64
+    let dz = decompress_extent(cz.codec, cz.payload.view_of(), 65536u64, mut scratch)?
+    assert is_all_zero(dz.view_of())
+
+    // 2. Structured block compresses well with zstd (>10x savings)
+    let pat = make_pattern(65536u64, 3u8)
+    let cp = compress_extent(pat.view_of(), true, mut scratch)
+    assert cp.codec == CODEC_ZSTD
+    assert cp.payload.len() < 4096u64
+    let dp = decompress_extent(cp.codec, cp.payload.view_of(), 65536u64, mut scratch)?
+    assert dp.len() == 65536u64
+    assert data_xxh64(dp.view_of()) == data_xxh64(pat.view_of())
+
+    // 3. Pseudo-random incompressible data automatically skips compression
+    let rnd = make_pseudo_random(65536u64, 12345u64)
+    let cr = compress_extent(rnd.view_of(), true, mut scratch)
+    assert cr.codec == CODEC_RAW
+    assert cr.payload.len() == 65536u64
+    let dr = decompress_extent(cr.codec, cr.payload.view_of(), 65536u64, mut scratch)?
+    assert data_xxh64(dr.view_of()) == data_xxh64(rnd.view_of())
+}
+
+test "extent store read write rmw snapshots clones discard gc and bitrot" {
+    provide { std.sys.Host, IchorSys } {
+        let tmp = std.r#test.TempDir.with_prefix("ichor-store-")?
+        let root = tmp.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        // Small segment size (256 KiB) to exercise segment rotation and GC quickly
+        let store = PoolStore.open_dir(root, DEFAULT_EXTENT_SIZE, 262144u64)?
+
+        store.create_volume("vol-a", 1048576u64, REPL_LOCAL, true)?
+
+        // Full extent write (64 KiB compressible) + unaligned 4 KiB sub-extent RMW
+        let block0 = make_pattern(65536u64, 1u8)
+        store.write_range("vol-a", 0u64, block0.view_of(), false)?
+        let patch4k = make_pseudo_random(4096u64, 99u64)
+        store.write_range("vol-a", 8192u64, patch4k.view_of(), true)?
+
+        // Verify read-back matches patched data
+        let out: Vec<u8> = Vec.with_capacity<u8>(65536u64)
+        for _ in 0u64..65536u64 {
+            out.push(0u8)
+        }
+        store.read_range("vol-a", 0u64, mut out.view_of_mut())?
+        for i in 0u64..4096u64 {
+            assert out[8192u64 + i] == patch4k[i]
+        }
+        assert out[0u64] == block0[0u64]
+        assert out[65535u64] == block0[65535u64]
+
+        // Compression ratio check: logical 64 KiB, physical much smaller
+        let st0 = store.stats()
+        assert st0.logical_bytes == 65536u64
+        assert st0.physical_bytes < 16384u64
+
+        // O(1) CoW snapshot and clone isolation
+        store.create_snapshot("snap-1", "vol-a")?
+        store.clone_volume_from_snapshot("vol-clone", "snap-1", 1048576u64, REPL_LOCAL, true)?
+
+        // Mutate parent vol-a and verify vol-clone still sees snap-1 data
+        let new_data = make_pattern(65536u64, 19u8)
+        store.write_range("vol-a", 0u64, new_data.view_of(), true)?
+
+        let clone_out: Vec<u8> = Vec.with_capacity<u8>(4096u64)
+        for _ in 0u64..4096u64 {
+            clone_out.push(0u8)
+        }
+        store.read_range("vol-clone", 8192u64, mut clone_out.view_of_mut())?
+        assert data_xxh64(clone_out.view_of()) == data_xxh64(patch4k.view_of())
+
+        // Write random incompressible data across several segments, then discard and GC
+        let big_rnd = make_pseudo_random(65536u64, 777u64)
+        for idx in 0u64..6u64 {
+            store.write_range("vol-a", (idx + 2u64) * 65536u64, big_rnd.view_of(), false)?
+        }
+        store.flush()?
+        store.discard_range("vol-a", 2u64 * 65536u64, 6u64 * 65536u64)?
+        let gc = store.compact_gc(50u64)?
+        assert gc.segments_compacted >= 1u64
+        assert gc.bytes_reclaimed > 0u64
+
+        // Scrub should report 0 errors on healthy pool
+        let scrub_ok = store.scrub_all()
+        assert scrub_ok.extents_checked >= 2u64
+        assert scrub_ok.errors_found == 0u64
+
+        // Inject silent bitrot into the segment holding vol-a LBA 0
+        let target_ref: Option<ExtentRef> = match store.volumes.get_view("vol-a") {
+            .Some(v) => v.extents.lookup(0u64),
+            .None => .None,
+        }
+        assert target_ref.is_some()
+        if target_ref is .Some(er) {
+            let seg_path = "${root}/seg-${er.seg_id}.dat"
+            let fd = fd_open(seg_path, OPEN_RDWR)?
+            let byte: [u8; 1] = [0; 1]
+            let _ = fd_pread_all(fd, er.offset + EXTENT_HEADER_LEN, mut byte)?
+            byte[0u64] = byte[0u64] ^ 0xFFu8
+            fd_pwrite_all(fd, er.offset + EXTENT_HEADER_LEN, byte)?
+            fd_close(fd)
+        }
+        let read_bad = try store.read_range("vol-a", 0u64, mut out.view_of_mut())
+        assert read_bad.is_err()
+        let scrub_bad = store.scrub_all()
+        assert scrub_bad.errors_found >= 1u64
+
+        store.close()
+    }
+}
+
+test "wal torn-write crash recovery fuzzing" (seed: u64) {
+    provide { std.sys.Host, IchorSys } {
+        let tmp = std.r#test.TempDir.with_prefix("ichor-crash-")?
+        let root = tmp.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let store = PoolStore.open_dir(root, DEFAULT_EXTENT_SIZE, 262144u64)?
+        store.create_volume("db", 524288u64, REPL_LOCAL, true)?
+
+        // Write 4 committed extents and flush durably
+        let expected_hashes: Vec<u64> = []
+        for i in 0u64..4u64 {
+            let blk = make_pattern(65536u64, (i + seed).to_u8())
+            expected_hashes.push(data_xxh64(blk.view_of()))
+            store.write_range("db", i * 65536u64, blk.view_of(), true)?
+        }
+        let valid_wal_end = store.wal.write_pos
+        store.close()
+
+        // Simulate a mid-write power cut by appending a torn/corrupt WAL tail
+        let wfd = fd_open("${root}/wal.log", OPEN_RDWR)?
+        let junk = make_pseudo_random(17u64 + (seed % 73u64), seed + 555u64)
+        // Either append garbage bytes or a half-written valid WAL record
+        let half_rec = encode_wal_record(
+            WAL_OP_PUT_EXTENT,
+            0u16,
+            999u64,
+            1u64,
+            junk.view_of(),
+        )
+        let cut_len = (half_rec.len() / 2u64) + (seed % 11u64)
+        let cut = if cut_len >= half_rec.len() { half_rec.len() - 1u64 } else { cut_len }
+        fd_pwrite_all(wfd, valid_wal_end, half_rec.view_of()[0u64..cut])?
+        fd_fdatasync(wfd)?
+        fd_close(wfd)
+
+        // Reopen pool and verify zero corruption and exact recovery of all 4 extents
+        let recovered = PoolStore.open_dir(root, DEFAULT_EXTENT_SIZE, 262144u64)?
+        assert recovered.wal_torn_recovered >= 1u64
+        let buf: Vec<u8> = Vec.with_capacity<u8>(65536u64)
+        for _ in 0u64..65536u64 {
+            buf.push(0u8)
+        }
+        for i in 0u64..4u64 {
+            recovered.read_range("db", i * 65536u64, mut buf.view_of_mut())?
+            assert data_xxh64(buf.view_of()) == expected_hashes[i]
+        }
+
+        // Verify pool remains writable after crash recovery
+        let after = make_pattern(65536u64, 42u8)
+        recovered.write_range("db", 4u64 * 65536u64, after.view_of(), true)?
+        recovered.read_range("db", 4u64 * 65536u64, mut buf.view_of_mut())?
+        assert data_xxh64(buf.view_of()) == data_xxh64(after.view_of())
+
+        recovered.close()
+    }
+}
+
+test "raw block device pool mode roundtrip and reopen" {
+    provide { std.sys.Host, IchorSys } {
+        let tmp = std.r#test.TempDir.with_prefix("ichor-blk-")?
+        let root = tmp.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let img = "${root}/nvme0n1.img"
+        // Create an 8 MiB backing image simulating a raw block device
+        let fd = fd_open(img, OPEN_RDWR | OPEN_CREAT | OPEN_TRUNC)?
+        fd_truncate(fd, 8388608u64)?
+        fd_close(fd)
+
+        let store = PoolStore.open_block(img, DEFAULT_EXTENT_SIZE, 524288u64)?
+        store.create_volume("nvme-vol", 1048576u64, REPL_SYNC, true)?
+        let payload = make_pattern(65536u64, 11u8)
+        store.write_range("nvme-vol", 65536u64, payload.view_of(), true)?
+        store.close()
+
+        // Reopen raw block pool and verify superblock + WAL + data recovery
+        let store2 = PoolStore.open_block(img, DEFAULT_EXTENT_SIZE, 524288u64)?
+        let out: Vec<u8> = Vec.with_capacity<u8>(65536u64)
+        for _ in 0u64..65536u64 {
+            out.push(0u8)
+        }
+        store2.read_range("nvme-vol", 65536u64, mut out.view_of_mut())?
+        assert data_xxh64(out.view_of()) == data_xxh64(payload.view_of())
+        store2.close()
+    }
+}

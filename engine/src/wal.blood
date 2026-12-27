@@ -1,0 +1,302 @@
+/// Crash-consistent Write-Ahead Log supporting directory-backed files and
+/// fixed raw block-device WAL regions with per-record CRC32C verification
+/// and strict torn-write tail recovery.
+namespace ichor_engine
+
+pub struct WalEntry {
+    pub op: u16
+    pub flags: u16
+    pub lsn: u64
+    pub epoch: u64
+    pub payload: Vec<u8>
+}
+
+pub struct WalLog {
+    pub fd: RawFd
+    pub is_block: bool
+    pub base_offset: u64
+    pub region_len: u64
+    pub write_pos: u64
+    pub next_lsn: u64
+    pub dirty: bool
+    pub records_written: u64
+    pub syncs: u64
+}
+
+/// Opens a directory-backed WAL file.
+pub fn WalLog.open_file(path: str) -> WalLog needs { IchorSys } fails { EngineError } {
+    let fd = fd_open(path, OPEN_RDWR | OPEN_CREAT)?
+    let (sz, _) = fd_size(fd)?
+    WalLog {
+        fd: fd,
+        is_block: false,
+        base_offset: 0u64,
+        region_len: 0u64,
+        write_pos: sz,
+        next_lsn: 1u64,
+        dirty: false,
+        records_written: 0u64,
+        syncs: 0u64,
+    }
+}
+
+/// Opens a WAL backed by a fixed byte range on a block device or flat pool image.
+pub fn WalLog.open_region(fd: RawFd, base_offset: u64, region_len: u64) -> WalLog {
+    WalLog {
+        fd: fd,
+        is_block: true,
+        base_offset: base_offset,
+        region_len: region_len,
+        write_pos: 0u64,
+        next_lsn: 1u64,
+        dirty: false,
+        records_written: 0u64,
+        syncs: 0u64,
+    }
+}
+
+/// Scans the WAL from the start, returning all valid consecutive records with
+/// monotonically increasing LSNs. Stops cleanly on EOF, zero sentinel, or any
+/// torn/corrupt record, and repositions write_pos (truncating torn tail in file mode).
+pub fn WalLog.recover(mut w: WalLog) -> (Vec<WalEntry>, u64) needs { IchorSys } fails { EngineError } {
+    let entries: Vec<WalEntry> = []
+    let scan_limit = if w.is_block { w.region_len } else {
+        let (sz, _) = fd_size(w.fd)?
+        sz
+    }
+    let pos: u64 = 0u64
+    let last_lsn: u64 = 0u64
+    let torn_count: u64 = 0u64
+    let hdr_buf: Vec<u8> = Vec.with_capacity<u8>(WAL_HEADER_LEN)
+    for _ in 0u64..WAL_HEADER_LEN {
+        hdr_buf.push(0u8)
+    }
+
+    while pos + WAL_HEADER_LEN <= scan_limit {
+        let got = fd_pread_all(w.fd, w.base_offset + pos, mut hdr_buf.view_of_mut())?
+        if got < WAL_HEADER_LEN {
+            torn_count = torn_count + 1u64
+            break
+        }
+        // Check for clean zero sentinel in block mode
+        if is_all_zero(hdr_buf.view_of()) {
+            break
+        }
+        let hdr_res = try decode_wal_header(hdr_buf.view_of())
+        let hdr = match hdr_res {
+            .Ok(h) => h,
+            .Err(_) => {
+                torn_count = torn_count + 1u64
+                break
+            }
+        }
+        let plen = hdr.payload_len.to_u64()
+        // Reject impossible payload lengths or truncated payloads
+        if plen > 16777216u64 || pos + WAL_HEADER_LEN + plen > scan_limit {
+            torn_count = torn_count + 1u64
+            break
+        }
+        // Enforce strict monotonic LSN continuity across power-cut boundaries
+        if hdr.lsn <= last_lsn {
+            break
+        }
+        let payload: Vec<u8> = Vec.with_capacity<u8>(plen)
+        for _ in 0u64..plen {
+            payload.push(0u8)
+        }
+        if plen > 0u64 {
+            let pgot = fd_pread_all(w.fd, w.base_offset + pos + WAL_HEADER_LEN, mut payload.view_of_mut())?
+            if pgot < plen {
+                torn_count = torn_count + 1u64
+                break
+            }
+        }
+        let verified = try verify_wal_record(hdr_buf.view_of(), payload.view_of())
+        match verified {
+            .Ok(_) => {
+                last_lsn = hdr.lsn
+                pos = pos + WAL_HEADER_LEN + plen
+                entries.push(WalEntry {
+                    op: hdr.op,
+                    flags: hdr.flags,
+                    lsn: hdr.lsn,
+                    epoch: hdr.epoch,
+                    payload: move payload,
+                })
+            }
+            .Err(_) => {
+                torn_count = torn_count + 1u64
+                break
+            }
+        }
+    }
+
+    // Detect trailing partial header bytes (< WAL_HEADER_LEN) left by a mid-write crash
+    if pos < scan_limit && !w.is_block {
+        let rem = scan_limit - pos
+        if rem < WAL_HEADER_LEN {
+            torn_count = torn_count + 1u64
+        }
+    }
+
+    w.write_pos = pos
+    w.next_lsn = last_lsn + 1u64
+    if !w.is_block && pos < scan_limit {
+        // Truncate torn tail safely so future appends stay aligned
+        fd_truncate(w.fd, pos)?
+        fd_fdatasync(w.fd)?
+    }
+    (entries, torn_count)
+}
+
+/// Appends one WAL record and returns its assigned LSN.
+/// Does not fdatasync unless sync_now is true (flush barrier calls WalLog.sync).
+pub fn WalLog.append(mut w: WalLog, op: u16, flags: u16, epoch: u64, payload: [u8], sync_now: bool) -> u64 needs { IchorSys } fails { EngineError } {
+    let lsn = w.next_lsn
+    let rec = encode_wal_record(op, flags, lsn, epoch, payload)
+    if w.is_block {
+        if w.write_pos + rec.len() + WAL_HEADER_LEN > w.region_len {
+            fail EngineError { code: "wal_full", message: "block wal region full, checkpoint required" }
+        }
+    }
+    fd_pwrite_all(w.fd, w.base_offset + w.write_pos, rec.view_of())?
+    w.write_pos = w.write_pos + rec.len()
+    w.next_lsn = lsn + 1u64
+    w.dirty = true
+    w.records_written = w.records_written + 1u64
+    if sync_now {
+        w.sync()?
+    }
+    lsn
+}
+
+/// Flushes WAL writes durably to storage via fdatasync.
+pub fn WalLog.sync(mut w: WalLog) needs { IchorSys } fails { EngineError } {
+    if w.dirty {
+        fd_fdatasync(w.fd)?
+        w.dirty = false
+        w.syncs = w.syncs + 1u64
+    }
+}
+
+/// Resets the WAL after a durable checkpoint snapshot of all metadata.
+pub fn WalLog.reset_with_checkpoint(mut w: WalLog, checkpoint_records: Vec<WalEntry>) needs { IchorSys } fails { EngineError } {
+    let buf = std.bytes.Bytes.new()
+    let lsn = w.next_lsn
+    for e in checkpoint_records {
+        let rec = encode_wal_record(e.op, e.flags, lsn, e.epoch, e.payload.view_of())
+        buf.push_bytes(rec.view_of())
+        lsn = lsn + 1u64
+    }
+    if w.is_block {
+        if buf.len() + WAL_HEADER_LEN > w.region_len {
+            fail EngineError { code: "wal_full", message: "checkpoint exceeds block wal region" }
+        }
+        // Write a zero sentinel right after the checkpoint records so old tail records never replay
+        let sentinel: [u8; 32] = [0; 32]
+        buf.push_bytes(sentinel)
+        fd_pwrite_all(w.fd, w.base_offset, buf.view_of())?
+        fd_fdatasync(w.fd)?
+        w.write_pos = buf.len() - WAL_HEADER_LEN
+    } else {
+        fd_truncate(w.fd, 0u64)?
+        if buf.len() > 0u64 {
+            fd_pwrite_all(w.fd, 0u64, buf.view_of())?
+        }
+        fd_fdatasync(w.fd)?
+        w.write_pos = buf.len()
+    }
+    w.next_lsn = lsn
+    w.dirty = false
+    w.syncs = w.syncs + 1u64
+}
+
+pub fn WalLog.close(w: WalLog) needs { IchorSys } {
+    if !w.is_block {
+        fd_close(w.fd)
+    }
+}
+
+// Payload codecs for individual WAL operations
+
+pub fn encode_wal_create_vol(vol_id: str, size_bytes: u64, repl_mode: u8, compression: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    push_len_str(mut b, vol_id)
+    b.push_u64_le(size_bytes)
+    b.push_byte(repl_mode)
+    b.push_byte(if compression { 1u8 } else { 0u8 })
+    b.into_vec()
+}
+
+pub fn encode_wal_delete_vol(vol_id: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    push_len_str(mut b, vol_id)
+    b.into_vec()
+}
+
+pub fn encode_wal_resize_vol(vol_id: str, new_size: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    push_len_str(mut b, vol_id)
+    b.push_u64_le(new_size)
+    b.into_vec()
+}
+
+pub fn encode_wal_put_extent(
+    vol_id: str,
+    lba: u64,
+    seg_id: u64,
+    offset: u64,
+    stored_len: u32,
+    plain_len: u32,
+    codec: u8,
+    data_hash: u64,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64 + vol_id.len())
+    push_len_str(mut b, vol_id)
+    b.push_u64_le(lba)
+    b.push_u64_le(seg_id)
+    b.push_u64_le(offset)
+    b.push_u32_le(stored_len)
+    b.push_u32_le(plain_len)
+    b.push_byte(codec)
+    b.push_u64_le(data_hash)
+    b.into_vec()
+}
+
+pub fn encode_wal_discard_extent(vol_id: str, lba: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16u64 + vol_id.len())
+    push_len_str(mut b, vol_id)
+    b.push_u64_le(lba)
+    b.into_vec()
+}
+
+pub fn encode_wal_create_snap(snap_id: str, vol_id: str, created_at: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    push_len_str(mut b, snap_id)
+    push_len_str(mut b, vol_id)
+    b.push_u64_le(created_at)
+    b.into_vec()
+}
+
+pub fn encode_wal_delete_snap(snap_id: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    push_len_str(mut b, snap_id)
+    b.into_vec()
+}
+
+pub fn encode_wal_clone_vol(new_vol_id: str, snap_id: str, size_bytes: u64, repl_mode: u8, compression: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    push_len_str(mut b, new_vol_id)
+    push_len_str(mut b, snap_id)
+    b.push_u64_le(size_bytes)
+    b.push_byte(repl_mode)
+    b.push_byte(if compression { 1u8 } else { 0u8 })
+    b.into_vec()
+}
+
+pub fn encode_wal_set_epoch(vol_id: str, epoch: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    push_len_str(mut b, vol_id)
+    b.push_u64_le(epoch)
+    b.into_vec()
+}

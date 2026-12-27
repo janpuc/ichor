@@ -1,0 +1,20 @@
+Package {
+    name: "ichor_engine"
+    src: "src"
+    entry: "ichor_engine.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi {
+        symbols: ["ichor_*"]
+        linux: Link {
+            c_sources: ["c/ichor_sys.c", "c/ichor_ublk.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-D_GNU_SOURCE"]
+            libs: ["pthread"]
+        }
+    }
+    batches: [
+        Batch { name: "ichor_engine", include: ["engine/src/*.blood"], exclude: ["engine/src/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["engine/src/*_tests.blood"] }
+    ]
+}

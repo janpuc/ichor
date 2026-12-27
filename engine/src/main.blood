@@ -1,0 +1,235 @@
+/// ichor-engine CLI and node storage daemon entrypoint.
+namespace ichor_engine
+
+priv fn print_out(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(s)
+}
+
+priv fn split_host_port(addr: str, default_port: u16) -> (str, u16) {
+    let parts = addr.split(":")
+    if parts.len() == 2u64 {
+        let p = (std.num.parse_u64(parts[1u64]) catch { _ => default_port.to_u64() }).to_u16()
+        return (parts[0u64].clone(), p)
+    }
+    (addr.clone(), default_port)
+}
+
+priv fn arg_value(args: [str], flag: str, fallback: str) -> str {
+    let i: u64 = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == flag {
+            return args[i + 1u64].clone()
+        }
+        i = i + 1u64
+    }
+    fallback.clone()
+}
+
+priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio } fails { EngineError } {
+    let pool_path = arg_value(args, "--pool", "/var/lib/ichor/pool")
+    let pool_mode = arg_value(args, "--pool-mode", "auto")
+    let sock_path = arg_value(args, "--sock", "/var/run/ichor/engine.sock")
+    let repl_addr = arg_value(args, "--repl-addr", "0.0.0.0:7420")
+    let metrics_addr = arg_value(args, "--metrics-addr", "0.0.0.0:9420")
+    let node_name = arg_value(args, "--node-name", "local")
+    let seg_mb = std.num.parse_u64(arg_value(args, "--segment-mb", "64")) catch { _ => 64u64 }
+
+    install_signals()?
+    let daemon = EngineDaemon.open(node_name, pool_path, pool_mode, DEFAULT_EXTENT_SIZE, seg_mb * 1048576u64)?
+    let ipc_fd = unix_listen(sock_path)?
+    let (rhost, rport) = split_host_port(repl_addr, 7420u16)
+    let (repl_fd, bound_rport) = tcp_listen(rhost, rport)?
+    let (mhost, mport) = split_host_port(metrics_addr, 9420u16)
+    let (metrics_fd, bound_mport) = tcp_listen(mhost, mport)?
+
+    print_out("ichor-engine daemon started: node=${node_name} pool=${pool_path} sock=${sock_path} repl=${rhost}:${bound_rport} metrics=${mhost}:${bound_mport} ublk=${ublk_available()} recovered=${daemon.ublk_recoveries}\n")
+
+    let last_gc_ns = monotonic_ns()
+
+    while !stop_requested() {
+        // 1. Service ublk I/O requests with low latency
+        let polled = daemon.poll_ublk_once(2)
+
+        // 2. Accept control plane Unix IPC connections (non-blocking)
+        if unix_accept(ipc_fd, 0)? is .Some(cfd) {
+            serve_ipc_client(mut daemon, cfd)
+        }
+
+        // 3. Accept incoming peer replication TCP connections (non-blocking)
+        if tcp_accept(repl_fd, 0)? is .Some(rfd) {
+            let alive = true
+            while alive {
+                let fopt = read_repl_frame(rfd) catch { _ => .None }
+                match fopt {
+                    .Some(frame) => {
+                        let hr = try handle_repl_frame(mut daemon.store, mut daemon.repl_metrics, rfd, frame)
+                        if hr.is_err() {
+                            alive = false
+                        }
+                    }
+                    .None => {
+                        alive = false
+                    }
+                }
+            }
+            fd_close(rfd)
+        }
+
+        // 4. Accept Prometheus /metrics and /healthz HTTP requests
+        if tcp_accept(metrics_fd, 0)? is .Some(mfd) {
+            serve_http_metrics_conn(daemon, mfd)
+        }
+
+        // 5. Flush batched async replication every 50ms or 16 extents
+        let _ = try daemon.flush_async_queue(false)
+
+        // 6. Periodic background online GC compaction every 60s
+        let now = monotonic_ns()
+        if now - last_gc_ns > 60000000000u64 {
+            let _ = try daemon.store.compact_gc(50u64)
+            last_gc_ns = now
+        }
+
+        if polled == 0u64 && daemon.ublk_devices.is_empty() {
+            sleep_ms(5u64)
+        }
+    }
+
+    print_out("ichor-engine shutting down gracefully (quiescing ublk devices for recovery)\n")
+    daemon.shutdown_for_upgrade()
+    fd_close(ipc_fd)
+    fd_close(repl_fd)
+    fd_close(metrics_fd)
+}
+
+priv fn run_bench(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio } fails { EngineError } {
+    let pool_path = arg_value(args, "--pool", "/tmp/ichor-bench-pool")
+    let size_mb = std.num.parse_u64(arg_value(args, "--size-mb", "16")) catch { _ => 16u64 }
+    let total_bytes = size_mb * 1048576u64
+
+    let store = PoolStore.open_dir(pool_path, DEFAULT_EXTENT_SIZE, 16777216u64)?
+    let vol = "bench-vol"
+    let _ = try store.delete_volume(vol)
+    store.create_volume(vol, total_bytes, REPL_LOCAL, true)?
+
+    // Prepare 64 KiB structured compressible block
+    let blk64: Vec<u8> = Vec.with_capacity<u8>(65536u64)
+    for i in 0u64..65536u64 {
+        blk64.push(((i / 32u64) & 63u64).to_u8())
+    }
+    let blocks = total_bytes / 65536u64
+
+    // 1. Sequential 64 KiB write + final flush
+    let t0 = monotonic_ns()
+    for i in 0u64..blocks {
+        store.write_range(vol, i * 65536u64, blk64.view_of(), false)?
+    }
+    store.flush()?
+    let seq_w_ms = std.num.max((monotonic_ns() - t0) / 1000000u64, 1u64)
+    let seq_w_mbs = (size_mb * 1000u64) / seq_w_ms
+
+    // 2. Sequential 64 KiB verified read
+    let rbuf: Vec<u8> = Vec.with_capacity<u8>(65536u64)
+    for _ in 0u64..65536u64 {
+        rbuf.push(0u8)
+    }
+    let t1 = monotonic_ns()
+    for i in 0u64..blocks {
+        store.read_range(vol, i * 65536u64, mut rbuf.view_of_mut())?
+    }
+    let seq_r_ms = std.num.max((monotonic_ns() - t1) / 1000000u64, 1u64)
+    let seq_r_mbs = (size_mb * 1000u64) / seq_r_ms
+
+    // 3. Random 4 KiB read benchmark (1000 ops)
+    let r4k: Vec<u8> = Vec.with_capacity<u8>(4096u64)
+    for _ in 0u64..4096u64 {
+        r4k.push(0u8)
+    }
+    let t2 = monotonic_ns()
+    let ops: u64 = 1000u64
+    let pos_idx: u64 = 0u64
+    for _ in 0u64..ops {
+        pos_idx = (pos_idx * 1103515245u64 + 12345u64) % (total_bytes / 4096u64)
+        store.read_range(vol, pos_idx * 4096u64, mut r4k.view_of_mut())?
+    }
+    let rnd_r_us = std.num.max((monotonic_ns() - t2) / 1000u64, 1u64)
+    let rnd_r_iops = (ops * 1000000u64) / rnd_r_us
+
+    // 4. Sync FUA 4 KiB write benchmark (100 ops)
+    let w4k: Vec<u8> = Vec.with_capacity<u8>(4096u64)
+    for i in 0u64..4096u64 {
+        w4k.push((i & 255u64).to_u8())
+    }
+    let t3 = monotonic_ns()
+    let fua_ops: u64 = 100u64
+    for i in 0u64..fua_ops {
+        store.write_range(vol, (i * 4096u64) % total_bytes, w4k.view_of(), true)?
+    }
+    let fua_ms = std.num.max((monotonic_ns() - t3) / 1000000u64, 1u64)
+    let fua_iops = (fua_ops * 1000u64) / fua_ms
+
+    let st = store.stats()
+    let ratio_x10 = if st.physical_bytes > 0u64 { (st.logical_bytes * 10u64) / st.physical_bytes } else { 10u64 }
+    print_out("ichor-engine bench (${size_mb} MiB compressible dataset):\n")
+    print_out("  seq 64K write+flush : ${seq_w_mbs} MiB/s (${seq_w_ms} ms)\n")
+    print_out("  seq 64K read+verify : ${seq_r_mbs} MiB/s (${seq_r_ms} ms)\n")
+    print_out("  rand 4K read        : ${rnd_r_iops} IOPS (${rnd_r_us} us for ${ops} ops)\n")
+    print_out("  sync FUA 4K write   : ${fua_iops} IOPS (${fua_ms} ms for ${fua_ops} ops)\n")
+    print_out("  compression         : logical=${st.logical_bytes} B physical=${st.physical_bytes} B (${ratio_x10 / 10u64}.${ratio_x10 % 10u64}x)\n")
+    print_out("  checksum errors     : ${st.checksum_errors}\n")
+    store.close()
+}
+
+pub fn main() {
+    provide { std.sys.Host, IchorSys } {
+        let args = std.os.args()
+        if args.len() == 0u64 || args[0u64] == "--help" || args[0u64] == "-h" {
+            print_out("usage: ichor-engine <daemon|bench|scrub|inspect|--version> [flags]\n")
+            return
+        }
+        if args[0u64] == "--version" || args[0u64] == "version" {
+            print_out("ichor-engine 0.1.0\n")
+            return
+        }
+        if args[0u64] == "daemon" {
+            let r = try run_daemon(args.view_of())
+            if r is .Err(err) {
+                std.sys.Stdio.eprintln("ichor-engine daemon error [${err.code}]: ${err.message}")
+            }
+            return
+        }
+        if args[0u64] == "bench" {
+            let r = try run_bench(args.view_of())
+            if r is .Err(err) {
+                std.sys.Stdio.eprintln("ichor-engine bench error [${err.code}]: ${err.message}")
+            }
+            return
+        }
+        if args[0u64] == "scrub" {
+            let pool_path = arg_value(args.view_of(), "--pool", "/var/lib/ichor/pool")
+            let r = try {
+                let s = PoolStore.open_dir(pool_path, DEFAULT_EXTENT_SIZE, DEFAULT_SEGMENT_SIZE)?
+                let rep = s.scrub_all()
+                print_out("scrub complete: extents=${rep.extents_checked} bytes=${rep.bytes_checked} errors=${rep.errors_found}\n")
+                s.close()
+            }
+            if r is .Err(err) {
+                std.sys.Stdio.eprintln("ichor-engine scrub error [${err.code}]: ${err.message}")
+            }
+            return
+        }
+        if args[0u64] == "inspect" {
+            let pool_path = arg_value(args.view_of(), "--pool", "/var/lib/ichor/pool")
+            let r = try {
+                let d = EngineDaemon.open("inspect", pool_path, "auto", DEFAULT_EXTENT_SIZE, DEFAULT_SEGMENT_SIZE)?
+                print_out(d.handle_ipc_request("{\"op\":\"pool_info\"}"))
+                d.store.close()
+            }
+            if r is .Err(err) {
+                std.sys.Stdio.eprintln("ichor-engine inspect error [${err.code}]: ${err.message}")
+            }
+            return
+        }
+        std.sys.Stdio.eprintln("unknown subcommand: ${args[0u64]}")
+    }
+}

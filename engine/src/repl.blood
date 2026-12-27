@@ -1,0 +1,564 @@
+/// Persistent TCP replication protocol supporting:
+/// - local: zero network overhead
+/// - async: batched compressed extent shipping with low RPO and zero-data-loss drain
+/// - sync: quorum write + strict flush ack with monotonic epoch fencing
+/// - remote attach: transparent block forwarding + background local hydration
+namespace ichor_engine
+
+pub const REPL_MAGIC: u32 = 0x49435250u32
+pub const REPL_HDR_LEN: u64 = 28u64
+
+pub const REPL_OP_PUT_EXTENT: u16 = 1u16
+pub const REPL_OP_DISCARD: u16 = 2u16
+pub const REPL_OP_FLUSH: u16 = 3u16
+pub const REPL_OP_READ_RANGE: u16 = 4u16
+pub const REPL_OP_WRITE_RANGE: u16 = 5u16
+pub const REPL_OP_ENSURE_VOL: u16 = 6u16
+pub const REPL_OP_RESIZE_VOL: u16 = 7u16
+pub const REPL_OP_PING: u16 = 8u16
+pub const REPL_OP_SYNC_BATCH: u16 = 9u16
+pub const REPL_OP_LIST_LBAS: u16 = 10u16
+
+pub const REPL_FLAG_FUA: u16 = 1u16
+pub const REPL_STATUS_OK: u16 = 0u16
+pub const REPL_STATUS_ERR: u16 = 1u16
+pub const REPL_STATUS_FENCED: u16 = 2u16
+
+pub struct PeerEndpoint {
+    pub host: str
+    pub port: u16
+}
+
+pub struct AsyncPendingExtent {
+    pub vol_id: str
+    pub lba: u64
+    pub epoch: u64
+    pub enqueued_ns: u64
+    pub is_discard: bool
+}
+
+pub struct ReplMetrics {
+    pub bytes_sent: u64
+    pub bytes_recv: u64
+    pub extents_replicated: u64
+    pub batches_sent: u64
+    pub sync_writes: u64
+    pub errors: u64
+    pub fenced_rejections: u64
+    pub lag_extents: u64
+    pub lag_ms: u64
+}
+
+pub fn ReplMetrics.new() -> ReplMetrics {
+    ReplMetrics {
+        bytes_sent: 0u64,
+        bytes_recv: 0u64,
+        extents_replicated: 0u64,
+        batches_sent: 0u64,
+        sync_writes: 0u64,
+        errors: 0u64,
+        fenced_rejections: 0u64,
+        lag_extents: 0u64,
+        lag_ms: 0u64,
+    }
+}
+
+pub struct ReplFrame {
+    pub op: u16
+    pub flags: u16
+    pub req_id: u64
+    pub epoch: u64
+    pub body: Vec<u8>
+}
+
+/// Writes a checksummed replication frame over a TCP fd.
+pub fn write_repl_frame(fd: RawFd, op: u16, flags: u16, req_id: u64, epoch: u64, body: [u8]) needs { IchorSys } fails { EngineError } {
+    let b = std.bytes.Bytes.with_capacity(REPL_HDR_LEN + body.len() + 4u64)
+    b.push_u32_le(REPL_MAGIC)
+    b.push_u16_le(op)
+    b.push_u16_le(flags)
+    b.push_u64_le(req_id)
+    b.push_u64_le(epoch)
+    b.push_u32_le(body.len().to_u32())
+    b.push_bytes(body)
+    let crc = frame_crc32c(b.view_of())
+    b.push_u32_le(crc)
+    stream_write_all(fd, b.view_of())?
+}
+
+/// Reads and CRC32C-verifies one replication frame. Returns None on clean EOF.
+pub fn read_repl_frame(fd: RawFd) -> Option<ReplFrame> needs { IchorSys } fails { EngineError } {
+    let hdr: Vec<u8> = Vec.with_capacity<u8>(REPL_HDR_LEN)
+    for _ in 0u64..REPL_HDR_LEN {
+        hdr.push(0u8)
+    }
+    let got = stream_read_exact(fd, mut hdr.view_of_mut())?
+    if got == 0u64 {
+        return .None
+    }
+    if got < REPL_HDR_LEN {
+        fail EngineError { code: "net", message: "truncated replication header" }
+    }
+    let r = std.bytes.Reader.new(hdr.view_of())
+    let magic = r.u32_le() ?? 0u32
+    if magic != REPL_MAGIC {
+        fail EngineError { code: "net", message: "bad replication magic" }
+    }
+    let op = r.u16_le() ?? 0u16
+    let flags = r.u16_le() ?? 0u16
+    let req_id = r.u64_le() ?? 0u64
+    let epoch = r.u64_le() ?? 0u64
+    let blen = (r.u32_le() ?? 0u32).to_u64()
+    if blen > 33554432u64 {
+        fail EngineError { code: "net", message: "replication frame too large (${blen} bytes)" }
+    }
+    let body: Vec<u8> = Vec.with_capacity<u8>(blen)
+    for _ in 0u64..blen {
+        body.push(0u8)
+    }
+    if blen > 0u64 {
+        let bgot = stream_read_exact(fd, mut body.view_of_mut())?
+        if bgot < blen {
+            fail EngineError { code: "net", message: "truncated replication body" }
+        }
+    }
+    let crc_buf: [u8; 4] = [0; 4]
+    let cgot = stream_read_exact(fd, mut crc_buf)?
+    if cgot < 4u64 {
+        fail EngineError { code: "net", message: "truncated replication crc" }
+    }
+    let cr = std.bytes.Reader.new(crc_buf)
+    let got_crc = cr.u32_le() ?? 0u32
+    let c1 = frame_crc32c(hdr.view_of())
+    let want_crc = frame_crc32c_from(c1, body.view_of())
+    if got_crc != want_crc {
+        fail EngineError { code: "corrupt", message: "replication wire crc32c mismatch" }
+    }
+    .Some(ReplFrame {
+        op: op,
+        flags: flags,
+        req_id: req_id,
+        epoch: epoch,
+        body: move body,
+    })
+}
+
+/// Persistent TCP client connection to a single peer node.
+pub struct ReplClient {
+    pub host: str
+    pub port: u16
+    pub fd: RawFd
+    pub next_req_id: u64
+}
+
+pub fn ReplClient.connect(host: str, port: u16, timeout_ms: i32) -> ReplClient needs { IchorSys } fails { EngineError } {
+    let fd = tcp_connect(host, port, timeout_ms)?
+    ReplClient {
+        host: host.clone(),
+        port: port,
+        fd: fd,
+        next_req_id: 1u64,
+    }
+}
+
+pub fn ReplClient.close(c: ReplClient) needs { IchorSys } {
+    fd_close(c.fd)
+}
+
+priv fn ReplClient.rpc(
+    mut c: ReplClient,
+    op: u16,
+    flags: u16,
+    epoch: u64,
+    body: [u8],
+) -> ReplFrame needs { IchorSys } fails { EngineError } {
+    let rid = c.next_req_id
+    c.next_req_id = rid + 1u64
+    write_repl_frame(c.fd, op, flags, rid, epoch, body)?
+    let resp = match read_repl_frame(c.fd)? {
+        .Some(f) => f,
+        .None => fail EngineError { code: "net", message: "peer closed connection" },
+    }
+    if resp.flags == REPL_STATUS_FENCED {
+        let msg = std.text.from_utf8_slice(resp.body.view_of()) catch { _ => "epoch fenced" }
+        fail EngineError { code: "fenced", message: msg }
+    }
+    if resp.flags != REPL_STATUS_OK {
+        let msg = std.text.from_utf8_slice(resp.body.view_of()) catch { _ => "replication rpc error" }
+        fail EngineError { code: "repl", message: msg }
+    }
+    resp
+}
+
+pub fn ReplClient.ensure_volume(
+    mut c: ReplClient,
+    vol_id: str,
+    size_bytes: u64,
+    epoch: u64,
+    compression: bool,
+) needs { IchorSys } fails { EngineError } {
+    let b = std.bytes.Bytes.new()
+    push_len_str(mut b, vol_id)
+    b.push_u64_le(size_bytes)
+    b.push_byte(if compression { 1u8 } else { 0u8 })
+    let _ = c.rpc(REPL_OP_ENSURE_VOL, 0u16, epoch, b.view_of())?
+}
+
+pub fn ReplClient.put_extent(
+    mut c: ReplClient,
+    vol_id: str,
+    lba: u64,
+    epoch: u64,
+    codec: u8,
+    plain_len: u32,
+    data_hash: u64,
+    payload: [u8],
+    fua: bool,
+) needs { IchorSys } fails { EngineError } {
+    let b = std.bytes.Bytes.with_capacity(64u64 + vol_id.len() + payload.len())
+    push_len_str(mut b, vol_id)
+    b.push_u64_le(lba)
+    b.push_byte(codec)
+    b.push_u32_le(plain_len)
+    b.push_u64_le(data_hash)
+    b.push_u32_le(payload.len().to_u32())
+    b.push_bytes(payload)
+    let fl = if fua { REPL_FLAG_FUA } else { 0u16 }
+    let _ = c.rpc(REPL_OP_PUT_EXTENT, fl, epoch, b.view_of())?
+}
+
+pub fn ReplClient.discard_lba(mut c: ReplClient, vol_id: str, lba: u64, epoch: u64) needs { IchorSys } fails { EngineError } {
+    let b = std.bytes.Bytes.new()
+    push_len_str(mut b, vol_id)
+    b.push_u64_le(lba)
+    let _ = c.rpc(REPL_OP_DISCARD, 0u16, epoch, b.view_of())?
+}
+
+pub fn ReplClient.flush_volume(mut c: ReplClient, vol_id: str, epoch: u64) needs { IchorSys } fails { EngineError } {
+    let b = std.bytes.Bytes.new()
+    push_len_str(mut b, vol_id)
+    let _ = c.rpc(REPL_OP_FLUSH, REPL_FLAG_FUA, epoch, b.view_of())?
+}
+
+pub fn ReplClient.remote_read(mut c: ReplClient, vol_id: str, offset: u64, len: u32) -> Vec<u8> needs { IchorSys } fails { EngineError } {
+    let b = std.bytes.Bytes.new()
+    push_len_str(mut b, vol_id)
+    b.push_u64_le(offset)
+    b.push_u32_le(len)
+    let resp = c.rpc(REPL_OP_READ_RANGE, 0u16, 0u64, b.view_of())?
+    resp.body
+}
+
+pub fn ReplClient.remote_write(mut c: ReplClient, vol_id: str, offset: u64, epoch: u64, data: [u8], fua: bool) needs { IchorSys } fails { EngineError } {
+    let b = std.bytes.Bytes.with_capacity(32u64 + vol_id.len() + data.len())
+    push_len_str(mut b, vol_id)
+    b.push_u64_le(offset)
+    b.push_u32_le(data.len().to_u32())
+    b.push_bytes(data)
+    let fl = if fua { REPL_FLAG_FUA } else { 0u16 }
+    let _ = c.rpc(REPL_OP_WRITE_RANGE, fl, epoch, b.view_of())?
+}
+
+pub fn ReplClient.list_lbas(mut c: ReplClient, vol_id: str) -> Vec<u64> needs { IchorSys } fails { EngineError } {
+    let b = std.bytes.Bytes.new()
+    push_len_str(mut b, vol_id)
+    let resp = c.rpc(REPL_OP_LIST_LBAS, 0u16, 0u64, b.view_of())?
+    let r = std.bytes.Reader.new(resp.body.view_of())
+    let count = (r.u32_le() ?? 0u32).to_u64()
+    let lbas: Vec<u64> = Vec.with_capacity<u64>(count)
+    for _ in 0u64..count {
+        lbas.push(r.u64_le() ?? 0u64)
+    }
+    lbas
+}
+
+/// Sends a batch of compressed extents from `store` in a single TCP RPC frame.
+pub fn ReplClient.send_batch(
+    mut c: ReplClient,
+    mut store: PoolStore,
+    items: [AsyncPendingExtent],
+    flush_after: bool,
+) -> (u64, u64) needs { IchorSys } fails { EngineError } {
+    let b = std.bytes.Bytes.with_capacity(4096u64)
+    // Placeholder for count (filled after filtering)
+    b.push_u32_le(0u32)
+    let sent_count: u32 = 0u32
+    let sent_bytes: u64 = 0u64
+
+    for item in items {
+        if item.is_discard {
+            b.push_byte(1u8)
+            push_len_str(mut b, item.vol_id)
+            b.push_u64_le(item.lba)
+            b.push_u64_le(item.epoch)
+            sent_count = sent_count + 1u32
+        } else {
+            let raw_opt = store.read_raw_extent(item.vol_id, item.lba)?
+            match raw_opt {
+                .Some(pair) => {
+                    let er = pair.0
+                    let pl = pair.1
+                    b.push_byte(0u8)
+                    push_len_str(mut b, item.vol_id)
+                    b.push_u64_le(item.lba)
+                    b.push_u64_le(item.epoch)
+                    b.push_byte(er.codec)
+                    b.push_u32_le(er.plain_len)
+                    b.push_u64_le(er.data_xxh64)
+                    b.push_u32_le(pl.len().to_u32())
+                    b.push_bytes(pl.view_of())
+                    sent_bytes = sent_bytes + pl.len()
+                    sent_count = sent_count + 1u32
+                }
+                .None => {
+                    b.push_byte(1u8)
+                    push_len_str(mut b, item.vol_id)
+                    b.push_u64_le(item.lba)
+                    b.push_u64_le(item.epoch)
+                    sent_count = sent_count + 1u32
+                }
+            }
+        }
+    }
+    b.put_u32_le(0u64, sent_count)
+    let fl = if flush_after { REPL_FLAG_FUA } else { 0u16 }
+    let _ = c.rpc(REPL_OP_SYNC_BATCH, fl, 0u64, b.view_of())?
+    (sent_count.to_u64(), sent_bytes)
+}
+
+/// Hydrates all allocated extents of a volume from a remote primary into `store`.
+pub fn hydrate_volume_from_peer(
+    mut store: PoolStore,
+    mut client: ReplClient,
+    vol_id: str,
+    size_bytes: u64,
+    compression: bool,
+) -> u64 needs { IchorSys } fails { EngineError } {
+    if !store.volumes.contains(vol_id) {
+        store.create_volume(vol_id, size_bytes, REPL_ASYNC, compression)?
+    }
+    let lbas = client.list_lbas(vol_id)?
+    let esz = store.extent_size
+    let hydrated: u64 = 0u64
+    for lba in lbas {
+        let off = lba * esz
+        let data = client.remote_read(vol_id, off, esz.to_u32())?
+        store.write_range(vol_id, off, data.view_of(), false)?
+        hydrated = hydrated + 1u64
+    }
+    store.flush()?
+    hydrated
+}
+
+/// Handles one incoming replication RPC frame against `store` and writes the response frame.
+pub fn handle_repl_frame(mut store: PoolStore, mut metrics: ReplMetrics, fd: RawFd, req: ReplFrame) needs { IchorSys } fails { EngineError } {
+    metrics.bytes_recv = metrics.bytes_recv + req.body.len()
+    let r = std.bytes.Reader.new(req.body.view_of())
+    let fua = (req.flags & REPL_FLAG_FUA) != 0u16
+
+    if req.op == REPL_OP_PING {
+        write_repl_frame(fd, req.op, REPL_STATUS_OK, req.req_id, req.epoch, "pong")?
+        return
+    }
+
+    if req.op == REPL_OP_ENSURE_VOL {
+        let res = try {
+            let vol_id = read_len_str(mut r)?
+            let sz = r.u64_le() ?? 0u64
+            let comp = (r.u8() ?? 1u8) != 0u8
+            if !store.volumes.contains(vol_id) {
+                store.create_volume(vol_id, sz, REPL_SYNC, comp)?
+            }
+            if req.epoch > 0u64 {
+                store.set_volume_epoch(vol_id, req.epoch)?
+            }
+        }
+        match res {
+            .Ok(_) => write_repl_frame(fd, req.op, REPL_STATUS_OK, req.req_id, req.epoch, [])?,
+            .Err(err) => {
+                let st = if err.code == "fenced" {
+                    metrics.fenced_rejections = metrics.fenced_rejections + 1u64
+                    REPL_STATUS_FENCED
+                } else {
+                    metrics.errors = metrics.errors + 1u64
+                    REPL_STATUS_ERR
+                }
+                write_repl_frame(fd, req.op, st, req.req_id, req.epoch, err.message)?
+            }
+        }
+        return
+    }
+
+    if req.op == REPL_OP_PUT_EXTENT {
+        let res = try {
+            let vol_id = read_len_str(mut r)?
+            let lba = r.u64_le() ?? 0u64
+            let codec = r.u8() ?? 0u8
+            let plain_len = r.u32_le() ?? 0u32
+            let data_hash = r.u64_le() ?? 0u64
+            let plen = (r.u32_le() ?? 0u32).to_u64()
+            let pl = match r.take(plen) {
+                .Some(s) => s,
+                .None => fail EngineError { code: "corrupt", message: "truncated put_extent payload" },
+            }
+            store.apply_replicated_extent(vol_id, lba, req.epoch, codec, plain_len, data_hash, pl, fua)?
+        }
+        match res {
+            .Ok(_) => {
+                metrics.extents_replicated = metrics.extents_replicated + 1u64
+                write_repl_frame(fd, req.op, REPL_STATUS_OK, req.req_id, req.epoch, [])?
+            }
+            .Err(err) => {
+                let st = if err.code == "fenced" {
+                    metrics.fenced_rejections = metrics.fenced_rejections + 1u64
+                    REPL_STATUS_FENCED
+                } else {
+                    metrics.errors = metrics.errors + 1u64
+                    REPL_STATUS_ERR
+                }
+                write_repl_frame(fd, req.op, st, req.req_id, req.epoch, err.message)?
+            }
+        }
+        return
+    }
+
+    if req.op == REPL_OP_DISCARD {
+        let res = try {
+            let vol_id = read_len_str(mut r)?
+            let lba = r.u64_le() ?? 0u64
+            let esz = store.extent_size
+            store.discard_range(vol_id, lba * esz, esz)?
+        }
+        match res {
+            .Ok(_) => write_repl_frame(fd, req.op, REPL_STATUS_OK, req.req_id, req.epoch, [])?,
+            .Err(err) => {
+                metrics.errors = metrics.errors + 1u64
+                write_repl_frame(fd, req.op, REPL_STATUS_ERR, req.req_id, req.epoch, err.message)?
+            }
+        }
+        return
+    }
+
+    if req.op == REPL_OP_FLUSH {
+        let res = try store.flush()
+        match res {
+            .Ok(_) => write_repl_frame(fd, req.op, REPL_STATUS_OK, req.req_id, req.epoch, [])?,
+            .Err(err) => {
+                metrics.errors = metrics.errors + 1u64
+                write_repl_frame(fd, req.op, REPL_STATUS_ERR, req.req_id, req.epoch, err.message)?
+            }
+        }
+        return
+    }
+
+    if req.op == REPL_OP_READ_RANGE {
+        let res = try {
+            let vol_id = read_len_str(mut r)?
+            let off = r.u64_le() ?? 0u64
+            let len = (r.u32_le() ?? 0u32).to_u64()
+            let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+            for _ in 0u64..len {
+                buf.push(0u8)
+            }
+            store.read_range(vol_id, off, mut buf.view_of_mut())?
+            buf
+        }
+        match res {
+            .Ok(buf) => write_repl_frame(fd, req.op, REPL_STATUS_OK, req.req_id, req.epoch, buf.view_of())?,
+            .Err(err) => {
+                metrics.errors = metrics.errors + 1u64
+                write_repl_frame(fd, req.op, REPL_STATUS_ERR, req.req_id, req.epoch, err.message)?
+            }
+        }
+        return
+    }
+
+    if req.op == REPL_OP_WRITE_RANGE {
+        let res = try {
+            let vol_id = read_len_str(mut r)?
+            let off = r.u64_le() ?? 0u64
+            let len = (r.u32_le() ?? 0u32).to_u64()
+            let data = match r.take(len) {
+                .Some(s) => s,
+                .None => fail EngineError { code: "corrupt", message: "truncated write_range data" },
+            }
+            store.write_range(vol_id, off, data, fua)?
+        }
+        match res {
+            .Ok(_) => write_repl_frame(fd, req.op, REPL_STATUS_OK, req.req_id, req.epoch, [])?,
+            .Err(err) => {
+                metrics.errors = metrics.errors + 1u64
+                write_repl_frame(fd, req.op, REPL_STATUS_ERR, req.req_id, req.epoch, err.message)?
+            }
+        }
+        return
+    }
+
+    if req.op == REPL_OP_LIST_LBAS {
+        let res = try {
+            let vol_id = read_len_str(mut r)?
+            let b = std.bytes.Bytes.new()
+            match store.volumes.get_view(vol_id) {
+                .Some(v) => {
+                    b.push_u32_le(v.extents.len().to_u32())
+                    for lba in v.extents.keys_view() {
+                        b.push_u64_le(lba)
+                    }
+                }
+                .None => fail EngineError { code: "not_found", message: "volume ${vol_id} not found" },
+            }
+            b.into_vec()
+        }
+        match res {
+            .Ok(buf) => write_repl_frame(fd, req.op, REPL_STATUS_OK, req.req_id, req.epoch, buf.view_of())?,
+            .Err(err) => write_repl_frame(fd, req.op, REPL_STATUS_ERR, req.req_id, req.epoch, err.message)?,
+        }
+        return
+    }
+
+    if req.op == REPL_OP_SYNC_BATCH {
+        let res = try {
+            let count = (r.u32_le() ?? 0u32).to_u64()
+            for _ in 0u64..count {
+                let kind = r.u8() ?? 0u8
+                let vol_id = read_len_str(mut r)?
+                let lba = r.u64_le() ?? 0u64
+                let ep = r.u64_le() ?? 0u64
+                if kind == 1u8 {
+                    let esz = store.extent_size
+                    store.discard_range(vol_id, lba * esz, esz)?
+                } else {
+                    let codec = r.u8() ?? 0u8
+                    let plain_len = r.u32_le() ?? 0u32
+                    let data_hash = r.u64_le() ?? 0u64
+                    let plen = (r.u32_le() ?? 0u32).to_u64()
+                    let pl = match r.take(plen) {
+                        .Some(s) => s,
+                        .None => fail EngineError { code: "corrupt", message: "truncated batch extent payload" },
+                    }
+                    store.apply_replicated_extent(vol_id, lba, ep, codec, plain_len, data_hash, pl, false)?
+                }
+                metrics.extents_replicated = metrics.extents_replicated + 1u64
+            }
+            if fua {
+                store.flush()?
+            }
+        }
+        match res {
+            .Ok(_) => write_repl_frame(fd, req.op, REPL_STATUS_OK, req.req_id, req.epoch, [])?,
+            .Err(err) => {
+                let st = if err.code == "fenced" {
+                    metrics.fenced_rejections = metrics.fenced_rejections + 1u64
+                    REPL_STATUS_FENCED
+                } else {
+                    metrics.errors = metrics.errors + 1u64
+                    REPL_STATUS_ERR
+                }
+                write_repl_frame(fd, req.op, st, req.req_id, req.epoch, err.message)?
+            }
+        }
+        return
+    }
+
+    write_repl_frame(fd, req.op, REPL_STATUS_ERR, req.req_id, req.epoch, "unknown repl op")?
+}

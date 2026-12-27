@@ -1,0 +1,195 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: ichornodes.ichor.janpuc.com
+spec:
+  group: ichor.janpuc.com
+  names:
+    kind: IchorNode
+    listKind: IchorNodeList
+    plural: ichornodes
+    singular: ichornode
+    shortNames:
+      - inode
+  scope: Cluster
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Pool
+          type: string
+          jsonPath: .spec.poolPath
+        - name: Mode
+          type: string
+          jsonPath: .spec.poolMode
+        - name: Ready
+          type: boolean
+          jsonPath: .status.ready
+        - name: Ublk
+          type: boolean
+          jsonPath: .status.ublkAvailable
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                nodeName:
+                  type: string
+                poolPath:
+                  type: string
+                poolMode:
+                  type: string
+                agentAddress:
+                  type: string
+                replAddress:
+                  type: string
+            status:
+              type: object
+              properties:
+                ready:
+                  type: boolean
+                ublkAvailable:
+                  type: boolean
+                capacityBytes:
+                  type: integer
+                message:
+                  type: string
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: ichorvolumes.ichor.janpuc.com
+spec:
+  group: ichor.janpuc.com
+  names:
+    kind: IchorVolume
+    listKind: IchorVolumeList
+    plural: ichorvolumes
+    singular: ichorvolume
+    shortNames:
+      - ivol
+  scope: Cluster
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Size
+          type: integer
+          jsonPath: .spec.sizeBytes
+        - name: Mode
+          type: string
+          jsonPath: .spec.replMode
+        - name: Primary
+          type: string
+          jsonPath: .spec.primaryNode
+        - name: Epoch
+          type: integer
+          jsonPath: .spec.epoch
+        - name: Phase
+          type: string
+          jsonPath: .status.phase
+        - name: Attached
+          type: string
+          jsonPath: .status.attachedNode
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                volumeId:
+                  type: string
+                sizeBytes:
+                  type: integer
+                replMode:
+                  type: string
+                replicas:
+                  type: integer
+                compression:
+                  type: boolean
+                primaryNode:
+                  type: string
+                replicaNodes:
+                  type: array
+                  items:
+                    type: string
+                epoch:
+                  type: integer
+            status:
+              type: object
+              properties:
+                phase:
+                  type: string
+                attachedNode:
+                  type: string
+                healthyReplicas:
+                  type: array
+                  items:
+                    type: string
+                message:
+                  type: string
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: ichorsnapshots.ichor.janpuc.com
+spec:
+  group: ichor.janpuc.com
+  names:
+    kind: IchorSnapshot
+    listKind: IchorSnapshotList
+    plural: ichorsnapshots
+    singular: ichorsnapshot
+    shortNames:
+      - isnap
+  scope: Cluster
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Source
+          type: string
+          jsonPath: .spec.sourceVolumeId
+        - name: Node
+          type: string
+          jsonPath: .spec.node
+        - name: Ready
+          type: boolean
+          jsonPath: .status.ready
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                snapshotId:
+                  type: string
+                sourceVolumeId:
+                  type: string
+                node:
+                  type: string
+                sizeBytes:
+                  type: integer
+            status:
+              type: object
+              properties:
+                ready:
+                  type: boolean
+                creationTime:
+                  type: integer
