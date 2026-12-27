@@ -132,18 +132,20 @@ jobs:
         run: |
           SHORT_SHA="${GITHUB_SHA::7}"
           if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/main" ]]; then
-            echo "push=true" >> "$GITHUB_OUTPUT"
-            echo "outputs=type=registry,compression=zstd,compression-level=19,force-compression=true" >> "$GITHUB_OUTPUT"
             {
+              echo "push=true"
+              echo "outputs=type=registry,compression=zstd,compression-level=19,force-compression=true"
               echo "tags<<EOF"
               echo "ghcr.io/${GITHUB_REPOSITORY_OWNER}/ichor:main"
               echo "ghcr.io/${GITHUB_REPOSITORY_OWNER}/ichor:sha-${SHORT_SHA}"
               echo "EOF"
             } >> "$GITHUB_OUTPUT"
           else
-            echo "push=false" >> "$GITHUB_OUTPUT"
-            echo "outputs=type=cacheonly" >> "$GITHUB_OUTPUT"
-            echo "tags=ghcr.io/${GITHUB_REPOSITORY_OWNER}/ichor:pr-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+            {
+              echo "push=false"
+              echo "outputs=type=cacheonly"
+              echo "tags=ghcr.io/${GITHUB_REPOSITORY_OWNER}/ichor:pr-${SHORT_SHA}"
+            } >> "$GITHUB_OUTPUT"
           fi
 
       - name: Build container image with Buildx GHA cache and zstd compression
