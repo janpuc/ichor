@@ -96,6 +96,7 @@ pub struct PoolStore {
     pub segments: Map<u64, SegmentInfo>
     pub volumes: Map<str, VolumeData>
     pub snapshots: Map<str, SnapshotData>
+    pub extent_cache: Map<u64, Vec<u8>>
     pub scratch: CodecScratch
     pub reads_total: u64
     pub writes_total: u64
@@ -246,6 +247,7 @@ pub fn PoolStore.open_dir(root: str, extent_size: u32, segment_size: u64) -> Poo
         segments: Map.new<u64, SegmentInfo>(),
         volumes: Map.new<str, VolumeData>(),
         snapshots: Map.new<str, SnapshotData>(),
+        extent_cache: Map.new<u64, Vec<u8>>(),
         scratch: CodecScratch.new(),
         reads_total: 0u64,
         writes_total: 0u64,
@@ -331,6 +333,7 @@ pub fn PoolStore.open_block(device_path: str, extent_size: u32, segment_size: u6
         segments: Map.new<u64, SegmentInfo>(),
         volumes: Map.new<str, VolumeData>(),
         snapshots: Map.new<str, SnapshotData>(),
+        extent_cache: Map.new<u64, Vec<u8>>(),
         scratch: CodecScratch.new(),
         reads_total: 0u64,
         writes_total: 0u64,
@@ -786,7 +789,30 @@ priv fn PoolStore.append_extent_frame(
 }
 
 /// Reads and verifies one logical extent, returning a freshly allocated extent-sized buffer.
+/// Uses a bounded 64-extent (4 MiB max) cache of already-verified extents to accelerate
+/// hot 4K random reads and sub-extent RMW writes.
 priv fn PoolStore.read_extent_verified(mut s: PoolStore, eref: ExtentRef) -> Vec<u8> needs { IchorSys } fails { EngineError } {
+    if eref.codec == CODEC_ZERO {
+        let zeros: Vec<u8> = Vec.with_capacity<u8>(s.extent_size)
+        for _ in 0u64..s.extent_size {
+            zeros.push(0u8)
+        }
+        return zeros
+    }
+    let cache_key = (eref.seg_id << 36u64) ^ eref.offset
+    if s.extent_cache.lookup(cache_key) is .Some(cached) {
+        return cached
+    }
+    let plain = s.read_extent_from_disk(eref)?
+    if s.extent_cache.len() >= 64u64 {
+        s.extent_cache = Map.new<u64, Vec<u8>>()
+    }
+    s.extent_cache.insert(cache_key, plain.clone())
+    plain
+}
+
+/// Reads and verifies one logical extent directly from storage without using cache (used by scrub).
+priv fn PoolStore.read_extent_from_disk(mut s: PoolStore, eref: ExtentRef) -> Vec<u8> needs { IchorSys } fails { EngineError } {
     if eref.codec == CODEC_ZERO {
         let zeros: Vec<u8> = Vec.with_capacity<u8>(s.extent_size)
         for _ in 0u64..s.extent_size {
@@ -846,8 +872,8 @@ priv fn PoolStore.read_extent_verified(mut s: PoolStore, eref: ExtentRef) -> Vec
 /// then fdatasync the WAL SECOND. Never returns until both are on stable media.
 pub fn PoolStore.flush(mut s: PoolStore) needs { IchorSys } fails { EngineError } {
     if s.pool_mode == POOL_MODE_BLOCK {
-        // Single block device fd carries both segments and WAL, enforce write ordering via two barriers
-        let any_dirty = false
+        // Single block device fd carries both segments and WAL
+        let any_dirty = s.wal.dirty
         let seg_ids: Vec<u64> = []
         for k in s.segments.keys_view() {
             seg_ids.push(k)
@@ -862,8 +888,9 @@ pub fn PoolStore.flush(mut s: PoolStore) needs { IchorSys } fails { EngineError 
         }
         if any_dirty {
             fd_fdatasync(s.block_fd)?
+            s.wal.dirty = false
+            s.wal.syncs = s.wal.syncs + 1u64
         }
-        s.wal.sync()?
     } else {
         let seg_ids: Vec<u64> = []
         for k in s.segments.keys_view() {
@@ -1561,7 +1588,7 @@ pub fn PoolStore.scrub_all(mut s: PoolStore) -> ScrubReport needs { IchorSys } {
         for er in refs {
             checked = checked + 1u64
             bytes = bytes + er.plain_len.to_u64()
-            let res = try s.read_extent_verified(er)
+            let res = try s.read_extent_from_disk(er)
             if res.is_err() {
                 errs = errs + 1u64
             }

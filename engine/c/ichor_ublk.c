@@ -678,20 +678,40 @@ int32_t ichor_ublk_commit(uint64_t handle, uint16_t tag, int32_t result) {
 }
 
 // Closes the ublk handle.
-// delete_dev == 1: stops and deletes /dev/ublkbN cleanly.
-// delete_dev == 0: closes /dev/ublkcN so kernel quiesces /dev/ublkbN for UBLK_F_USER_RECOVERY.
+// delete_dev == 1: closes io_ring + /dev/ublkcN first so kernel aborts pending
+// FETCH_REQ commands without deadlocking, then deletes /dev/ublkbN via DEL_DEV.
+// delete_dev == 0: closes /dev/ublkcN only so kernel quiesces /dev/ublkbN for UBLK_F_USER_RECOVERY.
 int32_t ichor_ublk_close(uint64_t handle, int32_t delete_dev) {
     struct ichor_ublk_dev *d = (struct ichor_ublk_dev *)(uintptr_t)handle;
     if (!d) return 0;
 
-    if (delete_dev) {
+    if (d->start_thread_active) {
+        pthread_join(d->start_thread, NULL);
+        d->start_thread_active = 0;
+    }
+
+    // Tear down data ring and char_fd BEFORE issuing DEL_DEV so single-threaded
+    // daemons never deadlock waiting on STOP_DEV to abort in-flight FETCH_REQs.
+    raw_ring_destroy(&d->io_ring);
+    if (d->io_descs) {
+        munmap(d->io_descs, d->io_descs_len);
+        d->io_descs = NULL;
+    }
+    if (d->char_fd >= 0) {
+        close(d->char_fd);
+        d->char_fd = -1;
+    }
+
+    if (delete_dev && d->ctrl_fd >= 0) {
         struct ublksrv_ctrl_cmd cmd;
         memset(&cmd, 0, sizeof(cmd));
         cmd.dev_id = d->dev_id;
         cmd.queue_id = (uint16_t)-1;
-        ublk_ctrl_cmd(d->ctrl_fd, UBLK_U_CMD_STOP_DEV, &cmd);
-        ublk_ctrl_cmd(d->ctrl_fd, UBLK_U_CMD_DEL_DEV, &cmd);
+        if (ublk_ctrl_cmd(d->ctrl_fd, UBLK_U_CMD_DEL_DEV, &cmd) < 0) {
+            ublk_ctrl_cmd(d->ctrl_fd, UBLK_U_CMD_DEL_DEV_ASYNC, &cmd);
+        }
     }
+
     ublk_free_dev(d);
     return 0;
 }
