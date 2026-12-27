@@ -109,6 +109,8 @@ pub fn EngineDaemon.open(
 }
 
 /// Checks persisted ublk bindings on startup and reconnects any quiesced devices.
+/// Waits briefly if a device is still transitioning from LIVE -> QUIESCED in the kernel
+/// ublk monitor workqueue right after a rapid container restart.
 pub fn EngineDaemon.recover_saved_ublk_devices(mut d: EngineDaemon) needs { IchorSys, std.sys.Fs } {
     if !ublk_available() {
         return
@@ -116,6 +118,12 @@ pub fn EngineDaemon.recover_saved_ublk_devices(mut d: EngineDaemon) needs { Icho
     let bindings = load_ublk_bindings(d.state_path)
     for b in bindings {
         let state = ublk_device_state(b.dev_id)
+        let waits: u64 = 0u64
+        while state == UBLK_STATE_LIVE && waits < 30u64 {
+            sleep_ms(100u64)
+            state = ublk_device_state(b.dev_id)
+            waits = waits + 1u64
+        }
         if state == UBLK_STATE_QUIESCED {
             let res = try UblkDevice.attach_or_recover(
                 b.vol_id,
@@ -292,31 +300,46 @@ pub fn EngineDaemon.write_volume(
                         let client = conn
                         let op_res = try {
                             d.ensure_peer_volume(mut client, vol_id, vol_size, epoch, comp)?
-                            let lba = first_lba
-                            while lba <= last_lba {
-                                let raw_opt = d.store.read_raw_extent(vol_id, lba)?
+                            if first_lba == last_lba {
+                                let raw_opt = d.store.read_raw_extent(vol_id, first_lba)?
                                 match raw_opt {
                                     .Some(pair) => {
                                         let er = pair.0
                                         let pl = pair.1
                                         client.put_extent(
                                             vol_id,
-                                            lba,
+                                            first_lba,
                                             epoch,
                                             er.codec,
                                             er.plain_len,
                                             er.data_xxh64,
                                             pl.view_of(),
-                                            fua && lba == last_lba,
+                                            fua,
                                         )?
                                         d.repl_metrics.bytes_sent = d.repl_metrics.bytes_sent + pl.len()
                                         d.repl_metrics.extents_replicated = d.repl_metrics.extents_replicated + 1u64
                                     }
                                     .None => {
-                                        client.discard_lba(vol_id, lba, epoch)?
+                                        client.discard_lba(vol_id, first_lba, epoch)?
                                     }
                                 }
-                                lba = lba + 1u64
+                            } else {
+                                // Ship multi-extent sync write in ONE single compressed TCP RTT
+                                let batch: Vec<AsyncPendingExtent> = []
+                                let lba = first_lba
+                                while lba <= last_lba {
+                                    batch.push(AsyncPendingExtent {
+                                        vol_id: vol_id.clone(),
+                                        lba: lba,
+                                        epoch: epoch,
+                                        enqueued_ns: t0,
+                                        is_discard: false,
+                                    })
+                                    lba = lba + 1u64
+                                }
+                                let pair = client.send_batch(mut d.store, batch.view_of(), fua)?
+                                d.repl_metrics.extents_replicated = d.repl_metrics.extents_replicated + pair.0
+                                d.repl_metrics.bytes_sent = d.repl_metrics.bytes_sent + pair.1
                             }
                         }
                         match op_res {

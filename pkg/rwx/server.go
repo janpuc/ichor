@@ -13,12 +13,22 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-git/go-billy/v5"
 	"github.com/go-git/go-billy/v5/osfs"
 	nfs "github.com/willscott/go-nfs"
 	nfshelper "github.com/willscott/go-nfs/helpers"
 
 	"github.com/janpuc/ichor/pkg/engineclient"
 )
+
+type unixAuthHandler struct {
+	nfs.Handler
+}
+
+func (u *unixAuthHandler) Mount(ctx context.Context, conn net.Conn, req nfs.MountRequest) (nfs.MountStatus, billy.Filesystem, []nfs.AuthFlavor) {
+	st, fs, _ := u.Handler.Mount(ctx, conn, req)
+	return st, fs, []nfs.AuthFlavor{nfs.AuthFlavorUnix, nfs.AuthFlavorNull}
+}
 
 type ServerConfig struct {
 	VolumeID   string
@@ -103,7 +113,8 @@ func RunShareServer(ctx context.Context, cfg ServerConfig) error {
 	}()
 
 	bfs := osfs.New(cfg.ExportDir)
-	handler := nfshelper.NewCachingHandler(nfshelper.NewNullAuthHandler(bfs), 4096)
+	base := &unixAuthHandler{Handler: nfshelper.NewNullAuthHandler(bfs)}
+	handler := nfshelper.NewCachingHandler(base, 4096)
 	log.Printf("ichor-share: serving NFSv3 for volume=%s dir=%s addr=%s", cfg.VolumeID, cfg.ExportDir, cfg.ListenAddr)
 	if err := nfs.Serve(lis, handler); err != nil && ctx.Err() == nil {
 		return err
