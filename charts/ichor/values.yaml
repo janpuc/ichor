@@ -147,7 +147,6 @@ storageClasses:
     - name: ichor-sync
       replication: sync
       replicas: "2"
-      quorumPolicy: auto-failover
       compression: "true"
       reclaimPolicy: Delete
       volumeBindingMode: WaitForFirstConsumer
