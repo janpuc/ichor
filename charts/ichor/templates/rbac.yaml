@@ -22,8 +22,11 @@ metadata:
     {{- include "ichor.labels" . | nindent 4 }}
 rules:
   - apiGroups: [""]
-    resources: ["persistentvolumes", "persistentvolumeclaims", "persistentvolumeclaims/status", "nodes", "events"]
+    resources: ["persistentvolumes", "persistentvolumeclaims", "persistentvolumeclaims/status", "nodes", "events", "pods"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["get", "list", "watch"]
   - apiGroups: ["storage.k8s.io"]
     resources: ["storageclasses", "csinodes", "volumeattachments", "volumeattachments/status", "csistoragecapacities"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
