@@ -294,12 +294,13 @@ static int ublk_setup_data_queue(struct ichor_ublk_dev *d) {
         return -1;
     }
     for (uint16_t t = 0; t < d->queue_depth; t++) {
-        void *p = NULL;
-        if (posix_memalign(&p, 4096, d->max_io_bytes) != 0) {
-            ublk_set_err("posix_memalign tag buf failed", ENOMEM);
+        // Demand-zero anonymous mmap keeps idle ublk device RSS near zero until touched.
+        void *p = mmap(NULL, d->max_io_bytes, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) {
+            ublk_set_err("mmap tag buf failed", errno);
             return -1;
         }
-        memset(p, 0, d->max_io_bytes);
         d->tag_bufs[t] = (uint8_t *)p;
     }
 
@@ -349,7 +350,9 @@ static void ublk_free_dev(struct ichor_ublk_dev *d) {
     raw_ring_destroy(&d->io_ring);
     if (d->tag_bufs) {
         for (uint16_t t = 0; t < d->queue_depth; t++) {
-            free(d->tag_bufs[t]);
+            if (d->tag_bufs[t]) {
+                munmap(d->tag_bufs[t], d->max_io_bytes);
+            }
         }
         free(d->tag_bufs);
     }
@@ -534,6 +537,25 @@ int32_t ichor_ublk_recover(
         return -1;
     }
 
+    // Preserve the existing kernel device's queue_depth and max_io_buf_bytes
+    // across upgrades even when defaults change for newly created devices.
+    struct ublksrv_ctrl_dev_info existing_info;
+    memset(&existing_info, 0, sizeof(existing_info));
+    struct ublksrv_ctrl_cmd info_cmd;
+    memset(&info_cmd, 0, sizeof(info_cmd));
+    info_cmd.dev_id = dev_id;
+    info_cmd.queue_id = (uint16_t)-1;
+    info_cmd.addr = (uint64_t)(uintptr_t)&existing_info;
+    info_cmd.len = sizeof(existing_info);
+    if (ublk_ctrl_cmd(d->ctrl_fd, UBLK_U_CMD_GET_DEV_INFO, &info_cmd) == 0) {
+        if (existing_info.queue_depth > 0 && existing_info.queue_depth <= 256) {
+            d->queue_depth = existing_info.queue_depth;
+        }
+        if (existing_info.max_io_buf_bytes >= 65536) {
+            d->max_io_bytes = existing_info.max_io_buf_bytes;
+        }
+    }
+
     struct ublksrv_ctrl_cmd cmd;
     memset(&cmd, 0, sizeof(cmd));
     cmd.dev_id = dev_id;
@@ -702,21 +724,21 @@ int32_t ichor_ublk_commit(uint64_t handle, uint16_t tag, int32_t result) {
     return ichor_ublk_submit_commits(handle, 1);
 }
 
+#ifndef ICHOR_UBLK_U_CMD_DEL_DEV_ASYNC
+#define ICHOR_UBLK_U_CMD_DEL_DEV_ASYNC _IOWR('u', 0x14, struct ublksrv_ctrl_cmd)
+#endif
+
 // Closes the ublk handle.
 // delete_dev == 1: closes io_ring + /dev/ublkcN first so kernel aborts pending
-// FETCH_REQ commands without deadlocking, then deletes /dev/ublkbN via DEL_DEV.
+// FETCH_REQ commands without deadlocking, then deletes /dev/ublkbN asynchronously
+// via UBLK_U_CMD_DEL_DEV_ASYNC so the single-threaded event loop never blocks.
 // delete_dev == 0: closes /dev/ublkcN only so kernel quiesces /dev/ublkbN for UBLK_F_USER_RECOVERY.
 int32_t ichor_ublk_close(uint64_t handle, int32_t delete_dev) {
     struct ichor_ublk_dev *d = (struct ichor_ublk_dev *)(uintptr_t)handle;
     if (!d) return 0;
 
-    if (d->start_thread_active) {
-        pthread_join(d->start_thread, NULL);
-        d->start_thread_active = 0;
-    }
-
-    // Tear down data ring and char_fd BEFORE issuing DEL_DEV so single-threaded
-    // daemons never deadlock waiting on STOP_DEV to abort in-flight FETCH_REQs.
+    // Tear down data ring and char_fd FIRST so any in-flight FETCH_REQ or
+    // START_DEV/END_USER_RECOVERY thread unblocks immediately.
     raw_ring_destroy(&d->io_ring);
     if (d->io_descs) {
         munmap(d->io_descs, d->io_descs_len);
@@ -727,15 +749,18 @@ int32_t ichor_ublk_close(uint64_t handle, int32_t delete_dev) {
         d->char_fd = -1;
     }
 
+    if (d->start_thread_active) {
+        pthread_join(d->start_thread, NULL);
+        d->start_thread_active = 0;
+    }
+
     if (delete_dev && d->ctrl_fd >= 0) {
         struct ublksrv_ctrl_cmd cmd;
         memset(&cmd, 0, sizeof(cmd));
         cmd.dev_id = d->dev_id;
         cmd.queue_id = (uint16_t)-1;
-        if (ublk_ctrl_cmd(d->ctrl_fd, UBLK_U_CMD_DEL_DEV, &cmd) < 0) {
-#ifdef UBLK_U_CMD_DEL_DEV_ASYNC
-            ublk_ctrl_cmd(d->ctrl_fd, UBLK_U_CMD_DEL_DEV_ASYNC, &cmd);
-#endif
+        if (ublk_ctrl_cmd(d->ctrl_fd, ICHOR_UBLK_U_CMD_DEL_DEV_ASYNC, &cmd) < 0) {
+            ublk_ctrl_cmd(d->ctrl_fd, UBLK_U_CMD_DEL_DEV, &cmd);
         }
     }
 

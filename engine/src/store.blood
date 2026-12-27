@@ -84,6 +84,8 @@ pub struct GcReport {
     pub bytes_reclaimed: u64
 }
 
+pub const EXTENT_CACHE_MAX_BYTES: u64 = 16777216u64
+pub const DIRTY_CACHE_MAX_BYTES: u64 = 8388608u64
 pub const EXTENT_CACHE_MAX: u64 = 1024u64
 pub const DIRTY_CACHE_MAX: u64 = 512u64
 
@@ -1067,20 +1069,32 @@ priv fn PoolStore.append_extent_frame(
     s.append_extent_frame_flags(vol_hash, lba, codec, 0u8, plain_len, data_hash, payload)?
 }
 
+priv fn PoolStore.extent_cache_cap(s: PoolStore) -> u64 {
+    let by_bytes = EXTENT_CACHE_MAX_BYTES / s.extent_size
+    if by_bytes < 64u64 { 64u64 } else if by_bytes > EXTENT_CACHE_MAX { EXTENT_CACHE_MAX } else { by_bytes }
+}
+
+priv fn PoolStore.dirty_cache_cap(s: PoolStore) -> u64 {
+    let by_bytes = DIRTY_CACHE_MAX_BYTES / s.extent_size
+    if by_bytes < 32u64 { 32u64 } else if by_bytes > DIRTY_CACHE_MAX { DIRTY_CACHE_MAX } else { by_bytes }
+}
+
 priv fn PoolStore.cache_insert(mut s: PoolStore, cache_key: u64, move plain: Vec<u8>) {
+    let cap = s.extent_cache_cap()
     if s.extent_cache.contains(cache_key) {
         s.extent_cache.insert(cache_key, move plain)
         return
     }
-    if s.cache_ring.len() < EXTENT_CACHE_MAX {
+    if s.cache_ring.len() < cap {
         s.cache_ring.push(cache_key)
         s.extent_cache.insert(cache_key, move plain)
         return
     }
-    let old_key = s.cache_ring[s.cache_ring_pos]
+    let idx = s.cache_ring_pos % cap
+    let old_key = s.cache_ring[idx]
     let _ = s.extent_cache.remove(old_key)
-    s.cache_ring[s.cache_ring_pos] = cache_key
-    s.cache_ring_pos = (s.cache_ring_pos + 1u64) % EXTENT_CACHE_MAX
+    s.cache_ring[idx] = cache_key
+    s.cache_ring_pos = (idx + 1u64) % cap
     s.extent_cache.insert(cache_key, move plain)
 }
 
@@ -1511,7 +1525,7 @@ pub fn PoolStore.write_range(
     if fua {
         s.flush_volume_dirty(vol_id)?
         s.flush()?
-    } else if vol_repl == REPL_SYNC || s.dirty_count >= DIRTY_CACHE_MAX {
+    } else if vol_repl == REPL_SYNC || s.dirty_count >= s.dirty_cache_cap() {
         s.flush_volume_dirty(vol_id)?
     }
 }

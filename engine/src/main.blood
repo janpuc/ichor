@@ -65,7 +65,7 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio } fa
     let last_dirty_ns = monotonic_ns()
     let last_rebuild_ns = monotonic_ns()
     let repl_clients: Vec<RawFd> = []
-    let io_buf = make_zero_vec(DEFAULT_UBLK_MAX_IO_BYTES.to_u64())
+    let io_buf = make_zero_vec(262144u64)
 
     while !stop_requested() {
         // Unified single-syscall poll across IPC, repl listener, metrics listener,

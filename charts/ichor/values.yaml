@@ -94,7 +94,7 @@ node:
       cpu: 10m
       memory: 16Mi
     limits:
-      memory: 128Mi
+      memory: 256Mi
   csiResources:
     requests:
       cpu: 5m
