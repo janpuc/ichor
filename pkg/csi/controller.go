@@ -129,6 +129,9 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csipb.CreateVolumeReques
 	}
 
 	_ = d.RefreshPeersFromCRDs(ctx)
+	if req.GetVolumeContentSource() != nil {
+		_ = d.HydrateFromCRDs(ctx)
+	}
 
 	sizeBytes := DefaultVolumeSize
 	if cr := req.GetCapacityRange(); cr != nil {
@@ -397,6 +400,14 @@ func (d *Driver) ControllerPublishVolume(ctx context.Context, req *csipb.Control
 		return nil, err
 	}
 
+	_ = d.RefreshPeersFromCRDs(ctx)
+	d.mu.RLock()
+	_, found := d.volumes[volID]
+	d.mu.RUnlock()
+	if !found {
+		_ = d.HydrateFromCRDs(ctx)
+	}
+
 	d.mu.Lock()
 	rec, ok := d.volumes[volID]
 	if !ok {
@@ -606,6 +617,14 @@ func (d *Driver) CreateSnapshot(ctx context.Context, req *csipb.CreateSnapshotRe
 		return nil, status.Error(codes.InvalidArgument, "snapshot name and source_volume_id are required")
 	}
 
+	d.mu.RLock()
+	_, foundVol := d.volumes[srcVolID]
+	d.mu.RUnlock()
+	if !foundVol {
+		_ = d.RefreshPeersFromCRDs(ctx)
+		_ = d.HydrateFromCRDs(ctx)
+	}
+
 	d.mu.Lock()
 	if existingID, ok := d.snapByName[name]; ok {
 		es := d.snapshots[existingID]
@@ -765,6 +784,14 @@ func (d *Driver) ControllerExpandVolume(ctx context.Context, req *csipb.Controll
 	const align = 65536
 	if rem := reqBytes % align; rem != 0 {
 		reqBytes += align - rem
+	}
+
+	d.mu.RLock()
+	_, foundExp := d.volumes[volID]
+	d.mu.RUnlock()
+	if !foundExp {
+		_ = d.RefreshPeersFromCRDs(ctx)
+		_ = d.HydrateFromCRDs(ctx)
 	}
 
 	d.mu.Lock()

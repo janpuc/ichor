@@ -57,11 +57,15 @@ func main() {
 	}
 	crdStore := v1alpha1.NewStore(dyn, *namespace)
 
+	engSock := *engineSock
+	if *mode == "controller" {
+		engSock = ""
+	}
 	drv := csi.NewDriver(csi.Config{
 		Endpoint:      *endpoint,
 		NodeID:        *nodeID,
 		Mode:          *mode,
-		EngineSock:    *engineSock,
+		EngineSock:    engSock,
 		SimulateMount: *simMount,
 		CRDStore:      crdStore,
 	})
@@ -116,6 +120,7 @@ func main() {
 
 	if *mode == "controller" {
 		_ = drv.RefreshPeersFromCRDs(ctx)
+		_ = drv.HydrateFromCRDs(ctx)
 	}
 
 	log.Printf("ichor-csi: starting mode=%s node=%s endpoint=%s", *mode, *nodeID, *endpoint)

@@ -285,6 +285,64 @@ func (s *Store) ListNodes(ctx context.Context) ([]IchorNodeSpec, error) {
 	return out, nil
 }
 
+type VolumeEntry struct {
+	Spec   IchorVolumeSpec
+	Status IchorVolumeStatus
+}
+
+func (s *Store) ListVolumes(ctx context.Context) ([]VolumeEntry, error) {
+	if s.dyn == nil {
+		return nil, nil
+	}
+	list, err := s.dyn.Resource(IchorVolumeGVR).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]VolumeEntry, 0, len(list.Items))
+	for _, item := range list.Items {
+		var ve VolumeEntry
+		if raw, err := json.Marshal(item.Object["spec"]); err == nil {
+			_ = json.Unmarshal(raw, &ve.Spec)
+		}
+		if raw, err := json.Marshal(item.Object["status"]); err == nil {
+			_ = json.Unmarshal(raw, &ve.Status)
+		}
+		if ve.Spec.VolumeID != "" {
+			out = append(out, ve)
+		}
+	}
+	return out, nil
+}
+
+type SnapshotEntry struct {
+	Spec   IchorSnapshotSpec
+	Status IchorSnapshotStatus
+}
+
+func (s *Store) ListSnapshots(ctx context.Context) ([]SnapshotEntry, error) {
+	if s.dyn == nil {
+		return nil, nil
+	}
+	list, err := s.dyn.Resource(IchorSnapshotGVR).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]SnapshotEntry, 0, len(list.Items))
+	for _, item := range list.Items {
+		var se SnapshotEntry
+		if raw, err := json.Marshal(item.Object["spec"]); err == nil {
+			_ = json.Unmarshal(raw, &se.Spec)
+		}
+		if raw, err := json.Marshal(item.Object["status"]); err == nil {
+			_ = json.Unmarshal(raw, &se.Status)
+		}
+		if se.Spec.SnapshotID != "" {
+			out = append(out, se)
+		}
+	}
+	return out, nil
+}
+
 func toMap(v any) map[string]any {
 	raw, _ := json.Marshal(v)
 	var m map[string]any

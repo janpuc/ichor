@@ -381,7 +381,7 @@ pub fn EngineDaemon.flush_async_queue(mut d: EngineDaemon, force_flush_barrier: 
     total_sent
 }
 
-/// Polls all attached ublk devices for one pass and services any pending I/O requests.
+/// Polls all attached ublk devices and drains up to 32 ready I/O requests per device.
 pub fn EngineDaemon.poll_ublk_once(mut d: EngineDaemon, timeout_ms: i32) -> u64 needs { IchorSys } {
     let handled: u64 = 0u64
     let keys: Vec<str> = []
@@ -393,19 +393,24 @@ pub fn EngineDaemon.poll_ublk_once(mut d: EngineDaemon, timeout_ms: i32) -> u64 
             .Some(dev) => (dev.handle, dev.remote_host.clone(), dev.remote_port),
             .None => continue,
         }
-        let tag: u16 = 0u16
-        let op: u32 = 0u32
-        let flags: u32 = 0u32
-        let off: u64 = 0u64
-        let len: u32 = 0u32
-        let rc = ublk_poll_raw(handle, timeout_ms, mut tag, mut op, mut flags, mut off, mut len)
-        if rc != 1 {
-            continue
+        let burst: u64 = 0u64
+        while burst < 32u64 {
+            let tmo = if burst == 0u64 { timeout_ms } else { 0 }
+            let tag: u16 = 0u16
+            let op: u32 = 0u32
+            let flags: u32 = 0u32
+            let off: u64 = 0u64
+            let len: u32 = 0u32
+            let rc = ublk_poll_raw(handle, tmo, mut tag, mut op, mut flags, mut off, mut len)
+            if rc != 1 {
+                break
+            }
+            let req = UblkRequest { tag: tag, op: op, flags: flags, offset: off, len: len }
+            let res_code: i32 = d.service_ublk_io(vid, handle, remote_host, remote_port, req)
+            let _ = try ublk_commit_raw(handle, tag, res_code)
+            handled = handled + 1u64
+            burst = burst + 1u64
         }
-        let req = UblkRequest { tag: tag, op: op, flags: flags, offset: off, len: len }
-        let res_code: i32 = d.service_ublk_io(vid, handle, remote_host, remote_port, req)
-        let _ = try ublk_commit_raw(handle, tag, res_code)
-        handled = handled + 1u64
     }
     handled
 }

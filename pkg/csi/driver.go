@@ -176,6 +176,56 @@ func (d *Driver) RefreshPeersFromCRDs(ctx context.Context) error {
 	return nil
 }
 
+// HydrateFromCRDs restores volume and snapshot metadata across HA controller replicas.
+func (d *Driver) HydrateFromCRDs(ctx context.Context) error {
+	vols, err := d.crds.ListVolumes(ctx)
+	if err != nil {
+		return err
+	}
+	snaps, err := d.crds.ListSnapshots(ctx)
+	if err != nil {
+		return err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, ve := range vols {
+		if _, exists := d.volumes[ve.Spec.VolumeID]; exists {
+			continue
+		}
+		pub := make(map[string]bool)
+		if ve.Status.AttachedNode != "" {
+			pub[ve.Status.AttachedNode] = true
+		}
+		d.volumes[ve.Spec.VolumeID] = &volumeRecord{
+			ID:           ve.Spec.VolumeID,
+			Name:         ve.Spec.VolumeID,
+			SizeBytes:    int64(ve.Spec.SizeBytes),
+			ReplMode:     ve.Spec.ReplMode,
+			Replicas:     ve.Spec.Replicas,
+			Compression:  ve.Spec.Compression,
+			PrimaryNode:  ve.Spec.PrimaryNode,
+			ReplicaNodes: ve.Spec.ReplicaNodes,
+			Epoch:        ve.Spec.Epoch,
+			PublishedTo:  pub,
+		}
+	}
+	for _, se := range snaps {
+		if _, exists := d.snapshots[se.Spec.SnapshotID]; exists {
+			continue
+		}
+		d.snapshots[se.Spec.SnapshotID] = &snapshotRecord{
+			ID:           se.Spec.SnapshotID,
+			Name:         se.Spec.SnapshotID,
+			SourceVolID:  se.Spec.SourceVolumeID,
+			Node:         se.Spec.Node,
+			SizeBytes:    int64(se.Spec.SizeBytes),
+			CreationUnix: se.Status.CreationTime,
+		}
+	}
+	d.metrics.SetCounts(len(d.volumes), len(d.snapshots))
+	return nil
+}
+
 func splitHostPort(addr string, def uint16) (string, uint16) {
 	h, pstr, err := net.SplitHostPort(addr)
 	if err != nil {
