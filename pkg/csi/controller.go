@@ -521,11 +521,34 @@ func (d *Driver) ControllerPublishVolume(ctx context.Context, req *csipb.Control
 		}
 	}
 	// Enforce single-node attach exclusivity for RWO volumes (RWX permits multi-node attach)
-	if rec.AccessMode != "RWX" && len(rec.PublishedTo) > 0 && !rec.PublishedTo[nodeID] {
+	isRWX := rec.AccessMode == "RWX" || isRWXCaps([]*csipb.VolumeCapability{req.GetVolumeCapability()})
+	if isRWX {
+		rec.AccessMode = "RWX"
+	}
+	if !isRWX && len(rec.PublishedTo) > 0 && !rec.PublishedTo[nodeID] {
 		d.mu.Unlock()
 		return nil, status.Errorf(codes.FailedPrecondition, "volume %q already published to another node", volID)
 	}
 	rec.PublishedTo[nodeID] = true
+	shareSvc := rec.ShareService
+	poolName := rec.Pool
+	sizeBytes := rec.SizeBytes
+	primNode := rec.PrimaryNode
+	repNodes := append([]string(nil), rec.ReplicaNodes...)
+	d.mu.Unlock()
+
+	if isRWX && shareSvc == "" && d.shareManager != nil {
+		prefNodes := append([]string{primNode}, repNodes...)
+		ph, pp := primaryPeer.PoolReplEndpoint(poolName)
+		if svcIP, err := d.shareManager.EnsureShare(ctx, volID, poolName, sizeBytes, "ext4", prefNodes, ph, pp); err == nil {
+			shareSvc = svcIP
+			d.mu.Lock()
+			rec.ShareService = svcIP
+			d.mu.Unlock()
+		}
+	}
+
+	d.mu.Lock()
 	pubCtx := map[string]string{
 		"pool":        rec.Pool,
 		"sizeBytes":   strconv.FormatInt(rec.SizeBytes, 10),
@@ -533,9 +556,9 @@ func (d *Driver) ControllerPublishVolume(ctx context.Context, req *csipb.Control
 		"replMode":    rec.ReplMode,
 		"epoch":       strconv.FormatUint(rec.Epoch, 10),
 	}
-	if rec.AccessMode == "RWX" {
+	if isRWX {
 		pubCtx["rwx"] = "true"
-		pubCtx["nfsServer"] = rec.ShareService
+		pubCtx["nfsServer"] = shareSvc
 		pubCtx["nfsPort"] = "2049"
 	} else if !hasLocal {
 		ph, pp := primaryPeer.PoolReplEndpoint(rec.Pool)
@@ -555,7 +578,7 @@ func (d *Driver) ControllerPublishVolume(ctx context.Context, req *csipb.Control
 		Encrypted:    rec.Encrypted,
 		AccessMode:   rec.AccessMode,
 		QuorumPolicy: rec.QuorumPolicy,
-		ShareService: rec.ShareService,
+		ShareService: shareSvc,
 		PrimaryNode:  rec.PrimaryNode,
 		ReplicaNodes: rec.ReplicaNodes,
 		Epoch:        rec.Epoch,

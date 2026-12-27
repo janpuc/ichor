@@ -51,6 +51,19 @@ spec:
                   type: string
                 replAddress:
                   type: string
+                pools:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      name:
+                        type: string
+                      poolPath:
+                        type: string
+                      poolMode:
+                        type: string
+                      replAddress:
+                        type: string
             status:
               type: object
               properties:
@@ -111,6 +124,8 @@ spec:
               properties:
                 volumeId:
                   type: string
+                pool:
+                  type: string
                 sizeBytes:
                   type: integer
                 replMode:
@@ -119,6 +134,14 @@ spec:
                   type: integer
                 compression:
                   type: boolean
+                encrypted:
+                  type: boolean
+                accessMode:
+                  type: string
+                quorumPolicy:
+                  type: string
+                shareService:
+                  type: string
                 primaryNode:
                   type: string
                 replicaNodes:
@@ -138,6 +161,8 @@ spec:
                   type: array
                   items:
                     type: string
+                degraded:
+                  type: boolean
                 message:
                   type: string
 ---

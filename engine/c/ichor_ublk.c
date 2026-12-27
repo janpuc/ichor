@@ -567,7 +567,7 @@ int32_t ichor_ublk_ring_fd(uint64_t handle) {
 }
 
 #ifndef ICHOR_UBLK_U_CMD_UPDATE_SIZE
-#define ICHOR_UBLK_U_CMD_UPDATE_SIZE _IOWR('u', 0x14, struct ublksrv_ctrl_cmd)
+#define ICHOR_UBLK_U_CMD_UPDATE_SIZE _IOWR('u', 0x15, struct ublksrv_ctrl_cmd)
 #endif
 
 int32_t ichor_ublk_resize(uint64_t handle, uint64_t new_size_bytes) {
