@@ -45,57 +45,105 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio } fa
     print_out("ichor-engine daemon started: node=${node_name} pool=${pool_path} sock=${sock_path} repl=${rhost}:${bound_rport} metrics=${mhost}:${bound_mport} ublk=${ublk_available()} recovered=${daemon.ublk_recoveries}\n")
 
     let last_gc_ns = monotonic_ns()
+    let repl_clients: Vec<RawFd> = []
 
     while !stop_requested() {
-        // 1. Service ublk I/O requests with low latency
-        let polled = daemon.poll_ublk_once(2)
-
-        // 2. Accept control plane Unix IPC connections (non-blocking)
-        if unix_accept(ipc_fd, 0)? is .Some(cfd) {
-            serve_ipc_client(mut daemon, cfd)
+        // Unified single-syscall poll across IPC, repl listener, metrics listener,
+        // persistent inbound repl clients, and every attached ublk io_uring fd.
+        let poll_list: Vec<i32> = [ipc_fd.raw, repl_fd.raw, metrics_fd.raw]
+        let repl_start = poll_list.len()
+        for cfd in repl_clients {
+            poll_list.push(cfd.raw)
         }
-
-        // 3. Accept incoming peer replication TCP connections (non-blocking)
-        if tcp_accept(repl_fd, 0)? is .Some(rfd) {
-            let alive = true
-            while alive {
-                let fopt = read_repl_frame(rfd) catch { _ => .None }
-                match fopt {
-                    .Some(frame) => {
-                        let hr = try handle_repl_frame(mut daemon.store, mut daemon.repl_metrics, rfd, frame)
-                        if hr.is_err() {
-                            alive = false
-                        }
-                    }
-                    .None => {
-                        alive = false
-                    }
+        let ublk_start = poll_list.len()
+        let ublk_vids: Vec<str> = []
+        for vid in daemon.ublk_devices.keys_view() {
+            if daemon.ublk_devices.get_view(vid) is .Some(dev) {
+                let rfd = ublk_ring_fd(dev.handle)
+                if rfd >= 0 {
+                    poll_list.push(rfd)
+                    ublk_vids.push(vid.clone())
                 }
             }
-            fd_close(rfd)
         }
 
-        // 4. Accept Prometheus /metrics and /healthz HTTP requests
-        if tcp_accept(metrics_fd, 0)? is .Some(mfd) {
-            serve_http_metrics_conn(daemon, mfd)
+        let ready: Vec<u8> = Vec.with_capacity<u8>(poll_list.len())
+        for _ in 0u64..poll_list.len() {
+            ready.push(0u8)
+        }
+        let wait_ms: i32 = if !daemon.async_queue.is_empty() { 10 } else { 50 }
+        let _ = poll_fds(poll_list.view_of(), wait_ms, mut ready.view_of_mut())
+
+        // 1. Service every ready ublk ring immediately (zero cross-device sleep)
+        for idx in 0u64..ublk_vids.len() {
+            if ready[ublk_start + idx] != 0u8 {
+                let _ = daemon.drain_ublk_volume(ublk_vids[idx])
+            }
         }
 
-        // 5. Flush batched async replication every 50ms or 16 extents
+        // 2. Accept control plane Unix IPC connections
+        if ready[0u64] != 0u8 {
+            if unix_accept(ipc_fd, 0)? is .Some(cfd) {
+                serve_ipc_client(mut daemon, cfd)
+            }
+        }
+
+        // 3. Service one frame on each ready persistent replication peer BEFORE accepting new ones
+        if repl_clients.len() > 0u64 {
+            let next_clients: Vec<RawFd> = []
+            for idx in 0u64..repl_clients.len() {
+                let cfd = repl_clients[idx]
+                if ready[repl_start + idx] != 0u8 {
+                    let fopt = read_repl_frame(cfd) catch { _ => .None }
+                    match fopt {
+                        .Some(frame) => {
+                            let hr = try handle_repl_frame(mut daemon.store, mut daemon.repl_metrics, cfd, frame)
+                            if hr.is_ok() {
+                                next_clients.push(cfd)
+                            } else {
+                                fd_close(cfd)
+                            }
+                        }
+                        .None => {
+                            fd_close(cfd)
+                        }
+                    }
+                } else {
+                    next_clients.push(cfd)
+                }
+            }
+            repl_clients = move next_clients
+        }
+
+        // 4. Accept new persistent peer replication connections
+        if ready[1u64] != 0u8 {
+            if tcp_accept(repl_fd, 0)? is .Some(rfd) {
+                repl_clients.push(rfd)
+            }
+        }
+
+        // 5. Accept Prometheus /metrics and /healthz HTTP requests
+        if ready[2u64] != 0u8 {
+            if tcp_accept(metrics_fd, 0)? is .Some(mfd) {
+                serve_http_metrics_conn(daemon, mfd)
+            }
+        }
+
+        // 6. Flush batched async replication every 50ms or 16 extents
         let _ = try daemon.flush_async_queue(false)
 
-        // 6. Periodic background online GC compaction every 60s
+        // 7. Periodic background online GC compaction every 60s
         let now = monotonic_ns()
         if now - last_gc_ns > 60000000000u64 {
             let _ = try daemon.store.compact_gc(50u64)
             last_gc_ns = now
         }
-
-        if polled == 0u64 && daemon.ublk_devices.is_empty() {
-            sleep_ms(5u64)
-        }
     }
 
     print_out("ichor-engine shutting down gracefully (quiescing ublk devices for recovery)\n")
+    for cfd in repl_clients {
+        fd_close(cfd)
+    }
     daemon.shutdown_for_upgrade()
     fd_close(ipc_fd)
     fd_close(repl_fd)

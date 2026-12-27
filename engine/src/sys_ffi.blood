@@ -32,11 +32,13 @@ pub shareable extern service IchorSys {
     priv fn ichor_tcp_listen(host: [u8], port: u16, mut out_fd: i32, mut out_port: u16) -> i32 = "ichor_tcp_listen";
     priv fn ichor_tcp_accept(listen_fd: i32, timeout_ms: i32, mut out_fd: i32) -> i32 = "ichor_tcp_accept";
     priv fn ichor_tcp_connect(host: [u8], port: u16, timeout_ms: i32, mut out_fd: i32) -> i32 = "ichor_tcp_connect";
+    priv fn ichor_poll_fds(fds: [i32], timeout_ms: i32, mut out_ready: [u8]) -> i32 = "ichor_poll_fds";
     priv fn ichor_ublk_last_error(mut buf: [u8]) -> u64 = "ichor_ublk_last_error";
     priv fn ichor_ublk_available() -> i32 = "ichor_ublk_available";
     priv fn ichor_ublk_device_state(dev_id: u32) -> i32 = "ichor_ublk_device_state";
     priv fn ichor_ublk_create(dev_id_hint: i32, size_bytes: u64, queue_depth: u16, max_io_bytes: u32, mut out_handle: u64, mut out_dev_id: u32) -> i32 = "ichor_ublk_create";
     priv fn ichor_ublk_recover(dev_id: u32, size_bytes: u64, queue_depth: u16, max_io_bytes: u32, mut out_handle: u64) -> i32 = "ichor_ublk_recover";
+    priv fn ichor_ublk_ring_fd(handle: u64) -> i32 = "ichor_ublk_ring_fd";
     priv fn ichor_ublk_resize(handle: u64, new_size_bytes: u64) -> i32 = "ichor_ublk_resize";
     priv fn ichor_ublk_poll(handle: u64, timeout_ms: i32, mut out_tag: u16, mut out_op: u32, mut out_flags: u32, mut out_offset: u64, mut out_len: u32) -> i32 = "ichor_ublk_poll";
     priv fn ichor_ublk_read_buf(handle: u64, tag: u16, mut dst: [u8]) -> i32 = "ichor_ublk_read_buf";
@@ -220,6 +222,14 @@ pub fn tcp_connect(host: str, port: u16, timeout_ms: i32) -> RawFd needs { Ichor
     let fd: i32 = -1
     sys_check(IchorSys.ichor_tcp_connect(host, port, timeout_ms, mut fd), "net")?
     RawFd { raw: fd }
+}
+
+pub fn poll_fds(fds: [i32], timeout_ms: i32, mut ready: [u8]) -> i32 needs { IchorSys } {
+    IchorSys.ichor_poll_fds(fds, timeout_ms, mut ready)
+}
+
+pub fn ublk_ring_fd(handle: u64) -> i32 needs { IchorSys } {
+    IchorSys.ichor_ublk_ring_fd(handle)
 }
 
 priv fn ublk_check(rc: i32) needs { IchorSys } fails { EngineError } {

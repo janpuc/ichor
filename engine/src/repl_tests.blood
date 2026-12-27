@@ -20,27 +20,53 @@ test "sync replication epoch fencing and remote attach hydration over tcp" {
         let (listen_fd, port) = tcp_listen("127.0.0.1", 0u16)?
         let stop_flag = std.sync.Atomic.new(false)
 
-        // Start replica TCP server in a scoped background task
+        // Start multi-client persistent TCP replica server using poll_fds
         scope {
             let srv = fork {
                 let rstore = PoolStore.open_dir(root_r, DEFAULT_EXTENT_SIZE, 262144u64)?
                 let rmet = ReplMetrics.new()
+                let clients: Vec<RawFd> = []
                 while !stop_flag.load(std.sync.Ordering.Acquire) {
-                    if tcp_accept(listen_fd, 25)? is .Some(cfd) {
-                        let alive = true
-                        while alive {
+                    let fds: Vec<i32> = [listen_fd.raw]
+                    for c in clients {
+                        fds.push(c.raw)
+                    }
+                    let ready: Vec<u8> = Vec.with_capacity<u8>(fds.len())
+                    for _ in 0u64..fds.len() {
+                        ready.push(0u8)
+                    }
+                    let _ = poll_fds(fds.view_of(), 25, mut ready.view_of_mut())
+                    let next: Vec<RawFd> = []
+                    for i in 0u64..clients.len() {
+                        let cfd = clients[i]
+                        if ready[1u64 + i] != 0u8 {
                             let fopt = read_repl_frame(cfd) catch { _ => .None }
                             match fopt {
                                 .Some(frame) => {
-                                    let _ = try handle_repl_frame(mut rstore, mut rmet, cfd, frame)
+                                    let hr = try handle_repl_frame(mut rstore, mut rmet, cfd, frame)
+                                    if hr.is_ok() {
+                                        next.push(cfd)
+                                    } else {
+                                        fd_close(cfd)
+                                    }
                                 }
                                 .None => {
-                                    alive = false
+                                    fd_close(cfd)
                                 }
                             }
+                        } else {
+                            next.push(cfd)
                         }
-                        fd_close(cfd)
                     }
+                    if ready[0u64] != 0u8 {
+                        if tcp_accept(listen_fd, 0)? is .Some(cfd) {
+                            next.push(cfd)
+                        }
+                    }
+                    clients = move next
+                }
+                for c in clients {
+                    fd_close(c)
                 }
                 let rstats = rstore.stats()
                 let fenced = rmet.fenced_rejections
@@ -109,7 +135,7 @@ test "sync replication epoch fencing and remote attach hydration over tcp" {
                 verify_async.close()
                 assert data_xxh64(async_read.view_of()) == data_xxh64(ablk.view_of())
 
-                primary.store.close()
+                primary.shutdown_for_upgrade()
             }
             stop_flag.store(true, std.sync.Ordering.Release)
             let (vol_cnt, fenced_cnt) = std.tasks.Task.join(move srv)?

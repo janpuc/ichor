@@ -10,6 +10,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -520,4 +521,46 @@ int32_t ichor_tcp_connect(const uint8_t *host, size_t host_len, uint16_t port, i
     freeaddrinfo(res);
     *out_fd = fd;
     return 0;
+}
+
+// Polls an array of file descriptors for POLLIN in a single syscall.
+// Writes 1 to out_ready[i] when fds[i] is readable (or hung up/errored), else 0.
+int32_t ichor_poll_fds(const int32_t *fds, size_t n, int32_t timeout_ms, uint8_t *out_ready, size_t out_n) {
+    if (n == 0) {
+        if (timeout_ms > 0) ichor_sleep_ms((uint64_t)timeout_ms);
+        return 0;
+    }
+    size_t count = n < out_n ? n : out_n;
+    struct pollfd stack_pfds[128];
+    struct pollfd *pfds = stack_pfds;
+    if (count > 128) {
+        pfds = (struct pollfd *)calloc(count, sizeof(struct pollfd));
+        if (!pfds) {
+            set_err("calloc pollfds failed", ENOMEM);
+            return -1;
+        }
+    }
+    for (size_t i = 0; i < count; i++) {
+        pfds[i].fd = fds[i];
+        pfds[i].events = POLLIN;
+        pfds[i].revents = 0;
+        out_ready[i] = 0;
+    }
+    int rc = poll(pfds, (nfds_t)count, timeout_ms);
+    if (rc < 0) {
+        int saved = errno;
+        if (pfds != stack_pfds) free(pfds);
+        if (saved == EINTR) return 0;
+        set_err("poll failed", saved);
+        return -1;
+    }
+    if (rc > 0) {
+        for (size_t i = 0; i < count; i++) {
+            if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
+                out_ready[i] = 1;
+            }
+        }
+    }
+    if (pfds != stack_pfds) free(pfds);
+    return rc;
 }

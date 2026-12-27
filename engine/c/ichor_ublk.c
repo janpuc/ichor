@@ -560,6 +560,12 @@ int32_t ichor_ublk_recover(
 }
 
 // Updates device capacity on live resize.
+int32_t ichor_ublk_ring_fd(uint64_t handle) {
+    struct ichor_ublk_dev *d = (struct ichor_ublk_dev *)(uintptr_t)handle;
+    if (!d) return -1;
+    return d->io_ring.fd;
+}
+
 int32_t ichor_ublk_resize(uint64_t handle, uint64_t new_size_bytes) {
     struct ichor_ublk_dev *d = (struct ichor_ublk_dev *)(uintptr_t)handle;
     if (!d) return -1;
