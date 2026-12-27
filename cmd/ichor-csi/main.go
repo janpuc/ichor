@@ -25,6 +25,7 @@ func main() {
 		endpoint    = flag.String("endpoint", "unix:///csi/csi.sock", "CSI gRPC endpoint")
 		nodeID      = flag.String("node-id", os.Getenv("NODE_NAME"), "Kubernetes node name")
 		podIP       = flag.String("pod-ip", os.Getenv("POD_IP"), "Node agent pod IP address")
+		replHost    = flag.String("repl-host", os.Getenv("HOST_IP"), "Node replication IP address advertised to peers")
 		engineSock  = flag.String("engine-sock", "/var/run/ichor/engine.sock", "Blood ichor-engine Unix socket path")
 		poolPath    = flag.String("pool-path", "/var/lib/ichor/pool", "Configured pool path for IchorNode registration")
 		poolMode    = flag.String("pool-mode", "auto", "Configured pool mode (auto, dir, block)")
@@ -115,7 +116,7 @@ func main() {
 		}
 
 		// Zero-churn node registration: register once on startup and only re-patch on real state change
-		go registerNodeLoop(ctx, crdStore, eng, *nodeID, *podIP, *poolPath, *poolMode, *replPort)
+		go registerNodeLoop(ctx, crdStore, eng, *nodeID, *podIP, *replHost, *poolPath, *poolMode, *replPort)
 	}
 
 	if *mode == "controller" {
@@ -148,18 +149,21 @@ func registerNodeLoop(
 	ctx context.Context,
 	crds *v1alpha1.Store,
 	eng *engineclient.Client,
-	nodeID, podIP, poolPath, poolMode string,
+	nodeID, podIP, replHost, poolPath, poolMode string,
 	replPort int,
 ) {
 	if podIP == "" {
 		podIP = "127.0.0.1"
+	}
+	if replHost == "" {
+		replHost = podIP
 	}
 	spec := v1alpha1.IchorNodeSpec{
 		NodeName:     nodeID,
 		PoolPath:     poolPath,
 		PoolMode:     poolMode,
 		AgentAddress: fmt.Sprintf("http://%s:7421", podIP),
-		ReplAddress:  fmt.Sprintf("%s:%d", podIP, replPort),
+		ReplAddress:  fmt.Sprintf("%s:%d", replHost, replPort),
 	}
 	syncOnce := func() {
 		ping, pingErr := eng.Ping(ctx)

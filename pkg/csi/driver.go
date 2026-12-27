@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	csipb "github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc"
@@ -268,7 +269,16 @@ func (d *Driver) Run(ctx context.Context) error {
 
 	select {
 	case <-ctx.Done():
-		d.server.GracefulStop()
+		done := make(chan struct{})
+		go func() {
+			d.server.GracefulStop()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			d.server.Stop()
+		}
 		return nil
 	case err := <-errCh:
 		return err

@@ -2,6 +2,29 @@
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
+  name: {{ include "ichor.fullname" . }}-engine
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ichor.labels" . | nindent 4 }}
+    app.kubernetes.io/component: engine
+    {{- with .Values.monitoring.serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "ichor.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: engine
+  endpoints:
+    - port: engine-metrics
+      path: /metrics
+      honorLabels: true
+      interval: {{ .Values.monitoring.serviceMonitor.interval }}
+      scrapeTimeout: {{ .Values.monitoring.serviceMonitor.scrapeTimeout }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
   name: {{ include "ichor.fullname" . }}-node
   namespace: {{ .Release.Namespace }}
   labels:
@@ -16,11 +39,6 @@ spec:
       {{- include "ichor.selectorLabels" . | nindent 6 }}
       app.kubernetes.io/component: node
   endpoints:
-    - port: engine-metrics
-      path: /metrics
-      honorLabels: true
-      interval: {{ .Values.monitoring.serviceMonitor.interval }}
-      scrapeTimeout: {{ .Values.monitoring.serviceMonitor.scrapeTimeout }}
     - port: csi-metrics
       path: /metrics
       interval: {{ .Values.monitoring.serviceMonitor.interval }}

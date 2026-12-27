@@ -190,7 +190,21 @@ pub fn PoolStore.open_dir(root: str, extent_size: u32, segment_size: u64) -> Poo
         std.sys.IoError { .. } => fail EngineError { code: "io", message: "failed to create pool directory ${root}" }
     }
     let lock_fd = fd_open(lock_file_path(root), OPEN_RDWR | OPEN_CREAT)?
-    fd_flock(lock_fd, true, true)?
+    let locked = false
+    let tries: u64 = 0u64
+    while !locked && tries < 25u64 {
+        let lr = try fd_flock(lock_fd, true, true)
+        if lr.is_ok() {
+            locked = true
+        } else {
+            tries = tries + 1u64
+            sleep_ms(200u64)
+        }
+    }
+    if !locked {
+        fd_close(lock_fd)
+        fail EngineError { code: "lock", message: "timed out acquiring pool lock for ${root}" }
+    }
 
     let mfd = fd_open(meta_file_path(root), OPEN_RDWR | OPEN_CREAT)?
     let existing = read_latest_superblock(mfd)?
@@ -249,7 +263,21 @@ pub fn PoolStore.open_dir(root: str, extent_size: u32, segment_size: u64) -> Poo
 /// Opens or initializes a raw block device (or preallocated flat device image) pool.
 pub fn PoolStore.open_block(device_path: str, extent_size: u32, segment_size: u64) -> PoolStore needs { IchorSys } fails { EngineError } {
     let bfd = fd_open(device_path, OPEN_RDWR)?
-    fd_flock(bfd, true, true)?
+    let locked = false
+    let tries: u64 = 0u64
+    while !locked && tries < 25u64 {
+        let lr = try fd_flock(bfd, true, true)
+        if lr.is_ok() {
+            locked = true
+        } else {
+            tries = tries + 1u64
+            sleep_ms(200u64)
+        }
+    }
+    if !locked {
+        fd_close(bfd)
+        fail EngineError { code: "lock", message: "timed out acquiring block pool lock for ${device_path}" }
+    }
     let (dev_size, _) = fd_size(bfd)?
     let wal_off: u64 = 65536u64
     let wal_len: u64 = if dev_size >= 134217728u64 { 16777216u64 } else { 1048576u64 }

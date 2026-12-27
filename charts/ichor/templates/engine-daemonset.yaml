@@ -1,0 +1,107 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "ichor.fullname" . }}-engine
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ichor.labels" . | nindent 4 }}
+    app.kubernetes.io/component: engine
+spec:
+  selector:
+    matchLabels:
+      {{- include "ichor.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: engine
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        {{- include "ichor.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: engine
+    spec:
+      serviceAccountName: {{ include "ichor.fullname" . }}-node
+      {{- if .Values.node.priorityClassName }}
+      priorityClassName: {{ .Values.node.priorityClassName }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.node.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.node.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      terminationGracePeriodSeconds: 15
+      containers:
+        - name: ichor-engine
+          image: {{ include "ichor.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - /usr/local/bin/ichor-engine
+          args:
+            - daemon
+            - --pool
+            - {{ .Values.node.poolPath | quote }}
+            - --pool-mode
+            - {{ .Values.node.poolMode | quote }}
+            - --segment-mb
+            - {{ .Values.node.segmentMiB | quote }}
+            - --sock
+            - /var/run/ichor/engine.sock
+            - --repl-addr
+            - {{ printf "0.0.0.0:%d" (int .Values.node.replPort) | quote }}
+            - --metrics-addr
+            - {{ printf "0.0.0.0:%d" (int .Values.node.engineMetricsPort) | quote }}
+            - --node-name
+            - $(NODE_NAME)
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          ports:
+            - name: repl
+              containerPort: {{ .Values.node.replPort }}
+              hostPort: {{ .Values.node.replPort }}
+              protocol: TCP
+            - name: engine-metrics
+              containerPort: {{ .Values.node.engineMetricsPort }}
+              protocol: TCP
+          securityContext:
+            privileged: true
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: engine-metrics
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 10
+            failureThreshold: 6
+          resources:
+            {{- toYaml .Values.node.engineResources | nindent 12 }}
+          volumeMounts:
+            - name: pool-dir
+              mountPath: {{ .Values.node.poolPath }}
+            - name: ichor-run
+              mountPath: /var/run/ichor
+            - name: host-dev
+              mountPath: /dev
+      volumes:
+        - name: pool-dir
+          hostPath:
+            path: {{ .Values.node.poolPath }}
+            type: DirectoryOrCreate
+        - name: ichor-run
+          hostPath:
+            path: /var/run/ichor
+            type: DirectoryOrCreate
+        - name: host-dev
+          hostPath:
+            path: /dev
+            type: Directory

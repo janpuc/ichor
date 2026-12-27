@@ -37,58 +37,8 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      terminationGracePeriodSeconds: 30
+      terminationGracePeriodSeconds: 15
       containers:
-        - name: ichor-engine
-          image: {{ include "ichor.image" . }}
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
-          command:
-            - /usr/local/bin/ichor-engine
-          args:
-            - daemon
-            - --pool
-            - {{ .Values.node.poolPath | quote }}
-            - --pool-mode
-            - {{ .Values.node.poolMode | quote }}
-            - --segment-mb
-            - {{ .Values.node.segmentMiB | quote }}
-            - --sock
-            - /var/run/ichor/engine.sock
-            - --repl-addr
-            - {{ printf "0.0.0.0:%d" (int .Values.node.replPort) | quote }}
-            - --metrics-addr
-            - {{ printf "0.0.0.0:%d" (int .Values.node.engineMetricsPort) | quote }}
-            - --node-name
-            - $(NODE_NAME)
-          env:
-            - name: NODE_NAME
-              valueFrom:
-                fieldRef:
-                  fieldPath: spec.nodeName
-          ports:
-            - name: repl
-              containerPort: {{ .Values.node.replPort }}
-              protocol: TCP
-            - name: engine-metrics
-              containerPort: {{ .Values.node.engineMetricsPort }}
-              protocol: TCP
-          securityContext:
-            privileged: true
-          livenessProbe:
-            httpGet:
-              path: /healthz
-              port: engine-metrics
-            initialDelaySeconds: 5
-            periodSeconds: 15
-          resources:
-            {{- toYaml .Values.node.engineResources | nindent 12 }}
-          volumeMounts:
-            - name: pool-dir
-              mountPath: {{ .Values.node.poolPath }}
-            - name: ichor-run
-              mountPath: /var/run/ichor
-            - name: host-dev
-              mountPath: /dev
         - name: ichor-node-csi
           image: {{ include "ichor.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
@@ -99,6 +49,7 @@ spec:
             - --endpoint=unix:///csi/csi.sock
             - --node-id=$(NODE_NAME)
             - --pod-ip=$(POD_IP)
+            - --repl-host=$(HOST_IP)
             - --engine-sock=/var/run/ichor/engine.sock
             - --pool-path={{ .Values.node.poolPath }}
             - --pool-mode={{ .Values.node.poolMode }}
@@ -115,6 +66,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
+            - name: HOST_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
             {{- range $k, $v := .Values.node.env }}
             - name: {{ $k }}
               value: {{ $v | quote }}
@@ -139,6 +94,8 @@ spec:
               port: healthz
             initialDelaySeconds: 10
             periodSeconds: 15
+            timeoutSeconds: 10
+            failureThreshold: 6
           resources:
             {{- toYaml .Values.node.csiResources | nindent 12 }}
           volumeMounts:
@@ -174,10 +131,6 @@ spec:
             - name: plugin-dir
               mountPath: /csi
       volumes:
-        - name: pool-dir
-          hostPath:
-            path: {{ .Values.node.poolPath }}
-            type: DirectoryOrCreate
         - name: ichor-run
           hostPath:
             path: /var/run/ichor
