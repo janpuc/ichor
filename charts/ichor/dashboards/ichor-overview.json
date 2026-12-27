@@ -1,0 +1,437 @@
+{
+  "__inputs": [
+    {
+      "name": "DS_PROMETHEUS",
+      "label": "Prometheus",
+      "description": "Prometheus datasource scraping ichor ServiceMonitors",
+      "type": "datasource",
+      "pluginId": "prometheus",
+      "pluginName": "Prometheus"
+    }
+  ],
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "Ichor CSI block storage engine overview: pool capacity, compression, ublk I/O latency, replication, GC, and CSI control plane.",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "links": [],
+  "panels": [
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "id": 100,
+      "title": "Cluster Overview",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "blue", "value": null }] },
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 1 },
+      "id": 1,
+      "options": { "colorMode": "value", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [
+        { "expr": "max(ichor_csi_volumes_total) or sum(ichor_volumes_total{node=~\"$node\"})", "legendFormat": "Volumes", "refId": "A" }
+      ],
+      "title": "Volumes",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "purple", "value": null }] },
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 1 },
+      "id": 2,
+      "options": { "colorMode": "value", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [
+        { "expr": "max(ichor_csi_snapshots_total) or sum(ichor_snapshots_total{node=~\"$node\"})", "legendFormat": "Snapshots", "refId": "A" }
+      ],
+      "title": "Snapshots",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] },
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 1 },
+      "id": 3,
+      "options": { "colorMode": "value", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [
+        { "expr": "sum(ichor_ublk_active_devices{node=~\"$node\"})", "legendFormat": "Active ublk", "refId": "A" }
+      ],
+      "title": "Active ublk Devices",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "decimals": 2,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "blue", "value": null },
+              { "color": "green", "value": 1.5 }
+            ]
+          },
+          "unit": "suffix:x"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 1 },
+      "id": 4,
+      "options": { "colorMode": "value", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [
+        { "expr": "sum(ichor_pool_logical_bytes{node=~\"$node\"}) / clamp_min(sum(ichor_pool_physical_bytes{node=~\"$node\"}), 1)", "legendFormat": "Ratio", "refId": "A" }
+      ],
+      "title": "Cluster Compression",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          },
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 1 },
+      "id": 5,
+      "options": { "colorMode": "background", "graphMode": "none", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [
+        { "expr": "sum(ichor_checksum_errors_total{node=~\"$node\"})", "legendFormat": "Errors", "refId": "A" }
+      ],
+      "title": "Checksum Errors",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 1 }
+            ]
+          },
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 1 },
+      "id": 6,
+      "options": { "colorMode": "background", "graphMode": "none", "reduceOptions": { "calcs": ["lastNotNull"] } },
+      "targets": [
+        { "expr": "sum(ichor_replication_dirty_peers{node=~\"$node\"})", "legendFormat": "Dirty Peers", "refId": "A" }
+      ],
+      "title": "Dirty Replicas",
+      "type": "stat"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 5 },
+      "id": 101,
+      "title": "Pool Capacity & Compression",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 15, "lineWidth": 2 },
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 6 },
+      "id": 10,
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull"] }, "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "expr": "ichor_pool_available_bytes{node=~\"$node\"}", "legendFormat": "{{node}} available", "refId": "A" },
+        { "expr": "ichor_pool_capacity_bytes{node=~\"$node\"} - ichor_pool_available_bytes{node=~\"$node\"}", "legendFormat": "{{node}} used", "refId": "B" }
+      ],
+      "title": "Pool Available vs Used Capacity",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 15, "lineWidth": 2 },
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 6 },
+      "id": 11,
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull"] }, "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "expr": "ichor_pool_logical_bytes{node=~\"$node\"}", "legendFormat": "{{node}} logical", "refId": "A" },
+        { "expr": "ichor_pool_physical_bytes{node=~\"$node\"}", "legendFormat": "{{node}} physical (zstd)", "refId": "B" }
+      ],
+      "title": "Logical vs Physical Stored Bytes",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 13 },
+      "id": 102,
+      "title": "Block I/O Performance",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 15, "lineWidth": 2 },
+          "unit": "iops"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 14 },
+      "id": 20,
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] }, "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "expr": "sum by (node) (rate(ichor_io_reads_total{node=~\"$node\"}[$__rate_interval]))", "legendFormat": "{{node}} reads", "refId": "A" },
+        { "expr": "sum by (node) (rate(ichor_io_writes_total{node=~\"$node\"}[$__rate_interval]))", "legendFormat": "{{node}} writes", "refId": "B" },
+        { "expr": "sum by (node) (rate(ichor_io_flushes_total{node=~\"$node\"}[$__rate_interval]))", "legendFormat": "{{node}} flushes", "refId": "C" },
+        { "expr": "sum by (node) (rate(ichor_io_discards_total{node=~\"$node\"}[$__rate_interval]))", "legendFormat": "{{node}} discards", "refId": "D" }
+      ],
+      "title": "Block IOPS by Operation",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 10, "lineWidth": 2 },
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 14 },
+      "id": 21,
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] }, "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "expr": "histogram_quantile(0.50, sum by (le, node) (rate(ichor_io_read_latency_seconds_bucket{node=~\"$node\"}[$__rate_interval])))", "legendFormat": "{{node}} p50", "refId": "A" },
+        { "expr": "histogram_quantile(0.95, sum by (le, node) (rate(ichor_io_read_latency_seconds_bucket{node=~\"$node\"}[$__rate_interval])))", "legendFormat": "{{node}} p95", "refId": "B" },
+        { "expr": "histogram_quantile(0.99, sum by (le, node) (rate(ichor_io_read_latency_seconds_bucket{node=~\"$node\"}[$__rate_interval])))", "legendFormat": "{{node}} p99", "refId": "C" }
+      ],
+      "title": "Read Latency (p50 / p95 / p99)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 10, "lineWidth": 2 },
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 14 },
+      "id": 22,
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] }, "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "expr": "histogram_quantile(0.50, sum by (le, node) (rate(ichor_io_write_latency_seconds_bucket{node=~\"$node\"}[$__rate_interval])))", "legendFormat": "{{node}} p50", "refId": "A" },
+        { "expr": "histogram_quantile(0.95, sum by (le, node) (rate(ichor_io_write_latency_seconds_bucket{node=~\"$node\"}[$__rate_interval])))", "legendFormat": "{{node}} p95", "refId": "B" },
+        { "expr": "histogram_quantile(0.99, sum by (le, node) (rate(ichor_io_write_latency_seconds_bucket{node=~\"$node\"}[$__rate_interval])))", "legendFormat": "{{node}} p99", "refId": "C" }
+      ],
+      "title": "Write Latency (p50 / p95 / p99)",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 21 },
+      "id": 103,
+      "title": "Replication, Recovery & Integrity",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 15, "lineWidth": 2 },
+          "unit": "Bps"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 22 },
+      "id": 30,
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] }, "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "expr": "rate(ichor_replication_bytes_sent_total{node=~\"$node\"}[$__rate_interval])", "legendFormat": "{{node}} sent", "refId": "A" }
+      ],
+      "title": "Replication Wire Throughput (AEAD Compressed)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 15, "lineWidth": 2 },
+          "unit": "ms"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 22 },
+      "id": 31,
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"] }, "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "expr": "ichor_replication_lag_milliseconds{node=~\"$node\"}", "legendFormat": "{{node}} lag ms", "refId": "A" }
+      ],
+      "title": "Async Replication Lag",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 10, "lineWidth": 2 },
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 22 },
+      "id": 32,
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull"] }, "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "expr": "increase(ichor_replication_errors_total{node=~\"$node\"}[5m])", "legendFormat": "{{node}} repl errors", "refId": "A" },
+        { "expr": "increase(ichor_replication_rebuilds_total{node=~\"$node\"}[5m])", "legendFormat": "{{node}} delta rebuilds", "refId": "B" },
+        { "expr": "increase(ichor_replication_fenced_total{node=~\"$node\"}[5m])", "legendFormat": "{{node}} fenced", "refId": "C" },
+        { "expr": "increase(ichor_ublk_recoveries_total{node=~\"$node\"}[5m])", "legendFormat": "{{node}} ublk recoveries", "refId": "D" }
+      ],
+      "title": "Replication Events & ublk Recoveries (5m)",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 29 },
+      "id": 104,
+      "title": "Garbage Collection & CSI Control Plane",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 15, "lineWidth": 2 },
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 30 },
+      "id": 40,
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull"] }, "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "expr": "increase(ichor_gc_reclaimed_bytes_total{node=~\"$node\"}[15m])", "legendFormat": "{{node}} reclaimed (15m)", "refId": "A" }
+      ],
+      "title": "Extent Compaction / GC Reclaimed Bytes",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 15, "lineWidth": 2 },
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 30 },
+      "id": 41,
+      "options": { "legend": { "displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"] }, "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "expr": "sum by (method) (rate(ichor_csi_requests_total[$__rate_interval]))", "legendFormat": "RPC {{method}}", "refId": "A" },
+        { "expr": "sum by (method) (rate(ichor_csi_errors_total[$__rate_interval]))", "legendFormat": "ERR {{method}}", "refId": "B" },
+        { "expr": "rate(ichor_controller_crd_status_patches_total[$__rate_interval])", "legendFormat": "CRD status patches/s", "refId": "C" }
+      ],
+      "title": "CSI gRPC Rate, Errors & Zero-Churn CRD Writes",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": ["ichor", "storage", "csi", "ublk"],
+  "templating": {
+    "list": [
+      {
+        "current": {},
+        "hide": 0,
+        "includeAll": false,
+        "label": "Datasource",
+        "multi": false,
+        "name": "DS_PROMETHEUS",
+        "options": [],
+        "query": "prometheus",
+        "refresh": 1,
+        "type": "datasource"
+      },
+      {
+        "allValue": ".*",
+        "current": { "selected": true, "text": "All", "value": "$__all" },
+        "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+        "definition": "label_values(ichor_pool_capacity_bytes, node)",
+        "hide": 0,
+        "includeAll": true,
+        "label": "Node",
+        "multi": true,
+        "name": "node",
+        "query": { "query": "label_values(ichor_pool_capacity_bytes, node)", "refId": "StandardVariableQuery" },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      }
+    ]
+  },
+  "time": { "from": "now-1h", "to": "now" },
+  "timepicker": {},
+  "timezone": "",
+  "title": "Ichor Storage",
+  "uid": "ichor-storage-overview",
+  "version": 1
+}

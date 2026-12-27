@@ -1,0 +1,49 @@
+{{- if .Values.monitoring.dashboards.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "ichor.fullname" . }}-dashboard-overview
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ichor.labels" . | nindent 4 }}
+    {{- if not .Values.monitoring.dashboards.grafanaOperator.enabled }}
+    {{ .Values.monitoring.dashboards.sidecarLabel }}: {{ .Values.monitoring.dashboards.sidecarLabelValue | quote }}
+    {{- end }}
+    {{- with .Values.monitoring.dashboards.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with .Values.monitoring.dashboards.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  ichor-overview.json: |
+{{ .Files.Get "dashboards/ichor-overview.json" | indent 4 }}
+{{- if .Values.monitoring.dashboards.grafanaOperator.enabled }}
+---
+apiVersion: grafana.integreatly.org/v1beta1
+kind: GrafanaDashboard
+metadata:
+  name: {{ include "ichor.fullname" . }}-overview
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ichor.labels" . | nindent 4 }}
+    {{- with .Values.monitoring.dashboards.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  allowCrossNamespaceImport: {{ .Values.monitoring.dashboards.grafanaOperator.allowCrossNamespaceImport }}
+  {{- if .Values.monitoring.dashboards.grafanaOperator.folder }}
+  folder: {{ .Values.monitoring.dashboards.grafanaOperator.folder | quote }}
+  {{- end }}
+  instanceSelector:
+    matchLabels:
+      {{- toYaml .Values.monitoring.dashboards.grafanaOperator.matchLabels | nindent 6 }}
+  datasources:
+    - datasourceName: {{ .Values.monitoring.dashboards.grafanaOperator.datasourceName | quote }}
+      inputName: DS_PROMETHEUS
+  configMapRef:
+    name: {{ include "ichor.fullname" . }}-dashboard-overview
+    key: ichor-overview.json
+{{- end }}
+{{- end }}

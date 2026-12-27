@@ -182,3 +182,16 @@ monitoring:
     poolUsageWarningRatio: 0.75
     poolUsageCriticalRatio: 0.90
     replicationLagWarningSeconds: 30
+  dashboards:
+    enabled: false
+    sidecarLabel: grafana_dashboard
+    sidecarLabelValue: "1"
+    labels: {}
+    annotations: {}
+    grafanaOperator:
+      enabled: false
+      allowCrossNamespaceImport: true
+      datasourceName: prometheus
+      folder: ""
+      matchLabels:
+        dashboards: grafana

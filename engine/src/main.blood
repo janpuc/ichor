@@ -118,13 +118,7 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio } fa
                     let fopt = read_repl_frame_keyed(cfd, daemon.cluster_key.view_of()) catch { _ => .None }
                     match fopt {
                         .Some(frame) => {
-                            let hr = try handle_repl_frame_keyed(
-                                mut daemon.store,
-                                mut daemon.repl_metrics,
-                                cfd,
-                                frame,
-                                daemon.cluster_key.view_of(),
-                            )
+                            let hr = try daemon.handle_inbound_repl(cfd, frame)
                             if hr.is_ok() {
                                 next_clients.push(cfd)
                             } else {

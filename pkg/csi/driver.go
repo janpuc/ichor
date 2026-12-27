@@ -107,9 +107,10 @@ type Driver struct {
 	metrics      *Metrics
 	server       *grpc.Server
 
-	mu         sync.RWMutex
-	peers      map[string]NodePeer
-	volumes    map[string]*volumeRecord
+	mu          sync.RWMutex
+	peers       map[string]NodePeer
+	peersSynced map[string]string
+	volumes     map[string]*volumeRecord
 	volByName  map[string]string
 	snapshots  map[string]*snapshotRecord
 	snapByName map[string]string
@@ -181,6 +182,7 @@ func NewDriver(cfg Config) *Driver {
 		crds:         cfg.CRDStore,
 		shareManager: cfg.ShareManager,
 		peers:        make(map[string]NodePeer),
+		peersSynced:  make(map[string]string),
 		volumes:      make(map[string]*volumeRecord),
 		volByName:    make(map[string]string),
 		snapshots:    make(map[string]*snapshotRecord),
@@ -338,6 +340,14 @@ func (d *Driver) HydrateFromCRDs(ctx context.Context) error {
 //   promotes the replica with epoch+1 (fencing the dead primary) and enables degraded writes.
 // - When a previously degraded replica returns, clears degraded mode and triggers delta resync.
 func (d *Driver) StartWitnessLoop(ctx context.Context) {
+	// Run an initial reconciliation shortly after startup so existing hydrated
+	// replicated volumes immediately register their peer lists after upgrades.
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(3 * time.Second):
+		d.reconcileWitnessOnce(ctx)
+	}
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -359,7 +369,7 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 	}
 	volsCopy := make([]*volumeRecord, 0, len(d.volumes))
 	for _, v := range d.volumes {
-		if v.ReplMode == "sync" && len(v.ReplicaNodes) > 0 {
+		if len(v.ReplicaNodes) > 0 {
 			cp := *v
 			volsCopy = append(volsCopy, &cp)
 		}
@@ -389,6 +399,41 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 			} else {
 				deadReps = append(deadReps, rn)
 			}
+		}
+
+		if !primAlive {
+			d.mu.Lock()
+			delete(d.peersSynced, v.ID)
+			d.mu.Unlock()
+		} else {
+			// Ensure primary engine has current replica peer list persisted
+			var peerAddrs []string
+			for _, rn := range v.ReplicaNodes {
+				if rp, ok := peersCopy[rn]; ok {
+					h, pt := rp.PoolReplEndpoint(v.Pool)
+					peerAddrs = append(peerAddrs, fmt.Sprintf("%s:%d", h, pt))
+				}
+			}
+			fp := fmt.Sprintf("%s|%s", v.PrimaryNode, strings.Join(peerAddrs, ","))
+			d.mu.RLock()
+			already := d.peersSynced[v.ID] == fp
+			d.mu.RUnlock()
+			if !already && len(peerAddrs) > 0 {
+				if primPeer, ok := peersCopy[v.PrimaryNode]; ok {
+					pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+					err := primPeer.PoolClient(v.Pool).SetPeers(pctx, v.ID, peerAddrs)
+					cancel()
+					if err == nil {
+						d.mu.Lock()
+						d.peersSynced[v.ID] = fp
+						d.mu.Unlock()
+					}
+				}
+			}
+		}
+
+		if v.ReplMode != "sync" {
+			continue
 		}
 
 		// Case 1: Primary died while a replica is alive (2-replica auto-failover)

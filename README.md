@@ -253,7 +253,7 @@ ichorctl --agent http://10.42.1.14:7421 failover --epoch 3 --degraded <volume-id
 
 ## Observability
 
-Both `ichor-engine` (`:9420/metrics`) and `ichor-csi` (`:9421/metrics`) expose Prometheus metrics, with an opt-in `ServiceMonitor` and `PrometheusRule` included in the Helm chart:
+Both `ichor-engine` (`:9420/metrics`) and `ichor-csi` (`:9421/metrics`) expose Prometheus metrics, with an opt-in `ServiceMonitor`, `PrometheusRule`, and bundled Grafana dashboard (`monitoring.dashboards.enabled: true`, supporting both Grafana sidecar ConfigMaps and `grafana.integreatly.org/v1beta1` `GrafanaDashboard` via `monitoring.dashboards.grafanaOperator.enabled: true`) included in the Helm chart:
 
 - Pool capacity, logical vs physical bytes, compression ratio
 - Read/write/flush/discard counters and latency histograms (`ichor_io_read_latency_seconds`, `ichor_io_write_latency_seconds`)

@@ -301,3 +301,142 @@ test "encrypted replication tamper rejection and automatic dirty peer delta rebu
         }
     }
 }
+
+test "remote-attach sync write forwards to secondary, peers persist, and histogram sum zero-pads" {
+    provide { std.sys.Host, std.tasks.PoolTasks, IchorSys } {
+        // 1. Verify Prometheus microsecond-to-seconds formatting zero-padding
+        assert format_us_as_seconds(0u64) == "0.000000"
+        assert format_us_as_seconds(5u64) == "0.000005"
+        assert format_us_as_seconds(3610u64) == "0.003610"
+        assert format_us_as_seconds(1000005u64) == "1.000005"
+        assert format_us_as_seconds(1234567u64) == "1.234567"
+
+        // 2. Verify persisted peers survive daemon close/reopen and schedule delta check
+        let tmp_p = std.r#test.TempDir.with_prefix("ichor-rem-prim-")?
+        let root_p = tmp_p.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move tmp_p) }
+
+        let tmp_s = std.r#test.TempDir.with_prefix("ichor-rem-sec-")?
+        let root_s = tmp_s.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move tmp_s) }
+
+        let key_str = "ichor-remote-sync-chain-test-key-passphrase"
+        let key32 = crypto_sha256(key_str)
+
+        let (sec_lfd, sec_port) = tcp_listen("127.0.0.1", 0u16)?
+        let (prim_lfd, prim_port) = tcp_listen("127.0.0.1", 0u16)?
+        defer {
+            fd_close(sec_lfd)
+            fd_close(prim_lfd)
+        }
+
+        // Pre-seed primary volume and persisted peer list pointing to secondary
+        let d_init = EngineDaemon.open("node-p", root_p, "dir", DEFAULT_EXTENT_SIZE, 262144u64)?
+        d_init.store.create_volume("gatus-vol", 262144u64, REPL_SYNC, true)?
+        d_init.set_peers("gatus-vol", move [PeerEndpoint { host: "127.0.0.1", port: sec_port }])
+        d_init.store.close()
+
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            // Secondary replica listener
+            let sec_task = fork {
+                let sec = EngineDaemon.open("node-s", root_s, "dir", DEFAULT_EXTENT_SIZE, 262144u64)?
+                sec.set_cluster_key(key_str)
+                let clients: Vec<RawFd> = []
+                while !stop.load(std.sync.Ordering.Acquire) {
+                    let fds: Vec<i32> = [sec_lfd.raw]
+                    for c in clients { fds.push(c.raw) }
+                    let ready: Vec<u8> = Vec.with_capacity<u8>(fds.len())
+                    for _ in 0u64..fds.len() { ready.push(0u8) }
+                    let _ = poll_fds(fds.view_of(), 10, mut ready.view_of_mut())
+                    let next: Vec<RawFd> = []
+                    for i in 0u64..clients.len() {
+                        let cfd = clients[i]
+                        if ready[1u64 + i] != 0u8 {
+                            let fopt = read_repl_frame_keyed(cfd, key32.view_of()) catch { _ => .None }
+                            match fopt {
+                                .Some(frame) => {
+                                    let hr = try sec.handle_inbound_repl(cfd, frame)
+                                    if hr.is_ok() { next.push(cfd) } else { fd_close(cfd) }
+                                }
+                                .None => fd_close(cfd),
+                            }
+                        } else {
+                            next.push(cfd)
+                        }
+                    }
+                    clients = move next
+                    if ready[0u64] != 0u8 {
+                        if tcp_accept(sec_lfd, 0)? is .Some(cfd) { clients.push(cfd) }
+                    }
+                }
+                for c in clients { fd_close(c) }
+                let verify = make_zero_vec(32768u64)
+                sec.store.read_range("gatus-vol", 0u64, mut verify.view_of_mut())?
+                sec.store.close()
+                verify
+            }
+
+            // Primary listener (reloaded from disk to verify peers-state.tsv restore)
+            let prim_task = fork {
+                let prim = EngineDaemon.open("node-p", root_p, "dir", DEFAULT_EXTENT_SIZE, 262144u64)?
+                prim.set_cluster_key(key_str)
+                assert !prim.dirty_peers.is_empty()
+                let clients: Vec<RawFd> = []
+                while !stop.load(std.sync.Ordering.Acquire) {
+                    let fds: Vec<i32> = [prim_lfd.raw]
+                    for c in clients { fds.push(c.raw) }
+                    let ready: Vec<u8> = Vec.with_capacity<u8>(fds.len())
+                    for _ in 0u64..fds.len() { ready.push(0u8) }
+                    let _ = poll_fds(fds.view_of(), 10, mut ready.view_of_mut())
+                    let next: Vec<RawFd> = []
+                    for i in 0u64..clients.len() {
+                        let cfd = clients[i]
+                        if ready[1u64 + i] != 0u8 {
+                            let fopt = read_repl_frame_keyed(cfd, key32.view_of()) catch { _ => .None }
+                            match fopt {
+                                .Some(frame) => {
+                                    let hr = try prim.handle_inbound_repl(cfd, frame)
+                                    if hr.is_ok() { next.push(cfd) } else { fd_close(cfd) }
+                                }
+                                .None => fd_close(cfd),
+                            }
+                        } else {
+                            next.push(cfd)
+                        }
+                    }
+                    clients = move next
+                    if ready[0u64] != 0u8 {
+                        if tcp_accept(prim_lfd, 0)? is .Some(cfd) { clients.push(cfd) }
+                    }
+                }
+                for c in clients { fd_close(c) }
+                let prom = prim.render_prometheus_metrics()
+                assert prom.contains("ichor_io_read_latency_seconds_sum")
+                prim.store.close()
+            }
+
+            // Remote-attached client on node-0 writes to Primary and expects sync copy on Secondary
+            let payload = make_pattern(32768u64, 77u8)
+            let expected_hash = data_xxh64(payload.view_of())
+            let cli_task = fork {
+                let remote_cli = ReplClient.connect_keyed("127.0.0.1", prim_port, 3000, key32.view_of())?
+                remote_cli.remote_write("gatus-vol", 0u64, 1u64, payload.view_of(), true)?
+                remote_cli.flush_volume("gatus-vol", 1u64)?
+                let back = remote_cli.remote_read("gatus-vol", 0u64, 32768u32)?
+                remote_cli.close()
+                assert data_xxh64(back.view_of()) == expected_hash
+                stop.store(true, std.sync.Ordering.Release)
+            }
+
+            let r_cli = std.tasks.Task.join(move cli_task)
+            stop.store(true, std.sync.Ordering.Release)
+            let r_prim = std.tasks.Task.join(move prim_task)
+            let r_sec = std.tasks.Task.join(move sec_task)
+            match r_cli { .Ok(_) => {}, .Err(e) => fail e }
+            match r_prim { .Ok(_) => {}, .Err(e) => fail e }
+            let sec_data = match r_sec { .Ok(v) => v, .Err(e) => fail e }
+            assert data_xxh64(sec_data.view_of()) == expected_hash
+        }
+    }
+}
