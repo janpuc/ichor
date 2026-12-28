@@ -823,12 +823,53 @@ priv fn get_cluster_key_locked(dm: view std.sync.Mutex<EngineDaemon>) -> Vec<u8>
     dm.with { mut d => copy_slice_vec(d.cluster_key.view_of()) }
 }
 
+priv fn repl_frame_target_vol(req: ReplFrame) -> str {
+    let r = std.bytes.Reader.new(req.body.view_of())
+    if req.op == REPL_OP_SYNC_BATCH {
+        let count = r.u32_le() ?? 0u32
+        if count == 0u32 {
+            return ""
+        }
+        let _ = r.u8() ?? 0u8
+        return read_len_str(mut r) catch { _ => "" }
+    }
+    if req.op == REPL_OP_PUT_EXTENT || req.op == REPL_OP_DISCARD {
+        return read_len_str(mut r) catch { _ => "" }
+    }
+    ""
+}
+
 priv fn handle_secondary_repl_locked(
     dm: view std.sync.Mutex<EngineDaemon>,
     cfd: RawFd,
     req: ReplFrame,
     key: [u8],
 ) -> bool needs { IchorSys } {
+    // Hard split-brain guard: NEVER allow an inbound secondary replica overwrite
+    // (SYNC_BATCH / PUT_EXTENT / DISCARD) to mutate extents underneath a locally
+    // mounted ublk filesystem.
+    if req.op == REPL_OP_SYNC_BATCH || req.op == REPL_OP_PUT_EXTENT || req.op == REPL_OP_DISCARD {
+        let target_vol = repl_frame_target_vol(req)
+        if !target_vol.is_empty() {
+            let locally_mounted = dm.with { mut d =>
+                match d.ublk_devices.get_view(target_vol) {
+                    .Some(dev) => {
+                        if dev.remote_host.is_empty() {
+                            d.repl_metrics.fenced_rejections = d.repl_metrics.fenced_rejections + 1u64
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    .None => false,
+                }
+            }
+            if locally_mounted {
+                let msg = "refused secondary replica overwrite on locally mounted ublk volume ${target_vol}"
+                return (try write_repl_frame_keyed(cfd, req.op, REPL_STATUS_FENCED, req.req_id, req.epoch, msg, key)).is_ok()
+            }
+        }
+    }
     let hr = dm.with { mut d =>
         try handle_repl_frame_keyed(mut d.store, mut d.repl_metrics, cfd, req, key)
     }
