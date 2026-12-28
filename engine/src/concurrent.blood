@@ -962,14 +962,41 @@ priv fn is_stopping_locked(dm: view std.sync.Mutex<EngineDaemon>) -> bool {
     dm.with { mut d => d.shutting_down }
 }
 
+priv fn repl_frame_needs_sync_fwd(
+    dm: view std.sync.Mutex<EngineDaemon>,
+    req: ReplFrame,
+) -> bool {
+    if req.op != REPL_OP_WRITE_RANGE && req.op != REPL_OP_FLUSH {
+        return false
+    }
+    if req.body.len() == 0u64 {
+        return false
+    }
+    let r = std.bytes.Reader.new(req.body.view_of())
+    let vol_id = read_len_str(mut r) catch { _ => "" }
+    if vol_id.is_empty() {
+        return false
+    }
+    dm.with { mut d =>
+        match d.store.volumes.get_view(vol_id) {
+            .Some(v) => v.repl_mode == REPL_SYNC && match d.vol_peers.lookup(vol_id) {
+                .Some(ps) => !ps.is_empty(),
+                .None => false,
+            },
+            .None => false,
+        }
+    }
+}
+
 /// Multiplexed inbound replication server handling up to 128 persistent TCP peer
 /// connections in ONE single `poll_fds` event loop (zero per-connection threads,
 /// zero PoolTasks starvation, zero channel-full RST drops).
 /// All local secondary ops (`SYNC_BATCH`, `ENSURE_VOL`, `LIST_LBA_HASHES`,
-/// `PUT_EXTENT`, `DISCARD`, `READ_RANGE`) execute inline in sub-millisecond time
-/// without holding `dm` across any TCP I/O. Remote-attach forwarding writes/flushes
-/// (`WRITE_RANGE` / `FLUSH`) run on a dedicated helper task so they can never block
-/// inbound `SYNC_BATCH` frames even under simultaneous cyclic writes.
+/// `PUT_EXTENT`, `DISCARD`, `READ_RANGE`) and non-sync remote writes/flushes
+/// execute inline in sub-millisecond time without holding `dm` across TCP I/O.
+/// Sync-replicated remote writes/flushes run on a dedicated helper task with an
+/// `eventfd` wakeup so `poll_fds` re-adopts the socket in microseconds instead of
+/// waiting for the poll timeout.
 pub fn run_repl_server_pool_keyed(
     dm: view std.sync.Mutex<EngineDaemon>,
     repl_fd: RawFd,
@@ -977,6 +1004,8 @@ pub fn run_repl_server_pool_keyed(
 ) needs { IchorSys, std.tasks.Tasks } {
     let fwd_req_ch = std.sync.Channel.new<(i32, ReplFrame)>(32u64)
     let fwd_ret_ch = std.sync.Channel.new<i32>(32u64)
+    let wake_fd = eventfd_new() catch { _ => RawFd { raw: -1 } }
+    let has_wake = wake_fd.raw >= 0
 
     scope {
         let fwd_worker = fork {
@@ -987,6 +1016,8 @@ pub fn run_repl_server_pool_keyed(
                 if ok {
                     if fwd_ret_ch.try_send(cfd.raw) is .Err(_) {
                         fd_close(cfd)
+                    } else if has_wake {
+                        eventfd_signal(wake_fd)
                     }
                 } else {
                     fd_close(cfd)
@@ -995,8 +1026,9 @@ pub fn run_repl_server_pool_keyed(
         }
 
         let clients: Vec<RawFd> = Vec.with_capacity<RawFd>(32u64)
-        let poll_fds_vec: Vec<i32> = Vec.with_capacity<i32>(33u64)
-        let ready: Vec<u8> = Vec.with_capacity<u8>(33u64)
+        let poll_fds_vec: Vec<i32> = Vec.with_capacity<i32>(34u64)
+        let ready: Vec<u8> = Vec.with_capacity<u8>(34u64)
+        let client_base: u64 = if has_wake { 2u64 } else { 1u64 }
 
         while !is_stopping_locked(dm) && !stop_requested() {
             // Re-adopt any remote-attach sockets returned by fwd_worker
@@ -1018,6 +1050,10 @@ pub fn run_repl_server_pool_keyed(
             ready.clear()
             poll_fds_vec.push(repl_fd.raw)
             ready.push(0u8)
+            if has_wake {
+                poll_fds_vec.push(wake_fd.raw)
+                ready.push(0u8)
+            }
             for c in clients {
                 poll_fds_vec.push(c.raw)
                 ready.push(0u8)
@@ -1026,6 +1062,10 @@ pub fn run_repl_server_pool_keyed(
             let pr = poll_fds(poll_fds_vec.view_of(), 50, mut ready.view_of_mut())
             if pr <= 0 {
                 continue
+            }
+
+            if has_wake && ready[1u64] != 0u8 {
+                eventfd_drain(wake_fd)
             }
 
             // Accept all pending incoming connections (up to 128 concurrent peers)
@@ -1054,14 +1094,14 @@ pub fn run_repl_server_pool_keyed(
 
             // Service every ready client socket
             let next_clients: Vec<RawFd> = Vec.with_capacity<RawFd>(clients.len())
-            let orig_len = ready.len() - 1u64
+            let orig_len = if ready.len() >= client_base { ready.len() - client_base } else { 0u64 }
             for i in 0u64..clients.len() {
                 let cfd = clients[i]
-                if i < orig_len && ready[1u64 + i] != 0u8 {
+                if i < orig_len && ready[client_base + i] != 0u8 {
                     let fopt = read_repl_frame_keyed(cfd, key) catch { _ => .None }
                     match fopt {
                         .Some(req) => {
-                            if req.op == REPL_OP_WRITE_RANGE || req.op == REPL_OP_FLUSH {
+                            if repl_frame_needs_sync_fwd(dm, req) {
                                 if fwd_req_ch.try_send((cfd.raw, move req)) is .Err(_) {
                                     fd_close(cfd)
                                 }
@@ -1095,6 +1135,9 @@ pub fn run_repl_server_pool_keyed(
                 .Err(_) => draining_ret = false,
             }
         }
+    }
+    if has_wake {
+        fd_close(wake_fd)
     }
     std.sync.Channel.release(move fwd_req_ch)
     std.sync.Channel.release(move fwd_ret_ch)
@@ -1418,9 +1461,14 @@ pub fn drain_ublk_entry_concurrent(
     mut io_buf: [u8],
     key: [u8],
 ) -> u64 needs { IchorSys } {
+    let is_remote = !entry.remote_host.is_empty() && entry.remote_port > 0u16
+    // Fair turn budget: cap remote-attach devices at 4 ops/turn so they never
+    // head-of-line block local ublk devices sharing Lane 5, and commit slow,
+    // remote, FLUSH, or FUA ops immediately instead of delaying completions.
+    let max_ops: u64 = if is_remote { 4u64 } else { 32u64 }
     let handled: u64 = 0u64
     let queued: u32 = 0u32
-    while handled < 64u64 {
+    while handled < max_ops {
         let tag: u16 = 0u16
         let op: u32 = 0u32
         let flags: u32 = 0u32
@@ -1444,6 +1492,10 @@ pub fn drain_ublk_entry_concurrent(
         let qres = try ublk_commit_queue_raw(entry.handle, tag, res_code)
         if qres.is_ok() {
             queued = queued + 1u32
+            if is_remote || req.op == UBLK_OP_FLUSH || req.is_fua() || queued >= 8u32 {
+                let _ = try ublk_submit_commits_raw(entry.handle, queued)
+                queued = 0u32
+            }
         }
         handled = handled + 1u64
     }

@@ -17,7 +17,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/file.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -574,4 +578,34 @@ int32_t ichor_poll_fds(const int32_t *fds, size_t n, int32_t timeout_ms, uint8_t
     }
     if (pfds != stack_pfds) free(pfds);
     return rc;
+}
+
+int32_t ichor_eventfd_new(int32_t *out_fd) {
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (fd < 0) {
+        set_err("eventfd failed", errno);
+        return -1;
+    }
+    *out_fd = fd;
+    return 0;
+}
+
+void ichor_eventfd_signal(int32_t fd) {
+    if (fd < 0) return;
+    uint64_t one = 1;
+    ssize_t n = write(fd, &one, sizeof(one));
+    (void)n;
+}
+
+void ichor_eventfd_drain(int32_t fd) {
+    if (fd < 0) return;
+    uint64_t val = 0;
+    ssize_t n = read(fd, &val, sizeof(val));
+    (void)n;
+}
+
+void ichor_malloc_trim(void) {
+#if defined(__GLIBC__)
+    (void)malloc_trim(0);
+#endif
 }

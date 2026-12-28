@@ -1147,6 +1147,16 @@ priv fn PoolStore.cache_insert(mut s: PoolStore, cache_key: u64, move plain: Vec
     s.extent_cache.insert(cache_key, move plain)
 }
 
+/// Evicts cached clean extents on idle/standby nodes so glibc malloc_trim can
+/// return burst memory pages cleanly to the OS.
+pub fn PoolStore.trim_idle_caches(mut s: PoolStore) {
+    if !s.extent_cache.is_empty() {
+        s.extent_cache = Map.new<u64, Vec<u8>>()
+        s.cache_ring.clear()
+        s.cache_ring_pos = 0u64
+    }
+}
+
 /// Reads and verifies one logical extent, returning a freshly allocated extent-sized buffer.
 /// Uses a bounded ring-evicted cache of already-verified extents to accelerate
 /// hot 4K random reads and sub-extent RMW writes.

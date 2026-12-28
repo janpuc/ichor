@@ -164,7 +164,7 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csipb.CreateVolumeReques
 		return nil, err
 	}
 
-	_ = d.RefreshPeersFromCRDs(ctx)
+	_ = d.RefreshPeersFromCRDsIfStale(ctx, 30*time.Second)
 	if req.GetVolumeContentSource() != nil {
 		_ = d.HydrateFromCRDs(ctx)
 	}
@@ -392,10 +392,17 @@ func prependNode(nodes []NodePeer, first NodePeer, limit int) []NodePeer {
 
 func (d *Driver) toCSIVolume(rec *volumeRecord) *csipb.Volume {
 	var topo []*csipb.Topology
-	if rec.AccessMode != "RWX" && rec.ReplMode == "local" && rec.PrimaryNode != "" {
-		topo = []*csipb.Topology{{
-			Segments: map[string]string{TopologyNodeKey: rec.PrimaryNode},
-		}}
+	if rec.AccessMode != "RWX" {
+		// Advertise all replica nodes in AccessibleTopology so Kubernetes always
+		// schedules pods directly onto a node holding a local replica (avoiding
+		// accidental remote-attach) while permitting failover across replicas.
+		for _, nodeName := range rec.allNodes() {
+			if nodeName != "" {
+				topo = append(topo, &csipb.Topology{
+					Segments: map[string]string{TopologyNodeKey: nodeName},
+				})
+			}
+		}
 	}
 	vol := &csipb.Volume{
 		VolumeId:           rec.ID,
@@ -490,7 +497,7 @@ func (d *Driver) ControllerPublishVolume(ctx context.Context, req *csipb.Control
 		return nil, err
 	}
 
-	_ = d.RefreshPeersFromCRDs(ctx)
+	_ = d.RefreshPeersFromCRDsIfStale(ctx, 30*time.Second)
 	d.ensureVolumeHydrated(ctx, volID)
 
 	d.mu.Lock()
@@ -691,7 +698,7 @@ func (d *Driver) ListVolumes(_ context.Context, req *csipb.ListVolumesRequest) (
 }
 
 func (d *Driver) GetCapacity(ctx context.Context, req *csipb.GetCapacityRequest) (*csipb.GetCapacityResponse, error) {
-	_ = d.RefreshPeersFromCRDs(ctx)
+	_ = d.RefreshPeersFromCRDsIfStale(ctx, 60*time.Second)
 	d.mu.RLock()
 	var targets []NodePeer
 	if topo := req.GetAccessibleTopology(); topo != nil {

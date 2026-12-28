@@ -23,7 +23,7 @@ import (
 
 const (
 	DriverName      = "ichor.janpuc.com"
-	DriverVersion   = "0.2.13"
+	DriverVersion   = "0.2.14"
 	TopologyNodeKey = "topology.ichor.janpuc.com/node"
 
 	ParamReplMode     = "ichor.janpuc.com/replication"
@@ -107,9 +107,11 @@ type Driver struct {
 	metrics      *Metrics
 	server       *grpc.Server
 
-	mu          sync.RWMutex
-	peers       map[string]NodePeer
-	peersSynced map[string]string
+	mu               sync.RWMutex
+	peers            map[string]NodePeer
+	lastPeersRefresh time.Time
+	lastVolsRefresh  time.Time
+	peersSynced      map[string]string
 	downStrikes map[string]int
 	volumes     map[string]*volumeRecord
 	volByName  map[string]string
@@ -307,16 +309,28 @@ func (d *Driver) RefreshPeersFromCRDs(ctx context.Context) error {
 		})
 	}
 	d.SetPeers(peers)
+	d.mu.Lock()
+	d.lastPeersRefresh = time.Now()
+	d.mu.Unlock()
 	return nil
 }
 
-// HydrateFromCRDs restores volume and snapshot metadata across HA controller replicas.
-func (d *Driver) HydrateFromCRDs(ctx context.Context) error {
-	vols, err := d.crds.ListVolumes(ctx)
-	if err != nil {
-		return err
+// RefreshPeersFromCRDsIfStale skips API server LIST calls while the cached
+// peer table is fresh, cutting steady-state Kubernetes API reads by >95%.
+func (d *Driver) RefreshPeersFromCRDsIfStale(ctx context.Context, maxAge time.Duration) error {
+	d.mu.RLock()
+	fresh := len(d.peers) > 0 && time.Since(d.lastPeersRefresh) < maxAge
+	d.mu.RUnlock()
+	if fresh {
+		return nil
 	}
-	snaps, err := d.crds.ListSnapshots(ctx)
+	return d.RefreshPeersFromCRDs(ctx)
+}
+
+// HydrateVolumesFromCRDs restores and synchronizes IchorVolume metadata across
+// HA controller replicas without listing IchorSnapshots.
+func (d *Driver) HydrateVolumesFromCRDs(ctx context.Context) error {
+	vols, err := d.crds.ListVolumes(ctx)
 	if err != nil {
 		return err
 	}
@@ -374,6 +388,22 @@ func (d *Driver) HydrateFromCRDs(ctx context.Context) error {
 			PublishedTo:  pub,
 		}
 	}
+	d.lastVolsRefresh = time.Now()
+	d.metrics.SetCounts(len(d.volumes), len(d.snapshots))
+	return nil
+}
+
+// HydrateFromCRDs restores volume and snapshot metadata across HA controller replicas.
+func (d *Driver) HydrateFromCRDs(ctx context.Context) error {
+	if err := d.HydrateVolumesFromCRDs(ctx); err != nil {
+		return err
+	}
+	snaps, err := d.crds.ListSnapshots(ctx)
+	if err != nil {
+		return err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	for _, se := range snaps {
 		if _, exists := d.snapshots[se.Spec.SnapshotID]; exists {
 			continue
@@ -406,7 +436,7 @@ func (d *Driver) StartWitnessLoop(ctx context.Context) {
 	case <-time.After(3 * time.Second):
 		d.reconcileWitnessOnce(ctx)
 	}
-	ticker := time.NewTicker(15 * time.Second)
+	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
@@ -545,8 +575,13 @@ func (d *Driver) promoteVolumePrimary(
 }
 
 func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
-	_ = d.RefreshPeersFromCRDs(ctx)
-	_ = d.HydrateFromCRDs(ctx)
+	_ = d.RefreshPeersFromCRDsIfStale(ctx, 180*time.Second)
+	d.mu.RLock()
+	needVolRefresh := len(d.volumes) == 0 || time.Since(d.lastVolsRefresh) >= 120*time.Second
+	d.mu.RUnlock()
+	if needVolRefresh {
+		_ = d.HydrateVolumesFromCRDs(ctx)
+	}
 	d.mu.RLock()
 	peersCopy := make(map[string]NodePeer, len(d.peers))
 	for k, v := range d.peers {
@@ -628,7 +663,9 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 			alive[pr.name] = true
 		} else {
 			d.downStrikes[pr.name]++
-			if d.downStrikes[pr.name] >= 3 {
+			// Invalidate cached peer IPs immediately if a node pod restarted with a new IP
+			d.lastPeersRefresh = time.Time{}
+			if d.downStrikes[pr.name] >= 2 {
 				confirmedDown[pr.name] = true
 			}
 		}

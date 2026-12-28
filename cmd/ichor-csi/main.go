@@ -322,7 +322,7 @@ func registerNodeLoop(
 	}
 
 	syncOnce()
-	ticker := time.NewTicker(60 * time.Second)
+	ticker := time.NewTicker(300 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {

@@ -34,6 +34,10 @@ pub shareable extern service IchorSys {
     priv fn ichor_tcp_accept(listen_fd: i32, timeout_ms: i32, mut out_fd: i32) -> i32 = "ichor_tcp_accept";
     priv fn ichor_tcp_connect(host: [u8], port: u16, timeout_ms: i32, mut out_fd: i32) -> i32 = "ichor_tcp_connect";
     priv fn ichor_poll_fds(fds: [i32], timeout_ms: i32, mut out_ready: [u8]) -> i32 = "ichor_poll_fds";
+    priv fn ichor_eventfd_new(mut out_fd: i32) -> i32 = "ichor_eventfd_new";
+    priv fn ichor_eventfd_signal(fd: i32) = "ichor_eventfd_signal";
+    priv fn ichor_eventfd_drain(fd: i32) = "ichor_eventfd_drain";
+    priv fn ichor_malloc_trim() = "ichor_malloc_trim";
     priv fn ichor_ublk_last_error(mut buf: [u8]) -> u64 = "ichor_ublk_last_error";
     priv fn ichor_ublk_available() -> i32 = "ichor_ublk_available";
     priv fn ichor_ublk_device_state(dev_id: u32) -> i32 = "ichor_ublk_device_state";
@@ -111,6 +115,24 @@ pub fn realtime_secs() -> u64 needs { IchorSys } {
 
 pub fn sleep_ms(ms: u64) needs { IchorSys } {
     IchorSys.ichor_sleep_ms(ms)
+}
+
+pub fn eventfd_new() -> RawFd needs { IchorSys } fails { EngineError } {
+    let fd: i32 = -1
+    sys_check(IchorSys.ichor_eventfd_new(mut fd), "io")?
+    RawFd { raw: fd }
+}
+
+pub fn eventfd_signal(fd: RawFd) needs { IchorSys } {
+    IchorSys.ichor_eventfd_signal(fd.raw)
+}
+
+pub fn eventfd_drain(fd: RawFd) needs { IchorSys } {
+    IchorSys.ichor_eventfd_drain(fd.raw)
+}
+
+pub fn malloc_trim() needs { IchorSys } {
+    IchorSys.ichor_malloc_trim()
 }
 
 pub fn fd_open(path: str, flags: u32) -> RawFd needs { IchorSys } fails { EngineError } {
