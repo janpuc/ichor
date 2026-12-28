@@ -163,8 +163,19 @@ func (d *Driver) NodeStageVolume(ctx context.Context, req *csipb.NodeStageVolume
 				return nil, status.Errorf(codes.Internal, "format %s as %s: %v", att.DevicePath, fsType, err)
 			}
 			var mountOpts []string
+			hasDiscardOpt := false
 			if m := req.GetVolumeCapability().GetMount(); m != nil {
-				mountOpts = append(mountOpts, m.GetMountFlags()...)
+				for _, opt := range m.GetMountFlags() {
+					mountOpts = append(mountOpts, opt)
+					if opt == "discard" || opt == "nodiscard" || strings.HasPrefix(opt, "discard=") {
+						hasDiscardOpt = true
+					}
+				}
+			}
+			// Enable online TRIM/DISCARD on ext4/xfs so deleted files automatically
+			// return thin-provisioned compressed extents to the ichor pool via GC.
+			if !hasDiscardOpt && (fsType == "ext4" || fsType == "xfs") {
+				mountOpts = append(mountOpts, "discard")
 			}
 			if err := mountDevice(att.DevicePath, stagingPath, fsType, mountOpts); err != nil {
 				return nil, status.Errorf(codes.Internal, "mount %s -> %s: %v", att.DevicePath, stagingPath, err)

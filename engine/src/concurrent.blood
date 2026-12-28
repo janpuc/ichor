@@ -842,6 +842,99 @@ priv fn flush_store_locked(dm: view std.sync.Mutex<EngineDaemon>) needs { IchorS
 
 /// Zero-allocation local ublk read: reads into the daemon's reusable buffer
 /// and copies directly into the ublk shared memory tag buffer (pure memcpy, zero syscalls).
+/// Attempts transparent bitrot self-healing by fetching the extent-aligned
+/// range from a healthy replica peer outside `dm`, rewriting it locally with
+/// fresh checksums + WAL durability, and returning the exact requested slice.
+priv fn try_self_heal_range_from_peers(
+    dm: view std.sync.Mutex<EngineDaemon>,
+    vol_id: str,
+    off: u64,
+    len: u64,
+    key: [u8],
+) -> Vec<u8> needs { IchorSys } fails { EngineError } {
+    let meta = dm.with { mut d =>
+        let peers = match d.vol_peers.lookup(vol_id) {
+            .Some(ps) => ps,
+            .None => [],
+        }
+        let vsize = match d.store.volumes.get_view(vol_id) {
+            .Some(v) => v.size_bytes,
+            .None => 0u64,
+        }
+        (move peers, d.store.extent_size, vsize)
+    }
+    let peers = meta.0
+    let esz = meta.1
+    let vsize = meta.2
+    if peers.is_empty() || esz == 0u64 || vsize == 0u64 || len == 0u64 {
+        fail EngineError { code: "bitrot", message: "no healthy peer available to self-heal ${vol_id}" }
+    }
+
+    let first_lba = off / esz
+    let last_lba = (off + len - 1u64) / esz
+    let aligned_off = first_lba * esz
+    let raw_end = (last_lba + 1u64) * esz
+    let aligned_end = if raw_end > vsize { vsize } else { raw_end }
+    let aligned_len = aligned_end - aligned_off
+    let last_err = EngineError { code: "bitrot", message: "all peers failed during bitrot self-heal for ${vol_id}" }
+
+    for peer in peers {
+        let rres = try remote_read_concurrent(dm, peer.host, peer.port, vol_id, aligned_off, aligned_len.to_u32(), key)
+        match rres {
+            .Ok(healed) => {
+                let wres: Result<(), EngineError> = dm.with { mut d =>
+                    try {
+                        d.store.write_range(vol_id, aligned_off, healed.view_of(), true)?
+                        d.bitrot_heals = d.bitrot_heals + 1u64
+                    }
+                }
+                match wres {
+                    .Ok(_) => {
+                        let start = off - aligned_off
+                        return copy_slice_vec(healed.view_of()[start..(start + len)])
+                    }
+                    .Err(e) => {
+                        last_err = e
+                    }
+                }
+            }
+            .Err(e) => {
+                last_err = e
+            }
+        }
+    }
+    fail last_err
+}
+
+/// Concurrent local read with automatic replica bitrot self-healing.
+pub fn read_volume_concurrent_keyed(
+    dm: view std.sync.Mutex<EngineDaemon>,
+    vol_id: str,
+    off: u64,
+    len: u64,
+    key: [u8],
+) -> Vec<u8> needs { IchorSys } fails { EngineError } {
+    let rres = dm.with { mut d =>
+        try {
+            let t0 = monotonic_ns()
+            let buf = make_zero_vec(len)
+            d.store.read_range(vol_id, off, mut buf.view_of_mut())?
+            d.read_hist.observe((monotonic_ns() - t0) / 1000u64)
+            buf
+        }
+    }
+    match rres {
+        .Ok(b) => b,
+        .Err(err) => {
+            if err.code == "bitrot" || err.code == "corrupt" {
+                try_self_heal_range_from_peers(dm, vol_id, off, len, key)?
+            } else {
+                fail err
+            }
+        }
+    }
+}
+
 priv fn read_volume_to_ublk_locked(
     dm: view std.sync.Mutex<EngineDaemon>,
     vol_id: str,
@@ -849,6 +942,7 @@ priv fn read_volume_to_ublk_locked(
     len: u64,
     handle: u64,
     tag: u16,
+    key: [u8],
 ) needs { IchorSys } fails { EngineError } {
     let rres = dm.with { mut d =>
         try {
@@ -862,7 +956,17 @@ priv fn read_volume_to_ublk_locked(
             ublk_write_buf_raw(handle, tag, d.ublk_read_buf.view_of()[0u64..len])?
         }
     }
-    match rres { .Ok(_) => {}, .Err(e) => fail e }
+    match rres {
+        .Ok(_) => {},
+        .Err(err) => {
+            if err.code == "bitrot" || err.code == "corrupt" {
+                let healed = try_self_heal_range_from_peers(dm, vol_id, off, len, key)?
+                ublk_write_buf_raw(handle, tag, healed.view_of())?
+            } else {
+                fail err
+            }
+        }
+    }
 }
 
 priv fn read_volume_locked(
@@ -1455,7 +1559,7 @@ priv fn service_ublk_io_concurrent(
                 let data = remote_read_concurrent(dm, remote_host, remote_port, vol_id, req.offset, req.len, key)?
                 ublk_write_buf_raw(handle, req.tag, data.view_of())?
             } else {
-                read_volume_to_ublk_locked(dm, vol_id, req.offset, len_u64, handle, req.tag)?
+                read_volume_to_ublk_locked(dm, vol_id, req.offset, len_u64, handle, req.tag, key)?
             }
         }
         return match res {

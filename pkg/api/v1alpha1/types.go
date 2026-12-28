@@ -83,7 +83,7 @@ type IchorVolumeStatus struct {
 	Phase           string   `json:"phase"`
 	AttachedNode    string   `json:"attachedNode,omitempty"`
 	HealthyReplicas []string `json:"healthyReplicas,omitempty"`
-	Degraded        bool     `json:"degraded,omitempty"`
+	Degraded        bool     `json:"degraded"`
 	Message         string   `json:"message,omitempty"`
 }
 

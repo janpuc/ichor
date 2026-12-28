@@ -2,8 +2,8 @@ apiVersion: v2
 name: ichor
 description: High-performance crash-isolated Kubernetes CSI block storage engine written in Blood on Linux ublk and io_uring
 type: application
-version: 0.2.16
-appVersion: "0.2.16"
+version: 0.3.0
+appVersion: "0.3.0"
 home: https://github.com/janpuc/ichor
 sources:
   - https://github.com/janpuc/ichor

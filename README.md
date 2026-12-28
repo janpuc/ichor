@@ -10,14 +10,14 @@ It runs on stock Linux `6.18+` (including stock Talos Linux) with **zero out-of-
 
 Most Kubernetes storage options force a painful trade-off on compact clusters (3 to 12 nodes, 16 to 64 GiB RAM, 1 to 10 GbE LAN):
 
-| Capability | **ichor** (`v0.2.3`) | LVM + DRBD (`miroir` / LINSTOR) | Rook-Ceph |
+| Capability | **ichor** (`v0.3.0`) | LVM + DRBD (`miroir` / LINSTOR) | Rook-Ceph |
 | :--- | :--- | :--- | :--- |
 | **Out-of-tree kernel modules** | **None** (stock in-tree `ublk_drv` + `io_uring`) | Required (DRBD kernel extension) | None (in-tree `rbd` / `cephfs`) |
 | **Crash isolation** | Userspace daemon with `UBLK_F_USER_RECOVERY` | In-kernel DRBD | Userspace OSDs |
 | **3-node idle footprint** | **~38 MiB RAM / ~8 mCores CPU** | ~300 MiB RAM / ~123 mCores CPU | 4 to 12+ GiB RAM / 2 to 6 CPU cores |
 | **Access modes** | `RWO`, `RWOP`, `Block`, **native `RWX`** | `RWO`, `RWOP`, `Block` (no `RWX`) | `RWO`, `Block`, `RWX`, S3 |
 | **Inline compression** | **Yes** (SIMD `libzstd`, ~2.3x to 3.0x) | No | Optional (BlueStore) |
-| **Bitrot protection** | **Yes** (SSE4.2 `CRC32C` + `xxHash64` + scrub) | No | Yes (per-object + deep scrub) |
+| **Bitrot protection** | **Yes** (SSE4.2 `CRC32C` + `xxHash64` + transparent replica self-heal + weekly scrub) | No | Yes (per-object + deep scrub) |
 | **Encryption** | **ChaCha20-Poly1305** in transit + optional at rest | None by default | msgr2 + optional LUKS |
 | **1 GbE replicated writes** | **1.7x to 6.4x faster than DRBD** | Uncompressed wire traffic | Recovery storms saturate 1 GbE |
 | **O(1) snapshots and clones** | **Yes** (`VolumeSnapshot` CSI) | Yes (LVM thin) | Yes |
@@ -70,8 +70,8 @@ Measured on a live 3-node Talos Linux `6.18.67` cluster (`16 GiB` RAM per node, 
 `ichor-engine` (the Blood `ublk` data plane) and `ichor-node` (the CSI mount/unmount daemon) run as separate DaemonSets. When `ichor-engine` upgrades or restarts, `/dev/ublkbN` devices quiesce in the kernel (`UBLK_F_USER_RECOVERY` + `UBLK_F_USER_RECOVERY_REISSUE`) while pods keep their mounts open, then reconnect cleanly in milliseconds when the new `ichor-engine` pod starts.
 
 ### Storage Engine Design (`engine/`)
-- **Copy-on-Write Extent Store**: Configurable `4` to `64 KiB` extents (default `16 KiB`), append-only segments, bounded write-back dirty extent cache (strictly flushed in data-then-WAL `fdatasync` order on every `REQ_OP_FLUSH` and `REQ_OP_FUA`), and ring-evicted clean read cache.
-- **Native SIMD Fast Path**: Runtime-detected SSE4.2 hardware `crc32q` framing, native `xxHash64` payload verification, runtime-loaded SIMD `libzstd` level 1 compression with incompressible block bypass and zero-extent collapse, plus pure RFC 8439 ChaCha20-Poly1305 AEAD.
+- **Copy-on-Write Extent Store**: Configurable `4` to `64 KiB` extents (default `16 KiB`), append-only segments, bounded write-back dirty extent cache (strictly flushed in data-then-WAL `fdatasync` order on every `REQ_OP_FLUSH` and `REQ_OP_FUA`), ring-evicted clean read cache, and automatic `ext4`/`xfs` `discard` TRIM reclamation into online GC compaction.
+- **Native SIMD Fast Path & Self-Healing Integrity**: Runtime-detected SSE4.2 hardware `crc32q` framing, native `xxHash64` payload verification, runtime-loaded SIMD `libzstd` level 1 compression with incompressible block bypass and zero-extent collapse, pure RFC 8439 ChaCha20-Poly1305 AEAD, transparent replica bitrot self-healing on corrupt reads, and weekly background bitrot scrubbing (`--scrub-interval-secs`).
 - **Dual Pool Backends**:
   - **Directory-backed pools** (`poolMode: dir`, e.g. `/var/lib/ichor/pool`) for side-by-side adoption on existing nodes without repartitioning.
   - **Raw block device pools** (`poolMode: block`, e.g. `/dev/disk/by-partlabel/ichor-nvme`) with free-slot tracking, proactive compaction before slot reuse, and automatic WAL checkpointing.
@@ -105,7 +105,7 @@ Install directly from GHCR:
 
 ```bash
 helm upgrade --install ichor oci://ghcr.io/janpuc/charts/ichor \
-  --version 0.2.3 \
+  --version 0.3.0 \
   --namespace ichor-system \
   --create-namespace \
   --set node.poolPath=/var/lib/ichor/pool \
@@ -126,7 +126,7 @@ spec:
     mediaType: application/vnd.cncf.helm.chart.content.v1.tar+gzip
     operation: copy
   ref:
-    tag: 0.2.3
+    tag: 0.3.0
   url: oci://ghcr.io/janpuc/charts/ichor
 ---
 apiVersion: helm.toolkit.fluxcd.io/v2
@@ -224,28 +224,26 @@ By default the chart creates five `StorageClass`es and one `VolumeSnapshotClass`
 
 ## CLI (`ichorctl`)
 
-`ichorctl` is bundled inside the container image and talks to either a local engine Unix socket (`--sock`) or any node's HTTP bridge (`--agent http://<pod-ip>:7421`):
+`ichorctl` is bundled inside the container image and auto-discovers cluster nodes via kubeconfig / in-cluster config for cluster-wide operations, or targets a specific node via `--sock` or `--agent http://<pod-ip>:7421`:
 
 ```bash
-# Inspect pools, extent size, compression ratio, ublk recoveries, and checksum errors
-ichorctl --agent http://10.42.1.14:7421 pools
+# Cluster-wide pool summary across all nodes (capacity, compression, heals, checksum errors)
+ichorctl status
 
-# List volumes on a node or specific named pool
-ichorctl --agent http://10.42.1.14:7421 --pool fast volumes
+# Cluster-wide volume inventory (primary, replicas, epoch, logical/physical bytes, ratio)
+ichorctl volumes
 
-# Run a full online CRC32C + xxHash64 bitrot scrub (bypasses RAM cache)
+# Live replica management (zero pod downtime)
+ichorctl add-replica <volume-id> <target-node>
+ichorctl remove-replica <volume-id> <node>
+ichorctl evacuate <node>
+
+# Node-level diagnostics and maintenance
+ichorctl --agent http://10.42.1.14:7421 --pool fast pools
 ichorctl --agent http://10.42.1.14:7421 scrub
-
-# Trigger online segment compaction / garbage collection
 ichorctl --agent http://10.42.1.14:7421 gc --min-dead-pct 40
-
-# Inspect async replication lag
 ichorctl --agent http://10.42.1.14:7421 lag
-
-# Trigger an immediate delta hash-diff resync to a peer
 ichorctl --agent http://10.42.1.14:7421 resync <volume-id> <peer-host:7420>
-
-# Manual failover with monotonic epoch fencing
 ichorctl --agent http://10.42.1.14:7421 failover --epoch 3 --degraded <volume-id>
 ```
 
@@ -255,9 +253,9 @@ ichorctl --agent http://10.42.1.14:7421 failover --epoch 3 --degraded <volume-id
 
 Both `ichor-engine` (`:9420/metrics`) and `ichor-csi` (`:9421/metrics`) expose Prometheus metrics, with an opt-in `ServiceMonitor`, `PrometheusRule`, and bundled Grafana dashboard (`monitoring.dashboards.enabled: true`, supporting both Grafana sidecar ConfigMaps and `grafana.integreatly.org/v1beta1` `GrafanaDashboard` via `monitoring.dashboards.grafanaOperator.enabled: true`) included in the Helm chart:
 
-- Pool capacity, logical vs physical bytes, compression ratio
+- Pool capacity, logical vs physical bytes, compression ratio, plus per-volume metrics (`ichor_volume_logical_bytes`, `ichor_volume_physical_bytes`, `ichor_volume_size_bytes`, `ichor_volume_epoch`)
 - Read/write/flush/discard counters and latency histograms (`ichor_io_read_latency_seconds`, `ichor_io_write_latency_seconds`)
-- Checksum errors (`ichor_checksum_errors_total`) and torn WAL recoveries (`ichor_wal_torn_recovered_total`)
+- Checksum errors (`ichor_checksum_errors_total`), transparent replica self-heals (`ichor_bitrot_heals_total`), background scrubs (`ichor_scrubs_total`), and torn WAL recoveries (`ichor_wal_torn_recovered_total`)
 - Replication lag, bytes sent, fenced stale writes, dirty peers, and completed delta rebuilds (`ichor_replication_rebuilds_total`)
 - Active `ublk` devices and successful `UBLK_F_USER_RECOVERY` reconnects (`ichor_ublk_recoveries_total`)
 - Zero-churn CRD status patch counter (`ichor_csi_crd_status_patches_total`)

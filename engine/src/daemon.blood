@@ -56,6 +56,8 @@ pub struct EngineDaemon {
     pub async_queue: Vec<AsyncPendingExtent>
     pub ublk_read_buf: Vec<u8>
     pub ublk_recoveries: u64
+    pub bitrot_heals: u64
+    pub scrubs_total: u64
     pub last_async_flush_ns: u64
     pub shutting_down: bool
 }
@@ -110,6 +112,8 @@ pub fn EngineDaemon.open(
         async_queue: [],
         ublk_read_buf: make_zero_vec(DEFAULT_UBLK_MAX_IO_BYTES.to_u64()),
         ublk_recoveries: 0u64,
+        bitrot_heals: 0u64,
+        scrubs_total: 0u64,
         last_async_flush_ns: monotonic_ns(),
         shutting_down: false,
     }
@@ -811,6 +815,12 @@ pub fn EngineDaemon.render_prometheus_metrics(d: EngineDaemon) -> str needs { Ic
     out.push_str("# HELP ichor_checksum_errors_total Total CRC32C or xxHash64 checksum errors detected\n")
     out.push_str("# TYPE ichor_checksum_errors_total counter\n")
     out.push_str("ichor_checksum_errors_total{node=\"${node}\"} ${st.checksum_errors}\n")
+    out.push_str("# HELP ichor_bitrot_heals_total Total corrupt extents transparently self-healed from healthy replicas\n")
+    out.push_str("# TYPE ichor_bitrot_heals_total counter\n")
+    out.push_str("ichor_bitrot_heals_total{node=\"${node}\"} ${d.bitrot_heals}\n")
+    out.push_str("# HELP ichor_scrubs_total Total completed background or on-demand bitrot scrubs\n")
+    out.push_str("# TYPE ichor_scrubs_total counter\n")
+    out.push_str("ichor_scrubs_total{node=\"${node}\"} ${d.scrubs_total}\n")
     out.push_str("# HELP ichor_wal_torn_recovered_total Torn WAL records safely skipped on recovery\n")
     out.push_str("# TYPE ichor_wal_torn_recovered_total counter\n")
     out.push_str("ichor_wal_torn_recovered_total{node=\"${node}\"} ${st.wal_torn_recovered}\n")
@@ -851,6 +861,35 @@ pub fn EngineDaemon.render_prometheus_metrics(d: EngineDaemon) -> str needs { Ic
     // Emit read and write latency histograms in seconds
     emit_hist(mut out, "ichor_io_read_latency_seconds", node, d.read_hist)
     emit_hist(mut out, "ichor_io_write_latency_seconds", node, d.write_hist)
+
+    // Emit per-volume size, logical/physical bytes, and epoch gauges for Grafana drilldown
+    out.push_str("# HELP ichor_volume_size_bytes Provisioned virtual size of a volume in bytes\n")
+    out.push_str("# TYPE ichor_volume_size_bytes gauge\n")
+    out.push_str("# HELP ichor_volume_logical_bytes Allocated logical extent bytes of a volume\n")
+    out.push_str("# TYPE ichor_volume_logical_bytes gauge\n")
+    out.push_str("# HELP ichor_volume_physical_bytes Compressed physical bytes on disk for a volume\n")
+    out.push_str("# TYPE ichor_volume_physical_bytes gauge\n")
+    out.push_str("# HELP ichor_volume_epoch Current fencing epoch of a volume\n")
+    out.push_str("# TYPE ichor_volume_epoch gauge\n")
+    for k in d.store.volumes.keys_view() {
+        if d.store.volumes.get_view(k) is .Some(v) {
+            let mode_s = repl_mode_name(v.repl_mode)
+            let logical = v.extents.len() * d.store.extent_size
+            let physical: u64 = 0u64
+            for lba in v.extents.keys_view() {
+                if v.extents.lookup(lba) is .Some(er) {
+                    if er.codec != CODEC_ZERO {
+                        physical = physical + EXTENT_HEADER_LEN + er.stored_len.to_u64()
+                    }
+                }
+            }
+            let labels = "node=\"${node}\",volume=\"${v.id}\",repl_mode=\"${mode_s}\""
+            out.push_str("ichor_volume_size_bytes{${labels}} ${v.size_bytes}\n")
+            out.push_str("ichor_volume_logical_bytes{${labels}} ${logical}\n")
+            out.push_str("ichor_volume_physical_bytes{${labels}} ${physical}\n")
+            out.push_str("ichor_volume_epoch{${labels}} ${v.epoch}\n")
+        }
+    }
 
     out.to_str() catch { _ => "" }
 }
@@ -944,7 +983,7 @@ pub fn EngineDaemon.handle_ipc_request(mut d: EngineDaemon, line: str) -> str ne
 
     if op == "pool_info" {
         let st = d.store.stats()
-        let body = "{\"node\":\"${json_escape(d.node_name)}\",\"pool_mode\":${d.store.pool_mode},\"extent_size\":${st.extent_size},\"capacity_bytes\":${st.total_capacity_bytes},\"available_bytes\":${st.available_bytes},\"logical_bytes\":${st.logical_bytes},\"physical_bytes\":${st.physical_bytes},\"volume_count\":${st.volume_count},\"snapshot_count\":${st.snapshot_count},\"segment_count\":${st.segment_count},\"reads_total\":${st.reads_total},\"writes_total\":${st.writes_total},\"flushes_total\":${st.flushes_total},\"discards_total\":${st.discards_total},\"checksum_errors\":${st.checksum_errors},\"gc_runs\":${st.gc_runs},\"gc_reclaimed_bytes\":${st.gc_reclaimed_bytes},\"wal_torn_recovered\":${st.wal_torn_recovered},\"repl_lag_extents\":${d.repl_metrics.lag_extents},\"repl_lag_ms\":${d.repl_metrics.lag_ms},\"repl_bytes_sent\":${d.repl_metrics.bytes_sent},\"repl_errors\":${d.repl_metrics.errors},\"ublk_active\":${d.ublk_devices.len()},\"ublk_recoveries\":${d.ublk_recoveries}}"
+        let body = "{\"node\":\"${json_escape(d.node_name)}\",\"pool_mode\":${d.store.pool_mode},\"extent_size\":${st.extent_size},\"capacity_bytes\":${st.total_capacity_bytes},\"available_bytes\":${st.available_bytes},\"logical_bytes\":${st.logical_bytes},\"physical_bytes\":${st.physical_bytes},\"volume_count\":${st.volume_count},\"snapshot_count\":${st.snapshot_count},\"segment_count\":${st.segment_count},\"reads_total\":${st.reads_total},\"writes_total\":${st.writes_total},\"flushes_total\":${st.flushes_total},\"discards_total\":${st.discards_total},\"checksum_errors\":${st.checksum_errors},\"bitrot_heals\":${d.bitrot_heals},\"scrubs_total\":${d.scrubs_total},\"gc_runs\":${st.gc_runs},\"gc_reclaimed_bytes\":${st.gc_reclaimed_bytes},\"wal_torn_recovered\":${st.wal_torn_recovered},\"repl_lag_extents\":${d.repl_metrics.lag_extents},\"repl_lag_ms\":${d.repl_metrics.lag_ms},\"repl_bytes_sent\":${d.repl_metrics.bytes_sent},\"repl_errors\":${d.repl_metrics.errors},\"ublk_active\":${d.ublk_devices.len()},\"ublk_recoveries\":${d.ublk_recoveries}}"
         return ok_json(body)
     }
 

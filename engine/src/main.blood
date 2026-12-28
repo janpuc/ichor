@@ -34,6 +34,7 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
     let node_name = arg_value(args, "--node-name", "local")
     let seg_mb = std.num.parse_u64(arg_value(args, "--segment-mb", "64")) catch { _ => 64u64 }
     let extent_kb = std.num.parse_u64(arg_value(args, "--extent-kb", "16")) catch { _ => 16u64 }
+    let scrub_interval_secs = std.num.parse_u64(arg_value(args, "--scrub-interval-secs", "604800")) catch { _ => 604800u64 }
     let repl_key_file = arg_value(args, "--repl-key-file", "")
     let extent_bytes: u32 = if extent_kb == 4u64 || extent_kb == 8u64 || extent_kb == 16u64 || extent_kb == 32u64 || extent_kb == 64u64 {
         (extent_kb * 1024u64).to_u32()
@@ -110,14 +111,16 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
             }
         }
 
-        // Lane 4: Dedicated background timers (dirty flush, async replication, delta rebuild, GC, heap trim)
+        // Lane 4: Dedicated background timers (dirty flush, async replication, delta rebuild, GC, weekly scrub, heap trim)
         // Uses cooperative `std.tasks.sleep` so this lane lends its PoolTasks thread while sleeping.
+        let scrub_interval_ns = scrub_interval_secs * 1000000000u64
         let bg_task = fork {
             let last_gc_ns = monotonic_ns()
             let last_dirty_ns = monotonic_ns()
             let last_rebuild_ns = monotonic_ns()
             let last_trim_ns = monotonic_ns()
             let last_idle_cache_ns = monotonic_ns()
+            let last_scrub_ns = monotonic_ns()
             while !stop_flag.load(std.sync.Ordering.Acquire) && !stop_requested() {
                 let _ = try std.tasks.sleep(std.time.millis(30))
                 let now = monotonic_ns()
@@ -139,6 +142,13 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
                 if now - last_gc_ns > 60000000000u64 {
                     let _ = dm.with { mut d => try d.store.compact_gc(50u64) }
                     last_gc_ns = now
+                }
+                if scrub_interval_ns > 0u64 && now - last_scrub_ns > scrub_interval_ns {
+                    dm.with { mut d =>
+                        let _ = d.store.scrub_all()
+                        d.scrubs_total = d.scrubs_total + 1u64
+                    }
+                    last_scrub_ns = now
                 }
                 if now - last_idle_cache_ns > 30000000000u64 {
                     dm.with { mut d =>

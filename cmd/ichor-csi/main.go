@@ -13,8 +13,12 @@ import (
 	"syscall"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/leaderelection"
+	"k8s.io/client-go/tools/leaderelection/resourcelock"
 
 	"github.com/janpuc/ichor/pkg/api/v1alpha1"
 	"github.com/janpuc/ichor/pkg/csi"
@@ -93,11 +97,15 @@ func main() {
 	}
 
 	var dyn dynamic.Interface
+	var kubeClient kubernetes.Interface
 	if cfg, err := rest.InClusterConfig(); err == nil {
 		if c, err := dynamic.NewForConfig(cfg); err == nil {
 			dyn = c
 		} else {
 			log.Printf("ichor-csi: dynamic client init failed (continuing without CRDs): %v", err)
+		}
+		if kc, err := kubernetes.NewForConfig(cfg); err == nil {
+			kubeClient = kc
 		}
 	}
 	crdStore := v1alpha1.NewStore(dyn, *namespace)
@@ -184,7 +192,7 @@ func main() {
 	if *mode == "controller" {
 		_ = drv.RefreshPeersFromCRDs(ctx)
 		_ = drv.HydrateFromCRDs(ctx)
-		go drv.StartWitnessLoop(ctx)
+		go runWitnessWithLeaderElection(ctx, kubeClient, *namespace, *nodeID, drv)
 	}
 
 	log.Printf("ichor-csi: starting mode=%s node=%s endpoint=%s", *mode, *nodeID, *endpoint)
@@ -330,6 +338,59 @@ func registerNodeLoop(
 			return
 		case <-ticker.C:
 			syncOnce()
+		}
+	}
+}
+
+func runWitnessWithLeaderElection(
+	ctx context.Context,
+	kc kubernetes.Interface,
+	namespace, identity string,
+	drv *csi.Driver,
+) {
+	if kc == nil {
+		drv.StartWitnessLoop(ctx)
+		return
+	}
+	if podName := os.Getenv("POD_NAME"); podName != "" {
+		identity = podName
+	}
+	lock := &resourcelock.LeaseLock{
+		LeaseMeta: metav1.ObjectMeta{
+			Name:      "ichor-witness-leader",
+			Namespace: namespace,
+		},
+		Client: kc.CoordinationV1(),
+		LockConfig: resourcelock.ResourceLockConfig{
+			Identity: identity,
+		},
+	}
+	for ctx.Err() == nil {
+		leaderelection.RunOrDie(ctx, leaderelection.LeaderElectionConfig{
+			Lock:            lock,
+			ReleaseOnCancel: true,
+			LeaseDuration:   15 * time.Second,
+			RenewDeadline:   10 * time.Second,
+			RetryPeriod:     3 * time.Second,
+			Callbacks: leaderelection.LeaderCallbacks{
+				OnStartedLeading: func(lctx context.Context) {
+					log.Printf("ichor-witness: acquired leader lease (%s)", identity)
+					drv.StartWitnessLoop(lctx)
+				},
+				OnStoppedLeading: func() {
+					log.Printf("ichor-witness: lost leader lease (%s)", identity)
+				},
+				OnNewLeader: func(newLeader string) {
+					if newLeader != "" && newLeader != identity {
+						log.Printf("ichor-witness: standby (leader is %s)", newLeader)
+					}
+				},
+			},
+		})
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(2 * time.Second):
 		}
 	}
 }

@@ -34,6 +34,8 @@ type PoolInfo struct {
 	FlushesTotal     uint64 `json:"flushes_total"`
 	DiscardsTotal    uint64 `json:"discards_total"`
 	ChecksumErrors   uint64 `json:"checksum_errors"`
+	BitrotHeals      uint64 `json:"bitrot_heals"`
+	ScrubsTotal      uint64 `json:"scrubs_total"`
 	GcRuns           uint64 `json:"gc_runs"`
 	GcReclaimedBytes uint64 `json:"gc_reclaimed_bytes"`
 	WalTornRecovered uint64 `json:"wal_torn_recovered"`

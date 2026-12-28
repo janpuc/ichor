@@ -56,6 +56,10 @@ spec:
             - --namespace={{ .Release.Namespace }}
             - --share-image={{ include "ichor.image" . }}
           env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
             {{- range $k, $v := .Values.controller.env }}
             - name: {{ $k }}
               value: {{ $v | quote }}

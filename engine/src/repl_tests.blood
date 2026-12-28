@@ -625,3 +625,104 @@ test "chunked async flush streams >2x batch cap cleanly under encryption" {
         assert data_xxh64(got_last.view_of()) == data_xxh64(p_last.view_of())
     }
 }
+
+priv fn inject_bitrot_for_test(mp: view std.sync.Mutex<EngineDaemon>, vol_id: str) needs { IchorSys } {
+    mp.with { mut d =>
+        let _ = try d.store.flush()
+        if d.store.volumes.get_view(vol_id) is .Some(v) {
+            if v.extents.lookup(0u64) is .Some(er) {
+                if d.store.segments.get_view(er.seg_id) is .Some(seg) {
+                    let corrupt_byte: [u8; 4] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+                    let _ = try fd_pwrite_all(seg.fd, seg.slot_offset + er.offset + EXTENT_HEADER_LEN, corrupt_byte)
+                }
+            }
+        }
+        d.store.trim_idle_caches()
+    }
+}
+
+priv fn check_healed_metrics_for_test(mp: view std.sync.Mutex<EngineDaemon>) -> (u64, u64, str) needs { IchorSys } {
+    mp.with { mut d =>
+        (d.bitrot_heals, d.store.checksum_errors, d.render_prometheus_metrics())
+    }
+}
+
+priv fn verify_local_disk_after_heal(mp: view std.sync.Mutex<EngineDaemon>, vol_id: str, esz: u64) -> u64 needs { IchorSys } fails { EngineError } {
+    let res = mp.with { mut d =>
+        try {
+            d.store.trim_idle_caches()
+            let check = make_zero_vec(esz)
+            d.store.read_range(vol_id, 0u64, mut check.view_of_mut())?
+            data_xxh64(check.view_of())
+        }
+    }
+    match res { .Ok(h) => h, .Err(e) => fail e }
+}
+
+test "bitrot on local segment transparently self-heals from encrypted replica" {
+    provide { std.sys.Host, std.tasks.PoolTasks, IchorSys } {
+        let tmp_p = std.r#test.TempDir.with_prefix("ichor-heal-p-")?
+        let root_p = tmp_p.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move tmp_p) }
+
+        let tmp_s = std.r#test.TempDir.with_prefix("ichor-heal-s-")?
+        let root_s = tmp_s.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move tmp_s) }
+
+        let key_str = "ichor-bitrot-self-heal-test-key"
+        let key32 = crypto_sha256(key_str)
+
+        let dp = EngineDaemon.open("node-p", root_p, "dir", DEFAULT_EXTENT_SIZE, 4194304u64)?
+        dp.set_cluster_key(key_str)
+        let ds = EngineDaemon.open("node-s", root_s, "dir", DEFAULT_EXTENT_SIZE, 4194304u64)?
+        ds.set_cluster_key(key_str)
+
+        let (lfd_s, port_s) = tcp_listen("127.0.0.1", 0u16)?
+        let esz = DEFAULT_EXTENT_SIZE.to_u64()
+        dp.store.create_volume("heal-vol", 4u64 * esz, REPL_SYNC, true)?
+        dp.set_peers("heal-vol", move [PeerEndpoint { host: "127.0.0.1", port: port_s }])
+
+        let mp = std.sync.Mutex.new(move dp)
+        let ms = std.sync.Mutex.new(move ds)
+        let orig = make_pseudo_random(esz, 7777u64)
+
+        let res = scope {
+            let srv = fork {
+                run_repl_server_pool_keyed(ms, lfd_s, key32.view_of())
+            }
+            let runner = fork {
+                // 1. Sync-write extent 0 to primary + replica
+                write_volume_concurrent_keyed(mp, "heal-vol", 0u64, orig.view_of(), true, key32.view_of())?
+
+                // 2. Inject real on-disk bitrot into the primary's segment file and evict read cache
+                inject_bitrot_for_test(mp, "heal-vol")
+
+                // 3. Read through concurrent path: must detect bitrot, heal from replica, and return exact original bytes!
+                let got = read_volume_concurrent_keyed(mp, "heal-vol", 0u64, esz, key32.view_of())?
+                assert data_xxh64(got.view_of()) == data_xxh64(orig.view_of())
+
+                let stats = check_healed_metrics_for_test(mp)
+                assert stats.0 == 1u64
+                assert stats.1 >= 1u64
+                assert stats.2.contains("ichor_bitrot_heals_total{node=\"node-p\"} 1")
+                assert stats.2.contains("ichor_volume_logical_bytes{node=\"node-p\",volume=\"heal-vol\",repl_mode=\"sync\"}")
+
+                // 4. Subsequent local-only read (with cache evicted again) must now succeed cleanly from healed local disk!
+                let local_hash = verify_local_disk_after_heal(mp, "heal-vol", esz)?
+                assert local_hash == data_xxh64(orig.view_of())
+            }
+            let rr = std.tasks.Task.join(move runner)
+            ms.with { mut d => d.shutting_down = true }
+            let _ = std.tasks.Task.join_ok(move srv)
+            rr
+        }
+
+        let dp_end = std.sync.Mutex.into_inner(move mp)
+        let ds_end = std.sync.Mutex.into_inner(move ms)
+        defer {
+            dp_end.store.close()
+            ds_end.store.close()
+        }
+        match res { .Ok(_) => {}, .Err(e) => fail e }
+    }
+}
