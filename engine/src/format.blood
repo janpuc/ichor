@@ -145,8 +145,10 @@ pub fn decode_superblock(raw: [u8]) -> Superblock needs { IchorSys } fails { Eng
     }
 }
 
-/// Encodes a complete ExtentFrame (48-byte header + payload bytes) with flags and CRC32C.
-pub fn encode_extent_frame_flags(
+/// Appends a complete ExtentFrame (48-byte header + payload bytes) with flags
+/// and CRC32C directly into a reusable Bytes buffer (zero heap allocations).
+pub fn encode_extent_frame_into(
+    mut b: std.bytes.Bytes,
     vol_hash: u64,
     lba: u64,
     codec: u8,
@@ -154,9 +156,8 @@ pub fn encode_extent_frame_flags(
     plain_len: u32,
     data_hash: u64,
     payload: [u8],
-) -> Vec<u8> needs { IchorSys } {
-    let total = EXTENT_HEADER_LEN + payload.len()
-    let b = std.bytes.Bytes.with_capacity(total)
+) needs { IchorSys } {
+    let start = b.len()
     b.push_u32_le(EXTENT_MAGIC)
     b.push_u16_le(FORMAT_VERSION)
     b.push_byte(codec)
@@ -172,9 +173,23 @@ pub fn encode_extent_frame_flags(
     b.push_bytes(payload)
 
     // Compute CRC32C over header[0..40] + payload
-    let crc = frame_crc32c(b.view_of()[0u64..40u64])
+    let crc = frame_crc32c(b.view_of()[start..(start + 40u64)])
     let crc2 = frame_crc32c_from(crc, payload)
-    b.put_u32_le(40u64, crc2)
+    b.put_u32_le(start + 40u64, crc2)
+}
+
+/// Encodes a complete ExtentFrame (48-byte header + payload bytes) with flags and CRC32C.
+pub fn encode_extent_frame_flags(
+    vol_hash: u64,
+    lba: u64,
+    codec: u8,
+    flags: u8,
+    plain_len: u32,
+    data_hash: u64,
+    payload: [u8],
+) -> Vec<u8> needs { IchorSys } {
+    let b = std.bytes.Bytes.with_capacity(EXTENT_HEADER_LEN + payload.len())
+    encode_extent_frame_into(mut b, vol_hash, lba, codec, flags, plain_len, data_hash, payload)
     b.into_vec()
 }
 
@@ -239,9 +254,16 @@ pub fn verify_extent_frame(header_raw: [u8], payload: [u8]) -> ExtentHeader need
     hdr
 }
 
-/// Encodes a framed WAL record (32-byte header + payload).
-pub fn encode_wal_record(op: u16, flags: u16, lsn: u64, epoch: u64, payload: [u8]) -> Vec<u8> needs { IchorSys } {
-    let b = std.bytes.Bytes.with_capacity(WAL_HEADER_LEN + payload.len())
+/// Appends a framed WAL record (32-byte header + payload) into a reusable Bytes buffer.
+pub fn encode_wal_record_into(
+    mut b: std.bytes.Bytes,
+    op: u16,
+    flags: u16,
+    lsn: u64,
+    epoch: u64,
+    payload: [u8],
+) needs { IchorSys } {
+    let start = b.len()
     b.push_u32_le(WAL_MAGIC)
     b.push_u16_le(op)
     b.push_u16_le(flags)
@@ -252,10 +274,16 @@ pub fn encode_wal_record(op: u16, flags: u16, lsn: u64, epoch: u64, payload: [u8
     b.push_bytes(payload)
 
     // CRC32C over header[0..12] + header[16..32] + payload
-    let c1 = frame_crc32c(b.view_of()[0u64..12u64])
-    let c2 = frame_crc32c_from(c1, b.view_of()[16u64..32u64])
+    let c1 = frame_crc32c(b.view_of()[start..(start + 12u64)])
+    let c2 = frame_crc32c_from(c1, b.view_of()[(start + 16u64)..(start + 32u64)])
     let c3 = frame_crc32c_from(c2, payload)
-    b.put_u32_le(12u64, c3)
+    b.put_u32_le(start + 12u64, c3)
+}
+
+/// Encodes a framed WAL record (32-byte header + payload).
+pub fn encode_wal_record(op: u16, flags: u16, lsn: u64, epoch: u64, payload: [u8]) -> Vec<u8> needs { IchorSys } {
+    let b = std.bytes.Bytes.with_capacity(WAL_HEADER_LEN + payload.len())
+    encode_wal_record_into(mut b, op, flags, lsn, epoch, payload)
     b.into_vec()
 }
 

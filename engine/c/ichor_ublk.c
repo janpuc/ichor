@@ -628,6 +628,7 @@ int32_t ichor_ublk_poll(
 
     struct io_uring_cqe *cqe = NULL;
     if (!raw_ring_peek_cqe(&d->io_ring, &cqe)) {
+        if (timeout_ms == 0) return 0;
         struct pollfd pfd;
         pfd.fd = d->io_ring.fd;
         pfd.events = POLLIN;

@@ -170,6 +170,34 @@ pub fn WalLog.append(mut w: WalLog, op: u16, flags: u16, epoch: u64, payload: [u
     lsn
 }
 
+/// Appends a pre-encoded batch of `count` WAL records in a single pwrite syscall.
+pub fn WalLog.append_encoded_batch(
+    mut w: WalLog,
+    raw: [u8],
+    count: u64,
+    sync_now: bool,
+) needs { IchorSys } fails { EngineError } {
+    if count == 0u64 || raw.len() == 0u64 {
+        if sync_now {
+            w.sync()?
+        }
+        return
+    }
+    if w.is_block {
+        if w.write_pos + raw.len() + WAL_HEADER_LEN > w.region_len {
+            fail EngineError { code: "wal_full", message: "block wal region full, checkpoint required" }
+        }
+    }
+    fd_pwrite_all(w.fd, w.base_offset + w.write_pos, raw)?
+    w.write_pos = w.write_pos + raw.len()
+    w.next_lsn = w.next_lsn + count
+    w.dirty = true
+    w.records_written = w.records_written + count
+    if sync_now {
+        w.sync()?
+    }
+}
+
 /// Flushes WAL writes durably to storage via fdatasync.
 pub fn WalLog.sync(mut w: WalLog) needs { IchorSys } fails { EngineError } {
     if w.dirty {
@@ -246,6 +274,27 @@ pub fn encode_wal_resize_vol(vol_id: str, new_size: u64) -> Vec<u8> {
     b.into_vec()
 }
 
+pub fn encode_wal_put_extent_into(
+    mut b: std.bytes.Bytes,
+    vol_id: str,
+    lba: u64,
+    seg_id: u64,
+    offset: u64,
+    stored_len: u32,
+    plain_len: u32,
+    codec: u8,
+    data_hash: u64,
+) {
+    push_len_str(mut b, vol_id)
+    b.push_u64_le(lba)
+    b.push_u64_le(seg_id)
+    b.push_u64_le(offset)
+    b.push_u32_le(stored_len)
+    b.push_u32_le(plain_len)
+    b.push_byte(codec)
+    b.push_u64_le(data_hash)
+}
+
 pub fn encode_wal_put_extent(
     vol_id: str,
     lba: u64,
@@ -257,14 +306,7 @@ pub fn encode_wal_put_extent(
     data_hash: u64,
 ) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(64u64 + vol_id.len())
-    push_len_str(mut b, vol_id)
-    b.push_u64_le(lba)
-    b.push_u64_le(seg_id)
-    b.push_u64_le(offset)
-    b.push_u32_le(stored_len)
-    b.push_u32_le(plain_len)
-    b.push_byte(codec)
-    b.push_u64_le(data_hash)
+    encode_wal_put_extent_into(mut b, vol_id, lba, seg_id, offset, stored_len, plain_len, codec, data_hash)
     b.into_vec()
 }
 

@@ -23,7 +23,7 @@ import (
 
 const (
 	DriverName      = "ichor.janpuc.com"
-	DriverVersion   = "0.2.0"
+	DriverVersion   = "0.2.11"
 	TopologyNodeKey = "topology.ichor.janpuc.com/node"
 
 	ParamReplMode     = "ichor.janpuc.com/replication"
@@ -136,6 +136,45 @@ type volumeRecord struct {
 	Degraded     bool
 	PublishedTo  map[string]bool
 	SourceSnapID string
+}
+
+func (v *volumeRecord) toCRDSpec() v1alpha1.IchorVolumeSpec {
+	return v1alpha1.IchorVolumeSpec{
+		VolumeID:     v.ID,
+		Pool:         v.Pool,
+		SizeBytes:    uint64(v.SizeBytes),
+		ReplMode:     v.ReplMode,
+		Replicas:     v.Replicas,
+		Compression:  v.Compression,
+		Encrypted:    v.Encrypted,
+		AccessMode:   v.AccessMode,
+		QuorumPolicy: v.QuorumPolicy,
+		ShareService: v.ShareService,
+		PrimaryNode:  v.PrimaryNode,
+		ReplicaNodes: v.ReplicaNodes,
+		Epoch:        v.Epoch,
+	}
+}
+
+func (v *volumeRecord) allNodes() []string {
+	out := make([]string, 0, 1+len(v.ReplicaNodes))
+	if v.PrimaryNode != "" {
+		out = append(out, v.PrimaryNode)
+	}
+	return append(out, v.ReplicaNodes...)
+}
+
+func peerReplAddrs(peers map[string]NodePeer, pool string, nodes []string) []string {
+	addrs := make([]string, 0, len(nodes))
+	for _, rn := range nodes {
+		if rp, ok := peers[rn]; ok {
+			h, pt := rp.PoolReplEndpoint(pool)
+			if h != "" {
+				addrs = append(addrs, fmt.Sprintf("%s:%d", h, pt))
+			}
+		}
+	}
+	return addrs
 }
 
 type snapshotRecord struct {
@@ -284,13 +323,6 @@ func (d *Driver) HydrateFromCRDs(ctx context.Context) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for _, ve := range vols {
-		if _, exists := d.volumes[ve.Spec.VolumeID]; exists {
-			continue
-		}
-		pub := make(map[string]bool)
-		if ve.Status.AttachedNode != "" {
-			pub[ve.Status.AttachedNode] = true
-		}
 		pool := ve.Spec.Pool
 		if pool == "" {
 			pool = DefaultPoolName
@@ -298,6 +330,30 @@ func (d *Driver) HydrateFromCRDs(ctx context.Context) error {
 		accessMode := ve.Spec.AccessMode
 		if accessMode == "" {
 			accessMode = "RWO"
+		}
+		if existing, exists := d.volumes[ve.Spec.VolumeID]; exists {
+			// Keep HA controller replicas synchronized with the latest CRD epoch/primary
+			if ve.Spec.Epoch > existing.Epoch ||
+				(ve.Spec.Epoch == existing.Epoch && existing.PrimaryNode != ve.Spec.PrimaryNode) ||
+				existing.Degraded != ve.Status.Degraded ||
+				existing.SizeBytes != int64(ve.Spec.SizeBytes) {
+				existing.PrimaryNode = ve.Spec.PrimaryNode
+				existing.ReplicaNodes = append([]string(nil), ve.Spec.ReplicaNodes...)
+				existing.Epoch = ve.Spec.Epoch
+				existing.Degraded = ve.Status.Degraded
+				if ve.Spec.SizeBytes > 0 {
+					existing.SizeBytes = int64(ve.Spec.SizeBytes)
+				}
+				if ve.Spec.ShareService != "" {
+					existing.ShareService = ve.Spec.ShareService
+				}
+				delete(d.peersSynced, ve.Spec.VolumeID)
+			}
+			continue
+		}
+		pub := make(map[string]bool)
+		if ve.Status.AttachedNode != "" {
+			pub[ve.Status.AttachedNode] = true
 		}
 		d.volumes[ve.Spec.VolumeID] = &volumeRecord{
 			ID:           ve.Spec.VolumeID,
@@ -312,7 +368,7 @@ func (d *Driver) HydrateFromCRDs(ctx context.Context) error {
 			QuorumPolicy: ve.Spec.QuorumPolicy,
 			ShareService: ve.Spec.ShareService,
 			PrimaryNode:  ve.Spec.PrimaryNode,
-			ReplicaNodes: ve.Spec.ReplicaNodes,
+			ReplicaNodes: append([]string(nil), ve.Spec.ReplicaNodes...),
 			Epoch:        ve.Spec.Epoch,
 			Degraded:     ve.Status.Degraded,
 			PublishedTo:  pub,
@@ -362,18 +418,147 @@ func (d *Driver) StartWitnessLoop(ctx context.Context) {
 	}
 }
 
+// promoteVolumePrimary atomically promotes `newPrimary` to own `volID`, bumps
+// epoch, updates peer lists on primary and standby replicas, persists the CRD,
+// and optionally runs a lock-free delta resync to all alive standby replicas.
+func (d *Driver) promoteVolumePrimary(
+	ctx context.Context,
+	volID, newPrimary string,
+	peers map[string]NodePeer,
+	alive map[string]bool,
+	minEpoch uint64,
+	degraded bool,
+	triggerResync bool,
+	reason string,
+) error {
+	newPrimPeer, ok := peers[newPrimary]
+	if !ok || newPrimPeer.Client == nil {
+		return fmt.Errorf("new primary peer %s not found", newPrimary)
+	}
+
+	d.mu.RLock()
+	cur, exists := d.volumes[volID]
+	if !exists {
+		d.mu.RUnlock()
+		return fmt.Errorf("volume %s not found", volID)
+	}
+	if cur.PrimaryNode == newPrimary {
+		d.mu.RUnlock()
+		return nil
+	}
+	oldPrimary := cur.PrimaryNode
+	poolName := cur.Pool
+	baseEpoch := cur.Epoch
+	if minEpoch > baseEpoch {
+		baseEpoch = minEpoch
+	}
+	newEpoch := baseEpoch + 1
+	newReplicas := make([]string, 0, len(cur.ReplicaNodes))
+	if oldPrimary != "" && oldPrimary != newPrimary {
+		newReplicas = append(newReplicas, oldPrimary)
+	}
+	for _, rn := range cur.ReplicaNodes {
+		if rn != newPrimary && rn != oldPrimary {
+			newReplicas = append(newReplicas, rn)
+		}
+	}
+	d.mu.RUnlock()
+
+	pcli := newPrimPeer.PoolClient(poolName)
+	pctx, pcancel := context.WithTimeout(ctx, 5*time.Second)
+	err := pcli.SetEpoch(pctx, volID, newEpoch)
+	pcancel()
+	if err != nil {
+		return err
+	}
+
+	dctx, dcancel := context.WithTimeout(ctx, 5*time.Second)
+	_ = pcli.SetDegraded(dctx, volID, degraded)
+	dcancel()
+
+	// Clear reverse peers on alive standby replicas first to avoid ping-pong
+	for _, rn := range newReplicas {
+		if rp, ok := peers[rn]; ok && rp.Client != nil && (alive == nil || alive[rn]) {
+			rctx, rcancel := context.WithTimeout(ctx, 3*time.Second)
+			_ = rp.PoolClient(poolName).SetPeers(rctx, volID, nil)
+			rcancel()
+		}
+	}
+
+	newPeerAddrs := peerReplAddrs(peers, poolName, newReplicas)
+	sctx, scancel := context.WithTimeout(ctx, 5*time.Second)
+	setPeersErr := pcli.SetPeers(sctx, volID, newPeerAddrs)
+	scancel()
+
+	d.mu.Lock()
+	var recCopy volumeRecord
+	if cur, ok := d.volumes[volID]; ok {
+		cur.PrimaryNode = newPrimary
+		cur.ReplicaNodes = newReplicas
+		cur.Epoch = newEpoch
+		cur.Degraded = degraded
+		recCopy = *cur
+		if setPeersErr == nil && len(newPeerAddrs) > 0 {
+			d.peersSynced[volID] = fmt.Sprintf("%s|%s", newPrimary, strings.Join(newPeerAddrs, ","))
+		} else {
+			delete(d.peersSynced, volID)
+		}
+	}
+	d.mu.Unlock()
+
+	healthy := []string{newPrimary}
+	for _, rn := range newReplicas {
+		if alive == nil || alive[rn] {
+			healthy = append(healthy, rn)
+		}
+	}
+	phase := "Ready"
+	if degraded {
+		phase = "Degraded"
+	}
+	log.Printf("ichor-witness: promoted %s to primary for %s at epoch=%d (prev=%s, %s)", newPrimary, volID, newEpoch, oldPrimary, reason)
+	_ = d.crds.UpsertVolume(ctx, volID, recCopy.toCRDSpec(), v1alpha1.IchorVolumeStatus{
+		Phase:           phase,
+		HealthyReplicas: healthy,
+		Degraded:        degraded,
+		Message:         reason,
+	})
+
+	if triggerResync && len(newPeerAddrs) > 0 {
+		for _, rn := range newReplicas {
+			if rp, ok := peers[rn]; ok && (alive == nil || alive[rn]) {
+				h, pt := rp.PoolReplEndpoint(poolName)
+				if h != "" {
+					rctx, rcancel := context.WithTimeout(ctx, 30*time.Second)
+					res, rerr := pcli.ResyncPeer(rctx, volID, fmt.Sprintf("%s:%d", h, pt))
+					rcancel()
+					if rerr != nil {
+						log.Printf("ichor-witness: delta resync %s -> %s failed: %v", volID, rn, rerr)
+					} else {
+						log.Printf("ichor-witness: delta resync %s -> %s complete (extents=%d bytes=%d)", volID, rn, res.ExtentsRebuilt, res.BytesSent)
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 	_ = d.RefreshPeersFromCRDs(ctx)
+	_ = d.HydrateFromCRDs(ctx)
 	d.mu.RLock()
 	peersCopy := make(map[string]NodePeer, len(d.peers))
 	for k, v := range d.peers {
 		peersCopy[k] = v
 	}
 	volsCopy := make([]*volumeRecord, 0, len(d.volumes))
+	poolsNeeded := make(map[string]bool)
 	for _, v := range d.volumes {
 		if len(v.ReplicaNodes) > 0 {
 			cp := *v
 			volsCopy = append(volsCopy, &cp)
+			poolsNeeded[v.Pool] = true
 		}
 	}
 	d.mu.RUnlock()
@@ -382,22 +567,69 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 		return
 	}
 
-	// Probe each node once per cycle with a 3-strike debounce (~45s) before
-	// treating a node as down so brief DaemonSet restarts or scrubs never flap epochs.
+	// Probe all peers in parallel via ListVolumes (single lightweight RPC per node
+	// that checks liveness AND discovers live mounted ublk ownership and on-disk epoch).
+	type nodeProbe struct {
+		name    string
+		ok      bool
+		mounted map[string]bool
+		epochs  map[string]uint64
+	}
+	probeCh := make(chan nodeProbe, len(peersCopy))
+	for name, p := range peersCopy {
+		go func(nodeName string, peer NodePeer) {
+			res := nodeProbe{
+				name:    nodeName,
+				mounted: make(map[string]bool),
+				epochs:  make(map[string]uint64),
+			}
+			if peer.Client == nil {
+				probeCh <- res
+				return
+			}
+			for pool := range poolsNeeded {
+				if !peer.HasPool(pool) {
+					continue
+				}
+				pctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+				vols, err := peer.PoolClient(pool).ListVolumes(pctx)
+				cancel()
+				if err == nil {
+					res.ok = true
+					for _, lv := range vols {
+						if lv.DevicePath != "" {
+							res.mounted[lv.ID] = true
+						}
+						if lv.Epoch > res.epochs[lv.ID] {
+							res.epochs[lv.ID] = lv.Epoch
+						}
+					}
+				}
+			}
+			probeCh <- res
+		}(name, p)
+	}
+
 	alive := make(map[string]bool, len(peersCopy))
 	confirmedDown := make(map[string]bool, len(peersCopy))
-	for name, p := range peersCopy {
-		pctx, cancel := context.WithTimeout(ctx, 4*time.Second)
-		_, err := p.Client.Ping(pctx)
-		cancel()
+	mountedByNode := make(map[string]map[string]bool, len(peersCopy))
+	maxEpochByVol := make(map[string]uint64)
+	for range peersCopy {
+		pr := <-probeCh
+		mountedByNode[pr.name] = pr.mounted
+		for vid, ep := range pr.epochs {
+			if ep > maxEpochByVol[vid] {
+				maxEpochByVol[vid] = ep
+			}
+		}
 		d.mu.Lock()
-		if err == nil {
-			d.downStrikes[name] = 0
-			alive[name] = true
+		if pr.ok {
+			d.downStrikes[pr.name] = 0
+			alive[pr.name] = true
 		} else {
-			d.downStrikes[name]++
-			if d.downStrikes[name] >= 3 {
-				confirmedDown[name] = true
+			d.downStrikes[pr.name]++
+			if d.downStrikes[pr.name] >= 3 {
+				confirmedDown[pr.name] = true
 			}
 		}
 		d.mu.Unlock()
@@ -416,6 +648,33 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 			}
 		}
 
+		// Case 0: Live-mount primary alignment. If a replica holds the active ublk
+		// mount while the CRD PrimaryNode does not, promote the live writer and
+		// delta-resync standby replicas automatically with zero pod restarts.
+		if !mountedByNode[v.PrimaryNode][v.ID] {
+			mountedRep := ""
+			for _, rn := range healthyReps {
+				if mountedByNode[rn][v.ID] {
+					mountedRep = rn
+					break
+				}
+			}
+			if mountedRep != "" {
+				_ = d.promoteVolumePrimary(
+					ctx,
+					v.ID,
+					mountedRep,
+					peersCopy,
+					alive,
+					maxEpochByVol[v.ID],
+					!primAlive,
+					true,
+					fmt.Sprintf("aligned primary to live mounted node %s", mountedRep),
+				)
+				continue
+			}
+		}
+
 		if !primAlive {
 			d.mu.Lock()
 			delete(d.peersSynced, v.ID)
@@ -423,13 +682,7 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 		} else {
 			// Ensure primary engine has current replica peer list persisted and
 			// standby replicas have empty peer lists (no reverse ping-pong).
-			var peerAddrs []string
-			for _, rn := range v.ReplicaNodes {
-				if rp, ok := peersCopy[rn]; ok {
-					h, pt := rp.PoolReplEndpoint(v.Pool)
-					peerAddrs = append(peerAddrs, fmt.Sprintf("%s:%d", h, pt))
-				}
-			}
+			peerAddrs := peerReplAddrs(peersCopy, v.Pool, v.ReplicaNodes)
 			fp := fmt.Sprintf("%s|%s", v.PrimaryNode, strings.Join(peerAddrs, ","))
 			d.mu.RLock()
 			already := d.peersSynced[v.ID] == fp
@@ -461,52 +714,17 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 
 		// Case 1: Primary confirmed down (>= 3 strikes / ~45s) while a replica is alive
 		if primConfirmedDown && len(healthyReps) > 0 && v.QuorumPolicy == "auto-failover" {
-			newPrimaryName := healthyReps[0]
-			newPrimary := peersCopy[newPrimaryName]
-			newEpoch := v.Epoch + 1
-			pcli := newPrimary.PoolClient(v.Pool)
-			if err := pcli.SetEpoch(ctx, v.ID, newEpoch); err == nil {
-				_ = pcli.SetDegraded(ctx, v.ID, len(deadReps) > 0 || !primAlive)
-				newReplicas := append([]string{v.PrimaryNode}, healthyReps[1:]...)
-				var peerAddrs []string
-				for _, rn := range newReplicas {
-					if rp, ok := peersCopy[rn]; ok {
-						h, pt := rp.PoolReplEndpoint(v.Pool)
-						peerAddrs = append(peerAddrs, fmt.Sprintf("%s:%d", h, pt))
-					}
-				}
-				_ = pcli.SetPeers(ctx, v.ID, peerAddrs)
-
-				d.mu.Lock()
-				if cur, ok := d.volumes[v.ID]; ok {
-					cur.PrimaryNode = newPrimaryName
-					cur.ReplicaNodes = newReplicas
-					cur.Epoch = newEpoch
-					cur.Degraded = true
-				}
-				d.mu.Unlock()
-				log.Printf("ichor-witness: promoted %s to primary for %s at epoch=%d (fenced %s)", newPrimaryName, v.ID, newEpoch, v.PrimaryNode)
-				_ = d.crds.UpsertVolume(ctx, v.ID, v1alpha1.IchorVolumeSpec{
-					VolumeID:     v.ID,
-					Pool:         v.Pool,
-					SizeBytes:    uint64(v.SizeBytes),
-					ReplMode:     v.ReplMode,
-					Replicas:     v.Replicas,
-					Compression:  v.Compression,
-					Encrypted:    v.Encrypted,
-					AccessMode:   v.AccessMode,
-					QuorumPolicy: v.QuorumPolicy,
-					ShareService: v.ShareService,
-					PrimaryNode:  newPrimaryName,
-					ReplicaNodes: newReplicas,
-					Epoch:        newEpoch,
-				}, v1alpha1.IchorVolumeStatus{
-					Phase:           "Degraded",
-					HealthyReplicas: healthyReps,
-					Degraded:        true,
-					Message:         fmt.Sprintf("auto-failover promoted %s at epoch %d", newPrimaryName, newEpoch),
-				})
-			}
+			_ = d.promoteVolumePrimary(
+				ctx,
+				v.ID,
+				healthyReps[0],
+				peersCopy,
+				alive,
+				maxEpochByVol[v.ID],
+				len(deadReps) > 0 || !primAlive,
+				false,
+				fmt.Sprintf("auto-failover promoted %s at epoch %d", healthyReps[0], v.Epoch+1),
+			)
 			continue
 		}
 
@@ -515,12 +733,9 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 			primPeer := peersCopy[v.PrimaryNode]
 			pcli := primPeer.PoolClient(v.Pool)
 			allOK := true
-			for _, rn := range v.ReplicaNodes {
-				if rp, ok := peersCopy[rn]; ok {
-					h, pt := rp.PoolReplEndpoint(v.Pool)
-					if _, err := pcli.ResyncPeer(ctx, v.ID, fmt.Sprintf("%s:%d", h, pt)); err != nil {
-						allOK = false
-					}
+			for _, addr := range peerReplAddrs(peersCopy, v.Pool, v.ReplicaNodes) {
+				if _, err := pcli.ResyncPeer(ctx, v.ID, addr); err != nil {
+					allOK = false
 				}
 			}
 			if allOK {
@@ -530,25 +745,10 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 					cur.Degraded = false
 				}
 				d.mu.Unlock()
-				allHealthy := append([]string{v.PrimaryNode}, v.ReplicaNodes...)
 				log.Printf("ichor-witness: delta-rebuilt all replicas for %s, restored Ready state", v.ID)
-				_ = d.crds.UpsertVolume(ctx, v.ID, v1alpha1.IchorVolumeSpec{
-					VolumeID:     v.ID,
-					Pool:         v.Pool,
-					SizeBytes:    uint64(v.SizeBytes),
-					ReplMode:     v.ReplMode,
-					Replicas:     v.Replicas,
-					Compression:  v.Compression,
-					Encrypted:    v.Encrypted,
-					AccessMode:   v.AccessMode,
-					QuorumPolicy: v.QuorumPolicy,
-					ShareService: v.ShareService,
-					PrimaryNode:  v.PrimaryNode,
-					ReplicaNodes: v.ReplicaNodes,
-					Epoch:        v.Epoch,
-				}, v1alpha1.IchorVolumeStatus{
+				_ = d.crds.UpsertVolume(ctx, v.ID, v.toCRDSpec(), v1alpha1.IchorVolumeStatus{
 					Phase:           "Ready",
-					HealthyReplicas: allHealthy,
+					HealthyReplicas: v.allNodes(),
 					Degraded:        false,
 				})
 			}

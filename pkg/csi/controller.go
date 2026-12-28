@@ -143,6 +143,16 @@ func (d *Driver) ControllerGetCapabilities(_ context.Context, _ *csipb.Controlle
 	return &csipb.ControllerGetCapabilitiesResponse{Capabilities: caps}, nil
 }
 
+func (d *Driver) ensureVolumeHydrated(ctx context.Context, volID string) {
+	d.mu.RLock()
+	_, found := d.volumes[volID]
+	d.mu.RUnlock()
+	if !found {
+		_ = d.RefreshPeersFromCRDs(ctx)
+		_ = d.HydrateFromCRDs(ctx)
+	}
+}
+
 func (d *Driver) CreateVolume(ctx context.Context, req *csipb.CreateVolumeRequest) (resp *csipb.CreateVolumeResponse, retErr error) {
 	defer func() { d.metrics.Observe("CreateVolume", retErr) }()
 
@@ -359,24 +369,9 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csipb.CreateVolumeReques
 	d.metrics.SetCounts(len(d.volumes), len(d.snapshots))
 	d.mu.Unlock()
 
-	healthy := append([]string{primary.NodeName}, replicaNames...)
-	_ = d.crds.UpsertVolume(ctx, volID, v1alpha1.IchorVolumeSpec{
-		VolumeID:     volID,
-		Pool:         poolName,
-		SizeBytes:    uint64(sizeBytes),
-		ReplMode:     replMode,
-		Replicas:     len(nodes),
-		Compression:  compression,
-		Encrypted:    encrypted,
-		AccessMode:   accessMode,
-		QuorumPolicy: quorumPolicy,
-		ShareService: shareService,
-		PrimaryNode:  primary.NodeName,
-		ReplicaNodes: replicaNames,
-		Epoch:        1,
-	}, v1alpha1.IchorVolumeStatus{
+	_ = d.crds.UpsertVolume(ctx, volID, rec.toCRDSpec(), v1alpha1.IchorVolumeStatus{
 		Phase:           "Ready",
-		HealthyReplicas: healthy,
+		HealthyReplicas: rec.allNodes(),
 	})
 
 	return &csipb.CreateVolumeResponse{Volume: d.toCSIVolume(rec)}, nil
@@ -496,12 +491,7 @@ func (d *Driver) ControllerPublishVolume(ctx context.Context, req *csipb.Control
 	}
 
 	_ = d.RefreshPeersFromCRDs(ctx)
-	d.mu.RLock()
-	_, found := d.volumes[volID]
-	d.mu.RUnlock()
-	if !found {
-		_ = d.HydrateFromCRDs(ctx)
-	}
+	d.ensureVolumeHydrated(ctx, volID)
 
 	d.mu.Lock()
 	rec, ok := d.volumes[volID]
@@ -512,6 +502,10 @@ func (d *Driver) ControllerPublishVolume(ctx context.Context, req *csipb.Control
 	if _, ok := d.peers[nodeID]; !ok {
 		d.mu.Unlock()
 		return nil, status.Errorf(codes.NotFound, "node %q not found", nodeID)
+	}
+	peersCopy := make(map[string]NodePeer, len(d.peers))
+	for k, p := range d.peers {
+		peersCopy[k] = p
 	}
 	primaryPeer := d.peers[rec.PrimaryNode]
 	hasLocal := rec.PrimaryNode == nodeID
@@ -540,53 +534,7 @@ func (d *Driver) ControllerPublishVolume(ctx context.Context, req *csipb.Control
 	// If an RWO replicated volume attaches on a secondary replica node, promote
 	// that node to primary so writes replicate cleanly to the other replica(s).
 	if !isRWX && hasLocal && primNode != nodeID && len(repNodes) > 0 {
-		newReplicas := make([]string, 0, len(repNodes))
-		newReplicas = append(newReplicas, primNode)
-		for _, rn := range repNodes {
-			if rn != nodeID {
-				newReplicas = append(newReplicas, rn)
-			}
-		}
-		d.mu.Lock()
-		newEpoch := rec.Epoch + 1
-		rec.PrimaryNode = nodeID
-		rec.ReplicaNodes = newReplicas
-		rec.Epoch = newEpoch
-		delete(d.peersSynced, volID)
-		newPrimPeer := d.peers[nodeID]
-		oldPrimPeer := d.peers[primNode]
-		var newPeerAddrs []string
-		for _, rn := range newReplicas {
-			if rp, exists := d.peers[rn]; exists {
-				h, pt := rp.PoolReplEndpoint(poolName)
-				newPeerAddrs = append(newPeerAddrs, fmt.Sprintf("%s:%d", h, pt))
-			}
-		}
-		recCopy := *rec
-		d.mu.Unlock()
-
-		_ = oldPrimPeer.PoolClient(poolName).SetPeers(ctx, volID, nil)
-		_ = newPrimPeer.PoolClient(poolName).SetEpoch(ctx, volID, newEpoch)
-		_ = newPrimPeer.PoolClient(poolName).SetPeers(ctx, volID, newPeerAddrs)
-		_ = d.crds.UpsertVolume(ctx, volID, v1alpha1.IchorVolumeSpec{
-			VolumeID:     recCopy.ID,
-			Pool:         recCopy.Pool,
-			SizeBytes:    uint64(recCopy.SizeBytes),
-			ReplMode:     recCopy.ReplMode,
-			Replicas:     recCopy.Replicas,
-			Compression:  recCopy.Compression,
-			Encrypted:    recCopy.Encrypted,
-			AccessMode:   recCopy.AccessMode,
-			QuorumPolicy: recCopy.QuorumPolicy,
-			ShareService: recCopy.ShareService,
-			PrimaryNode:  recCopy.PrimaryNode,
-			ReplicaNodes: recCopy.ReplicaNodes,
-			Epoch:        recCopy.Epoch,
-		}, v1alpha1.IchorVolumeStatus{
-			Phase:           "Ready",
-			HealthyReplicas: append([]string{recCopy.PrimaryNode}, recCopy.ReplicaNodes...),
-			Degraded:        false,
-		})
+		_ = d.promoteVolumePrimary(ctx, volID, nodeID, peersCopy, nil, 0, false, false, fmt.Sprintf("attached on replica %s", nodeID))
 	}
 
 	if isRWX && shareSvc == "" && d.shareManager != nil {
@@ -620,22 +568,9 @@ func (d *Driver) ControllerPublishVolume(ctx context.Context, req *csipb.Control
 			pubCtx["remotePort"] = strconv.Itoa(int(pp))
 		}
 	}
-	spec := v1alpha1.IchorVolumeSpec{
-		VolumeID:     rec.ID,
-		Pool:         rec.Pool,
-		SizeBytes:    uint64(rec.SizeBytes),
-		ReplMode:     rec.ReplMode,
-		Replicas:     rec.Replicas,
-		Compression:  rec.Compression,
-		Encrypted:    rec.Encrypted,
-		AccessMode:   rec.AccessMode,
-		QuorumPolicy: rec.QuorumPolicy,
-		ShareService: shareSvc,
-		PrimaryNode:  rec.PrimaryNode,
-		ReplicaNodes: rec.ReplicaNodes,
-		Epoch:        rec.Epoch,
-	}
-	healthy := append([]string{rec.PrimaryNode}, rec.ReplicaNodes...)
+	spec := rec.toCRDSpec()
+	spec.ShareService = shareSvc
+	healthy := rec.allNodes()
 	d.mu.Unlock()
 
 	_ = d.crds.UpsertVolume(ctx, volID, spec, v1alpha1.IchorVolumeStatus{
@@ -676,19 +611,9 @@ func (d *Driver) ControllerUnpublishVolume(ctx context.Context, req *csipb.Contr
 	}
 
 	if rec != nil {
-		healthy := append([]string{rec.PrimaryNode}, rec.ReplicaNodes...)
-		_ = d.crds.UpsertVolume(ctx, volID, v1alpha1.IchorVolumeSpec{
-			VolumeID:     rec.ID,
-			SizeBytes:    uint64(rec.SizeBytes),
-			ReplMode:     rec.ReplMode,
-			Replicas:     rec.Replicas,
-			Compression:  rec.Compression,
-			PrimaryNode:  rec.PrimaryNode,
-			ReplicaNodes: rec.ReplicaNodes,
-			Epoch:        rec.Epoch,
-		}, v1alpha1.IchorVolumeStatus{
+		_ = d.crds.UpsertVolume(ctx, volID, rec.toCRDSpec(), v1alpha1.IchorVolumeStatus{
 			Phase:           "Ready",
-			HealthyReplicas: healthy,
+			HealthyReplicas: rec.allNodes(),
 		})
 	}
 	return &csipb.ControllerUnpublishVolumeResponse{}, nil
@@ -807,13 +732,7 @@ func (d *Driver) CreateSnapshot(ctx context.Context, req *csipb.CreateSnapshotRe
 		return nil, status.Error(codes.InvalidArgument, "snapshot name and source_volume_id are required")
 	}
 
-	d.mu.RLock()
-	_, foundVol := d.volumes[srcVolID]
-	d.mu.RUnlock()
-	if !foundVol {
-		_ = d.RefreshPeersFromCRDs(ctx)
-		_ = d.HydrateFromCRDs(ctx)
-	}
+	d.ensureVolumeHydrated(ctx, srcVolID)
 
 	d.mu.Lock()
 	if existingID, ok := d.snapByName[name]; ok {
@@ -978,13 +897,7 @@ func (d *Driver) ControllerExpandVolume(ctx context.Context, req *csipb.Controll
 		reqBytes += align - rem
 	}
 
-	d.mu.RLock()
-	_, foundExp := d.volumes[volID]
-	d.mu.RUnlock()
-	if !foundExp {
-		_ = d.RefreshPeersFromCRDs(ctx)
-		_ = d.HydrateFromCRDs(ctx)
-	}
+	d.ensureVolumeHydrated(ctx, volID)
 
 	d.mu.Lock()
 	rec, ok := d.volumes[volID]

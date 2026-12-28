@@ -59,6 +59,7 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
     let (metrics_fd, bound_mport) = tcp_listen(mhost, mport)?
 
     let enc_enabled = daemon.cluster_key.len() == 32u64
+    let cluster_key = copy_slice_vec(daemon.cluster_key.view_of())
     print_out("ichor-engine daemon started: node=${node_name} pool=${pool_path} extent=${daemon.store.extent_size}B crypto=${enc_enabled} sock=${sock_path} repl=${rhost}:${bound_rport} metrics=${mhost}:${bound_mport} ublk=${ublk_available()} recovered=${daemon.ublk_recoveries}\n")
 
     let dm = std.sync.Mutex.new(move daemon)
@@ -87,7 +88,7 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
         // Each accepted peer connection runs on its own worker so cyclic sync
         // writes (A -> B -> C -> A) never share a thread or deadlock.
         let repl_task = fork {
-            run_repl_server_pool(dm, repl_fd)
+            run_repl_server_pool_keyed(dm, repl_fd, cluster_key.view_of())
         }
 
         // Lane 3: Dedicated Unix IPC control-plane listener
@@ -103,7 +104,7 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
                 if iready[0u64] != 0u8 {
                     let iopt = unix_accept(ipc_fd, 0) catch { _ => .None }
                     if iopt is .Some(cfd) {
-                        serve_ipc_routed(dm, cfd, ublk_req_ch, ublk_resp_ch)
+                        serve_ipc_routed(dm, cfd, ublk_req_ch, ublk_resp_ch, cluster_key.view_of())
                     }
                 }
             }
@@ -124,11 +125,11 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
                         last_dirty_ns = now
                     }
                 }
-                let _ = try flush_async_queue_concurrent(dm, false)
+                let _ = try flush_async_queue_concurrent_keyed(dm, false, cluster_key.view_of())
                 if now - last_rebuild_ns > 3000000000u64 {
                     let has_dirty = dm.with { mut d => !d.dirty_peers.is_empty() }
                     if has_dirty {
-                        let _ = reconcile_dirty_peers_concurrent(dm)
+                        let _ = reconcile_dirty_peers_concurrent_keyed(dm, cluster_key.view_of())
                     }
                     last_rebuild_ns = now
                 }
@@ -141,53 +142,47 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
 
         // Lane 5 (main OS thread): ublk io_uring polling + ublk attach/detach execution
         // Satisfies Linux ublk_drv's strict `current == ubq->ubq_daemon` affinity invariant.
+        // Caches active ublk poll descriptors locally (refreshed only on attach/detach/delete)
+        // for zero mutex locks and zero heap allocations per poll cycle.
         let io_buf = make_zero_vec(262144u64)
+        let (entries, poll_list, ready) = snapshot_ublk_entries_locked(dm)
 
         while !stop_requested() {
             // Drain any pending attach_volume / detach_volume / delete_volume commands
             let draining = true
+            let mutated = false
             while draining {
                 match ublk_req_ch.try_recv() {
                     .Ok(req_line) => {
                         let resp = dm.with { mut d => d.handle_ipc_request(req_line) }
                         let _ = ublk_resp_ch.send(resp)
+                        mutated = true
                     }
                     .Err(_) => draining = false,
                 }
             }
-
-            let entries = dm.with { mut d =>
-                let list: Vec<UblkPollEntry> = []
-                for vid in d.ublk_devices.keys_view() {
-                    if d.ublk_devices.get_view(vid) is .Some(dev) {
-                        let rfd = ublk_ring_fd(dev.handle)
-                        if rfd >= 0 {
-                            list.push(UblkPollEntry {
-                                vol_id: vid.clone(),
-                                ring_fd: rfd,
-                                handle: dev.handle,
-                                remote_host: dev.remote_host.clone(),
-                                remote_port: dev.remote_port,
-                            })
-                        }
-                    }
-                }
-                list
+            if mutated {
+                let fresh = snapshot_ublk_entries_locked(dm)
+                entries = move fresh.0
+                poll_list = move fresh.1
+                ready = move fresh.2
             }
 
             if entries.is_empty() {
-                sleep_ms(10u64)
+                sleep_ms(5u64)
             } else {
-                let poll_list: Vec<i32> = Vec.with_capacity<i32>(entries.len())
-                let ready: Vec<u8> = Vec.with_capacity<u8>(entries.len())
-                for e in entries {
-                    poll_list.push(e.ring_fd)
-                    ready.push(0u8)
+                for idx in 0u64..ready.len() {
+                    ready[idx] = 0u8
                 }
-                let _ = poll_fds(poll_list.view_of(), 10, mut ready.view_of_mut())
+                let _ = poll_fds(poll_list.view_of(), 5, mut ready.view_of_mut())
                 for idx in 0u64..entries.len() {
                     if ready[idx] != 0u8 {
-                        let _ = drain_ublk_entry_concurrent(dm, entries[idx], mut io_buf.view_of_mut())
+                        let _ = drain_ublk_entry_concurrent(
+                            dm,
+                            entries[idx],
+                            mut io_buf.view_of_mut(),
+                            cluster_key.view_of(),
+                        )
                     }
                 }
             }
@@ -207,7 +202,7 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
     std.sync.Channel.release(move ublk_resp_ch)
 
     print_out("ichor-engine shutting down gracefully (quiescing ublk devices for recovery)\n")
-    let _ = try flush_async_queue_concurrent(dm, true)
+    let _ = try flush_async_queue_concurrent_keyed(dm, true, cluster_key.view_of())
     let final_daemon = std.sync.Mutex.into_inner(move dm)
     final_daemon.shutdown_for_upgrade()
     fd_close(ipc_fd)
@@ -301,7 +296,7 @@ pub fn main() {
             return
         }
         if args[0u64] == "--version" || args[0u64] == "version" {
-            print_out("ichor-engine 0.1.0\n")
+            print_out("ichor-engine 0.2.11\n")
             return
         }
         if args[0u64] == "daemon" {

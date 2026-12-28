@@ -108,6 +108,9 @@ pub struct PoolStore {
     pub cache_ring: Vec<u64>
     pub cache_ring_pos: u64
     pub raw_io_buf: Vec<u8>
+    pub frame_buf: std.bytes.Bytes
+    pub wal_batch_buf: std.bytes.Bytes
+    pub wal_payload_buf: std.bytes.Bytes
     pub cluster_key: Vec<u8>
     pub scratch: CodecScratch
     pub reads_total: u64
@@ -197,6 +200,49 @@ priv fn read_latest_superblock(fd: RawFd) -> Option<Superblock> needs { IchorSys
     }
 }
 
+priv fn PoolStore.new_initialized(
+    root_path: str,
+    pool_mode: u8,
+    sb: Superblock,
+    lock_fd: RawFd,
+    block_fd: RawFd,
+    move wal: WalLog,
+) -> PoolStore needs { IchorSys } {
+    PoolStore {
+        root_path: root_path.clone(),
+        pool_mode: pool_mode,
+        extent_size: sb.extent_size.to_u64(),
+        segment_size: sb.segment_size,
+        superblock: sb,
+        lock_fd: lock_fd,
+        block_fd: block_fd,
+        wal: move wal,
+        active_seg_id: 0u64,
+        segments: Map.new<u64, SegmentInfo>(),
+        volumes: Map.new<str, VolumeData>(),
+        snapshots: Map.new<str, SnapshotData>(),
+        dirty_by_vol: Map.new<str, Map<u64, Vec<u8>>>(),
+        dirty_count: 0u64,
+        extent_cache: Map.new<u64, Vec<u8>>(),
+        cache_ring: Vec.with_capacity<u64>(EXTENT_CACHE_MAX),
+        cache_ring_pos: 0u64,
+        raw_io_buf: make_zero_vec(70000u64),
+        frame_buf: std.bytes.Bytes.with_capacity(70000u64),
+        wal_batch_buf: std.bytes.Bytes.with_capacity(8192u64),
+        wal_payload_buf: std.bytes.Bytes.with_capacity(256u64),
+        cluster_key: [],
+        scratch: CodecScratch.new(),
+        reads_total: 0u64,
+        writes_total: 0u64,
+        flushes_total: 0u64,
+        discards_total: 0u64,
+        checksum_errors: 0u64,
+        gc_runs: 0u64,
+        gc_reclaimed_bytes: 0u64,
+        wal_torn_recovered: 0u64,
+    }
+}
+
 /// Opens or initializes a directory-backed extent pool.
 pub fn PoolStore.open_dir(root: str, extent_size: u32, segment_size: u64) -> PoolStore needs { IchorSys, std.sys.Fs } fails { EngineError } {
     std.sys.Fs.make_dir_all(root) catch {
@@ -246,36 +292,7 @@ pub fn PoolStore.open_dir(root: str, extent_size: u32, segment_size: u64) -> Poo
     }
 
     let wal = WalLog.open_file(wal_file_path(root))?
-    let store = PoolStore {
-        root_path: root.clone(),
-        pool_mode: POOL_MODE_DIR,
-        extent_size: sb.extent_size.to_u64(),
-        segment_size: sb.segment_size,
-        superblock: sb,
-        lock_fd: lock_fd,
-        block_fd: RawFd { raw: -1 },
-        wal: wal,
-        active_seg_id: 0u64,
-        segments: Map.new<u64, SegmentInfo>(),
-        volumes: Map.new<str, VolumeData>(),
-        snapshots: Map.new<str, SnapshotData>(),
-        dirty_by_vol: Map.new<str, Map<u64, Vec<u8>>>(),
-        dirty_count: 0u64,
-        extent_cache: Map.new<u64, Vec<u8>>(),
-        cache_ring: Vec.with_capacity<u64>(EXTENT_CACHE_MAX),
-        cache_ring_pos: 0u64,
-        raw_io_buf: make_zero_vec(70000u64),
-        cluster_key: [],
-        scratch: CodecScratch.new(),
-        reads_total: 0u64,
-        writes_total: 0u64,
-        flushes_total: 0u64,
-        discards_total: 0u64,
-        checksum_errors: 0u64,
-        gc_runs: 0u64,
-        gc_reclaimed_bytes: 0u64,
-        wal_torn_recovered: 0u64,
-    }
+    let store = PoolStore.new_initialized(root, POOL_MODE_DIR, sb, lock_fd, RawFd { raw: -1 }, move wal)
     store.recover_from_wal()?
     store
 }
@@ -338,36 +355,7 @@ pub fn PoolStore.open_block(device_path: str, extent_size: u32, segment_size: u6
     }
 
     let wal = WalLog.open_region(bfd, sb.wal_region_offset, sb.wal_region_len)
-    let store = PoolStore {
-        root_path: device_path.clone(),
-        pool_mode: POOL_MODE_BLOCK,
-        extent_size: sb.extent_size.to_u64(),
-        segment_size: sb.segment_size,
-        superblock: sb,
-        lock_fd: bfd,
-        block_fd: bfd,
-        wal: wal,
-        active_seg_id: 0u64,
-        segments: Map.new<u64, SegmentInfo>(),
-        volumes: Map.new<str, VolumeData>(),
-        snapshots: Map.new<str, SnapshotData>(),
-        dirty_by_vol: Map.new<str, Map<u64, Vec<u8>>>(),
-        dirty_count: 0u64,
-        extent_cache: Map.new<u64, Vec<u8>>(),
-        cache_ring: Vec.with_capacity<u64>(EXTENT_CACHE_MAX),
-        cache_ring_pos: 0u64,
-        raw_io_buf: make_zero_vec(70000u64),
-        cluster_key: [],
-        scratch: CodecScratch.new(),
-        reads_total: 0u64,
-        writes_total: 0u64,
-        flushes_total: 0u64,
-        discards_total: 0u64,
-        checksum_errors: 0u64,
-        gc_runs: 0u64,
-        gc_reclaimed_bytes: 0u64,
-        wal_torn_recovered: 0u64,
-    }
+    let store = PoolStore.new_initialized(device_path, POOL_MODE_BLOCK, sb, bfd, bfd, move wal)
     store.recover_from_wal()?
     store
 }
@@ -1031,14 +1019,15 @@ priv fn PoolStore.append_extent_frame_flags(
             data_xxh64: data_hash,
         }
     }
-    let frame = encode_extent_frame_flags(vol_hash, lba, codec, flags, plain_len, data_hash, payload)
-    let flen = frame.len()
+    let flen = EXTENT_HEADER_LEN + payload.len()
     let (seg_id, off) = s.allocate_segment_space(flen)?
+    s.frame_buf.clear()
+    encode_extent_frame_into(mut s.frame_buf, vol_hash, lba, codec, flags, plain_len, data_hash, payload)
     let seg = match s.segments.remove(seg_id) {
         .Some(v) => v,
         .None => fail EngineError { code: "internal", message: "segment disappeared" },
     }
-    fd_pwrite_all(seg.fd, seg.slot_offset + off, frame.view_of())?
+    fd_pwrite_all(seg.fd, seg.slot_offset + off, s.frame_buf.view_of())?
     let updated = SegmentInfo {
         write_pos: off + flen,
         live_bytes: seg.live_bytes + flen,
@@ -1053,6 +1042,66 @@ priv fn PoolStore.append_extent_frame_flags(
         stored_len: payload.len().to_u32(),
         plain_len: plain_len,
         codec: codec,
+        data_xxh64: data_hash,
+    }
+}
+
+priv fn PoolStore.append_extent_from_scratch(
+    mut s: PoolStore,
+    vol_hash: u64,
+    lba: u64,
+    codec: u8,
+    clen: u64,
+    plain_len: u32,
+    data_hash: u64,
+    plain: [u8],
+) -> ExtentRef needs { IchorSys } fails { EngineError } {
+    if codec == CODEC_ZERO {
+        return ExtentRef {
+            seg_id: 0u64,
+            offset: 0u64,
+            stored_len: 0u32,
+            plain_len: plain_len,
+            codec: CODEC_ZERO,
+            data_xxh64: data_hash,
+        }
+    }
+    if codec == CODEC_RAW {
+        return s.append_extent_frame_flags(vol_hash, lba, CODEC_RAW, 0u8, plain_len, data_hash, plain)?
+    }
+    // CODEC_ZSTD: payload resides in s.scratch.c_out[0..clen] (zero heap allocation)
+    let flen = EXTENT_HEADER_LEN + clen
+    let (seg_id, off) = s.allocate_segment_space(flen)?
+    s.frame_buf.clear()
+    encode_extent_frame_into(
+        mut s.frame_buf,
+        vol_hash,
+        lba,
+        CODEC_ZSTD,
+        0u8,
+        plain_len,
+        data_hash,
+        s.scratch.c_out.view_of()[0u64..clen],
+    )
+    let seg = match s.segments.remove(seg_id) {
+        .Some(v) => v,
+        .None => fail EngineError { code: "internal", message: "segment disappeared" },
+    }
+    fd_pwrite_all(seg.fd, seg.slot_offset + off, s.frame_buf.view_of())?
+    let updated = SegmentInfo {
+        write_pos: off + flen,
+        live_bytes: seg.live_bytes + flen,
+        total_bytes: seg.total_bytes + flen,
+        dirty: true,
+        ..seg
+    }
+    s.segments.insert(seg_id, updated)
+    ExtentRef {
+        seg_id: seg_id,
+        offset: off,
+        stored_len: clen.to_u32(),
+        plain_len: plain_len,
+        codec: CODEC_ZSTD,
         data_xxh64: data_hash,
     }
 }
@@ -1115,16 +1164,25 @@ priv fn PoolStore.read_extent_verified(mut s: PoolStore, eref: ExtentRef) -> Vec
     out
 }
 
+/// Fast 1-lookup helper returning `(fd, slot_offset)` for an already-open
+/// segment, falling back to `ensure_segment_open` only on cache miss.
+priv fn PoolStore.segment_fd_offset(mut s: PoolStore, seg_id: u64) -> (RawFd, u64) needs { IchorSys } fails { EngineError } {
+    if s.segments.get_view(seg_id) is .Some(v) {
+        return (v.fd, v.slot_offset)
+    }
+    s.ensure_segment_open(seg_id)?
+    match s.segments.get_view(seg_id) {
+        .Some(v) => (v.fd, v.slot_offset),
+        .None => fail EngineError { code: "corrupt", message: "missing segment ${seg_id}" },
+    }
+}
+
 /// Reads and verifies one logical extent directly from storage without using cache (used by scrub).
 priv fn PoolStore.read_extent_from_disk(mut s: PoolStore, eref: ExtentRef) -> Vec<u8> needs { IchorSys } fails { EngineError } {
     if eref.codec == CODEC_ZERO {
         return make_zero_vec(s.extent_size)
     }
-    s.ensure_segment_open(eref.seg_id)?
-    let (seg_fd, seg_slot_off) = match s.segments.get_view(eref.seg_id) {
-        .Some(v) => (v.fd, v.slot_offset),
-        .None => fail EngineError { code: "corrupt", message: "missing segment ${eref.seg_id}" },
-    }
+    let (seg_fd, seg_slot_off) = s.segment_fd_offset(eref.seg_id)?
     let total_len = EXTENT_HEADER_LEN + eref.stored_len.to_u64()
     if total_len > s.raw_io_buf.len() {
         s.raw_io_buf = make_zero_vec(total_len)
@@ -1197,7 +1255,8 @@ priv fn PoolStore.read_extent_from_disk(mut s: PoolStore, eref: ExtentRef) -> Ve
     plain
 }
 
-/// Persists all dirty cached extents for `vol_id` into segments and WAL.
+/// Persists all dirty cached extents for `vol_id` into segments and WAL
+/// using zero-allocation compression/frame buffers and a single batched WAL pwrite.
 pub fn PoolStore.flush_volume_dirty(mut s: PoolStore, vol_id: str) needs { IchorSys } fails { EngineError } {
     let dmap = match s.dirty_by_vol.remove(vol_id) {
         .Some(m) => m,
@@ -1215,25 +1274,108 @@ pub fn PoolStore.flush_volume_dirty(mut s: PoolStore, vol_id: str) needs { Ichor
     }
 
     let esz = s.extent_size
-    let lbas: Vec<u64> = []
+    let est_wal_bytes = cnt * (WAL_HEADER_LEN + 64u64 + vol_id.len())
+    if s.wal.is_block && s.wal.write_pos + est_wal_bytes + 262144u64 > s.wal.region_len {
+        s.checkpoint_wal()?
+    }
+
+    let lbas: Vec<u64> = Vec.with_capacity<u64>(cnt)
     for lba in dmap.keys_view() {
         lbas.push(lba)
     }
-    let written_refs: Vec<(u64, ExtentRef)> = []
+    let written_refs: Vec<(u64, ExtentRef)> = Vec.with_capacity<(u64, ExtentRef)>(cnt)
+    s.wal_batch_buf.clear()
+    let wal_count: u64 = 0u64
+
+    // Fast path: if the active segment has headroom for the entire batch without
+    // rotation, pack all extent frames into `s.frame_buf` and issue ONE pwrite
+    // syscall + ONE segment map update for the entire batch.
+    let worst_batch_bytes = cnt * (EXTENT_HEADER_LEN + esz + 64u64)
+    let (use_seg_batch, batch_seg_id, batch_base_off) = if s.active_seg_id != 0u64 && !vol_enc {
+        match s.segments.get_view(s.active_seg_id) {
+            .Some(seg) => {
+                if seg.capacity > seg.write_pos && (seg.capacity - seg.write_pos) >= worst_batch_bytes {
+                    (true, seg.seg_id, seg.write_pos)
+                } else {
+                    (false, 0u64, 0u64)
+                }
+            }
+            .None => (false, 0u64, 0u64),
+        }
+    } else {
+        (false, 0u64, 0u64)
+    }
+    if use_seg_batch {
+        s.frame_buf.clear()
+    }
+
     for lba in lbas {
         if dmap.remove(lba) is .Some(plain) {
             let hash = data_xxh64(plain.view_of())
-            let comp = compress_extent(plain.view_of(), vol_comp, mut s.scratch)
-            let eref = if vol_enc && s.cluster_key.len() == 32u64 && comp.codec != CODEC_ZERO {
+            let (codec, clen) = compress_extent_into(plain.view_of(), vol_comp, mut s.scratch)
+            let eref = if use_seg_batch {
+                if codec == CODEC_ZERO {
+                    ExtentRef {
+                        seg_id: 0u64,
+                        offset: 0u64,
+                        stored_len: 0u32,
+                        plain_len: esz.to_u32(),
+                        codec: CODEC_ZERO,
+                        data_xxh64: hash,
+                    }
+                } else {
+                    let off = batch_base_off + s.frame_buf.len()
+                    if codec == CODEC_ZSTD {
+                        encode_extent_frame_into(
+                            mut s.frame_buf,
+                            vol_hash,
+                            lba,
+                            CODEC_ZSTD,
+                            0u8,
+                            esz.to_u32(),
+                            hash,
+                            s.scratch.c_out.view_of()[0u64..clen],
+                        )
+                    } else {
+                        encode_extent_frame_into(
+                            mut s.frame_buf,
+                            vol_hash,
+                            lba,
+                            CODEC_RAW,
+                            0u8,
+                            esz.to_u32(),
+                            hash,
+                            plain.view_of(),
+                        )
+                    }
+                    ExtentRef {
+                        seg_id: batch_seg_id,
+                        offset: off,
+                        stored_len: clen.to_u32(),
+                        plain_len: esz.to_u32(),
+                        codec: codec,
+                        data_xxh64: hash,
+                    }
+                }
+            } else if vol_enc && s.cluster_key.len() == 32u64 && codec != CODEC_ZERO {
                 let nonce = make_zero_vec(12u64)
                 crypto_random_bytes(mut nonce.view_of_mut())?
-                let aad = build_extent_aad(vol_hash, lba, comp.codec, esz.to_u32())
-                let sealed = crypto_aead_seal(
-                    s.cluster_key.view_of(),
-                    nonce.view_of(),
-                    aad.view_of(),
-                    comp.payload.view_of(),
-                )?
+                let aad = build_extent_aad(vol_hash, lba, codec, esz.to_u32())
+                let sealed = if codec == CODEC_ZSTD {
+                    crypto_aead_seal(
+                        s.cluster_key.view_of(),
+                        nonce.view_of(),
+                        aad.view_of(),
+                        s.scratch.c_out.view_of()[0u64..clen],
+                    )?
+                } else {
+                    crypto_aead_seal(
+                        s.cluster_key.view_of(),
+                        nonce.view_of(),
+                        aad.view_of(),
+                        plain.view_of(),
+                    )?
+                }
                 let packed = std.bytes.Bytes.with_capacity(12u64 + sealed.len())
                 packed.push_bytes(nonce.view_of())
                 packed.push_bytes(sealed.view_of())
@@ -1241,23 +1383,26 @@ pub fn PoolStore.flush_volume_dirty(mut s: PoolStore, vol_id: str) needs { Ichor
                 s.append_extent_frame_flags(
                     vol_hash,
                     lba,
-                    comp.codec,
+                    codec,
                     EXTENT_FLAG_ENCRYPTED,
                     esz.to_u32(),
                     hash,
                     enc_bytes.view_of(),
                 )?
             } else {
-                s.append_extent_frame(
+                s.append_extent_from_scratch(
                     vol_hash,
                     lba,
-                    comp.codec,
+                    codec,
+                    clen,
                     esz.to_u32(),
                     hash,
-                    comp.payload.view_of(),
+                    plain.view_of(),
                 )?
             }
-            let wpayload = encode_wal_put_extent(
+            s.wal_payload_buf.clear()
+            encode_wal_put_extent_into(
+                mut s.wal_payload_buf,
                 vol_id,
                 lba,
                 eref.seg_id,
@@ -1267,13 +1412,41 @@ pub fn PoolStore.flush_volume_dirty(mut s: PoolStore, vol_id: str) needs { Ichor
                 eref.codec,
                 eref.data_xxh64,
             )
-            let _ = s.wal_append(WAL_OP_PUT_EXTENT, 0u16, vol_epoch, wpayload.view_of(), false)?
+            encode_wal_record_into(
+                mut s.wal_batch_buf,
+                WAL_OP_PUT_EXTENT,
+                0u16,
+                s.wal.next_lsn + wal_count,
+                vol_epoch,
+                s.wal_payload_buf.view_of(),
+            )
+            wal_count = wal_count + 1u64
             if eref.codec != CODEC_ZERO {
                 let cache_key = (eref.seg_id << 36u64) ^ eref.offset
                 s.cache_insert(cache_key, move plain)
             }
             written_refs.push((lba, eref))
         }
+    }
+
+    if use_seg_batch && s.frame_buf.len() > 0u64 {
+        let seg = match s.segments.remove(batch_seg_id) {
+            .Some(v) => v,
+            .None => fail EngineError { code: "internal", message: "active segment disappeared" },
+        }
+        let blen = s.frame_buf.len()
+        fd_pwrite_all(seg.fd, seg.slot_offset + batch_base_off, s.frame_buf.view_of())?
+        s.segments.insert(batch_seg_id, SegmentInfo {
+            write_pos: batch_base_off + blen,
+            live_bytes: seg.live_bytes + blen,
+            total_bytes: seg.total_bytes + blen,
+            dirty: true,
+            ..seg
+        })
+    }
+
+    if wal_count > 0u64 {
+        s.wal.append_encoded_batch(s.wal_batch_buf.view_of(), wal_count, false)?
     }
 
     if s.volumes.remove(vol_id) is .Some(vol) {
@@ -1305,42 +1478,34 @@ pub fn PoolStore.flush_all_dirty(mut s: PoolStore) needs { IchorSys } fails { En
     }
 }
 
-/// Strictly ordered durability barrier: flushes all dirty cached extents, then
-/// fdatasyncs all dirty data segments FIRST, then fdatasyncs the WAL SECOND.
-/// Never returns until all data and WAL metadata are on stable media.
+/// Strictly ordered O(1) durability barrier: flushes all dirty cached extents,
+/// then fdatasyncs the active dirty data segment FIRST (rotated segments are
+/// already synced on rotation), then fdatasyncs the WAL SECOND.
 pub fn PoolStore.flush(mut s: PoolStore) needs { IchorSys } fails { EngineError } {
     s.flush_all_dirty()?
+    let active_dirty = false
+    if s.active_seg_id != 0u64 {
+        if s.segments.get_view(s.active_seg_id) is .Some(seg) {
+            active_dirty = seg.dirty
+        }
+    }
     if s.pool_mode == POOL_MODE_BLOCK {
         // Single block device fd carries both segments and WAL
-        let any_dirty = s.wal.dirty
-        let seg_ids: Vec<u64> = []
-        for k in s.segments.keys_view() {
-            seg_ids.push(k)
-        }
-        for sid in seg_ids {
-            if s.segments.remove(sid) is .Some(seg) {
-                if seg.dirty {
-                    any_dirty = true
-                }
-                s.segments.insert(sid, SegmentInfo { dirty: false, ..seg })
+        if active_dirty {
+            if s.segments.remove(s.active_seg_id) is .Some(seg) {
+                s.segments.insert(s.active_seg_id, SegmentInfo { dirty: false, ..seg })
             }
         }
-        if any_dirty {
+        if active_dirty || s.wal.dirty {
             fd_fdatasync(s.block_fd)?
             s.wal.dirty = false
             s.wal.syncs = s.wal.syncs + 1u64
         }
     } else {
-        let seg_ids: Vec<u64> = []
-        for k in s.segments.keys_view() {
-            seg_ids.push(k)
-        }
-        for sid in seg_ids {
-            if s.segments.remove(sid) is .Some(seg) {
-                if seg.dirty {
-                    fd_fdatasync(seg.fd)?
-                }
-                s.segments.insert(sid, SegmentInfo { dirty: false, ..seg })
+        if active_dirty {
+            if s.segments.remove(s.active_seg_id) is .Some(seg) {
+                fd_fdatasync(seg.fd)?
+                s.segments.insert(s.active_seg_id, SegmentInfo { dirty: false, ..seg })
             }
         }
         s.wal.sync()?
@@ -1474,6 +1639,10 @@ pub fn PoolStore.write_range(
 
     let esz = s.extent_size
     let cursor: u64 = 0u64
+    let dmap = match s.dirty_by_vol.remove(vol_id) {
+        .Some(m) => m,
+        .None => Map.new<u64, Vec<u8>>(),
+    }
 
     while cursor < data.len() {
         let abs_off = offset + cursor
@@ -1482,42 +1651,46 @@ pub fn PoolStore.write_range(
         let remain = data.len() - cursor
         let chunk = if in_ext + remain > esz { esz - in_ext } else { remain }
 
-        let dmap = match s.dirty_by_vol.remove(vol_id) {
-            .Some(m) => m,
-            .None => Map.new<u64, Vec<u8>>(),
-        }
-
         if dmap.remove(lba) is .Some(existing_dirty) {
             let buf = existing_dirty
             fast_memcpy(mut buf.view_of_mut(), in_ext, data, cursor, chunk)
             dmap.insert(lba, move buf)
-            s.dirty_by_vol.insert(vol_id.clone(), move dmap)
         } else {
-            s.dirty_by_vol.insert(vol_id.clone(), move dmap)
-            let buf: Vec<u8> = if in_ext == 0u64 && chunk == esz {
-                copy_slice_vec(data[cursor..(cursor + esz)])
-            } else {
-                let existing_ref: Option<ExtentRef> = match s.volumes.get_view(vol_id) {
-                    .Some(v) => v.extents.lookup(lba),
-                    .None => .None,
+            let buf_res: Result<Vec<u8>, EngineError> = try {
+                if in_ext == 0u64 && chunk == esz {
+                    copy_slice_vec(data[cursor..(cursor + esz)])
+                } else {
+                    let existing_ref: Option<ExtentRef> = match s.volumes.get_view(vol_id) {
+                        .Some(v) => v.extents.lookup(lba),
+                        .None => .None,
+                    }
+                    let base = match existing_ref {
+                        .Some(er) => s.read_extent_verified(er)?,
+                        .None => make_zero_vec(esz),
+                    }
+                    fast_memcpy(mut base.view_of_mut(), in_ext, data, cursor, chunk)
+                    base
                 }
-                let base = match existing_ref {
-                    .Some(er) => s.read_extent_verified(er)?,
-                    .None => make_zero_vec(esz),
+            }
+            match buf_res {
+                .Ok(buf) => {
+                    dmap.insert(lba, move buf)
+                    s.dirty_count = s.dirty_count + 1u64
                 }
-                fast_memcpy(mut base.view_of_mut(), in_ext, data, cursor, chunk)
-                base
+                .Err(err) => {
+                    if !dmap.is_empty() {
+                        s.dirty_by_vol.insert(vol_id.clone(), move dmap)
+                    }
+                    fail err
+                }
             }
-            let dmap2 = match s.dirty_by_vol.remove(vol_id) {
-                .Some(m) => m,
-                .None => Map.new<u64, Vec<u8>>(),
-            }
-            dmap2.insert(lba, move buf)
-            s.dirty_by_vol.insert(vol_id.clone(), move dmap2)
-            s.dirty_count = s.dirty_count + 1u64
         }
 
         cursor = cursor + chunk
+    }
+
+    if !dmap.is_empty() {
+        s.dirty_by_vol.insert(vol_id.clone(), move dmap)
     }
 
     s.writes_total = s.writes_total + 1u64
@@ -1621,10 +1794,12 @@ pub fn PoolStore.read_range(
         let chunk = if in_ext + remain > esz { esz - in_ext } else { remain }
 
         let hit_dirty = false
-        if s.dirty_by_vol.get_view(vol_id) is .Some(dmap) {
-            if dmap.get_view(lba) is .Some(dbuf) {
-                fast_memcpy(mut dst, cursor, dbuf.view_of(), in_ext, chunk)
-                hit_dirty = true
+        if s.dirty_count > 0u64 {
+            if s.dirty_by_vol.get_view(vol_id) is .Some(dmap) {
+                if dmap.get_view(lba) is .Some(dbuf) {
+                    fast_memcpy(mut dst, cursor, dbuf.view_of(), in_ext, chunk)
+                    hit_dirty = true
+                }
             }
         }
         if !hit_dirty {
@@ -1682,11 +1857,7 @@ pub fn PoolStore.read_raw_extent(
     if eref.codec == CODEC_ZERO {
         return .Some((eref, []))
     }
-    s.ensure_segment_open(eref.seg_id)?
-    let (seg_fd, seg_slot_off) = match s.segments.get_view(eref.seg_id) {
-        .Some(v) => (v.fd, v.slot_offset),
-        .None => fail EngineError { code: "corrupt", message: "missing segment ${eref.seg_id}" },
-    }
+    let (seg_fd, seg_slot_off) = s.segment_fd_offset(eref.seg_id)?
     let total_len = EXTENT_HEADER_LEN + eref.stored_len.to_u64()
     if total_len > s.raw_io_buf.len() {
         s.raw_io_buf = make_zero_vec(total_len)

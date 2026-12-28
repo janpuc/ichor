@@ -49,15 +49,17 @@ pub fn copy_slice_vec(src: [u8]) -> Vec<u8> needs { IchorSys } {
     b.into_vec()
 }
 
-/// Compresses a logical extent payload.
-/// All-zero blocks collapse to CODEC_ZERO with an empty payload.
-/// Blocks that do not save at least MIN_COMPRESSION_SAVINGS bytes stay CODEC_RAW.
-pub fn compress_extent(plain: [u8], enable_zstd: bool, mut scratch: CodecScratch) -> CompressedExtent needs { IchorSys } {
+/// Compresses a logical extent payload in place into `scratch.c_out` without
+/// allocating a new Vec. Returns `(codec, compressed_len)`:
+/// - `CODEC_ZERO`: payload is empty (all zeroes)
+/// - `CODEC_RAW`: caller uses `plain` directly (no copy)
+/// - `CODEC_ZSTD`: compressed bytes live in `scratch.c_out[0..compressed_len]`
+pub fn compress_extent_into(plain: [u8], enable_zstd: bool, mut scratch: CodecScratch) -> (u8, u64) needs { IchorSys } {
     if is_all_zero(plain) {
-        return CompressedExtent { codec: CODEC_ZERO, payload: [] }
+        return (CODEC_ZERO, 0u64)
     }
     if !enable_zstd || plain.len() < 512u64 {
-        return CompressedExtent { codec: CODEC_RAW, payload: copy_slice_vec(plain) }
+        return (CODEC_RAW, plain.len())
     }
 
     // Fast path: runtime-loaded SIMD libzstd level 1
@@ -66,29 +68,41 @@ pub fn compress_extent(plain: [u8], enable_zstd: bool, mut scratch: CodecScratch
         if rc > 0 {
             let zlen = rc.to_u64()
             if zlen + MIN_COMPRESSION_SAVINGS <= plain.len() {
-                return CompressedExtent {
-                    codec: CODEC_ZSTD,
-                    payload: copy_slice_vec(scratch.c_out.view_of()[0u64..zlen]),
-                }
+                return (CODEC_ZSTD, zlen)
             }
-            return CompressedExtent { codec: CODEC_RAW, payload: copy_slice_vec(plain) }
+            return (CODEC_RAW, plain.len())
         }
         if rc != -2 {
             // Buffer not compressible or error, keep raw
-            return CompressedExtent { codec: CODEC_RAW, payload: copy_slice_vec(plain) }
+            return (CODEC_RAW, plain.len())
         }
     }
 
     // Fallback: pure Blood std.compress.zstd
     scratch.tmp.clear()
     let zlen = std.compress.zstd.compress_with_scratch_into(plain, mut scratch.comp, mut scratch.tmp)
-    if zlen > 0u64 && zlen + MIN_COMPRESSION_SAVINGS <= plain.len() {
-        return CompressedExtent {
-            codec: CODEC_ZSTD,
-            payload: copy_slice_vec(scratch.tmp.view_of()[0u64..zlen]),
-        }
+    if zlen > 0u64 && zlen + MIN_COMPRESSION_SAVINGS <= plain.len() && zlen <= scratch.c_out.len() {
+        fast_memcpy(mut scratch.c_out.view_of_mut(), 0u64, scratch.tmp.view_of(), 0u64, zlen)
+        return (CODEC_ZSTD, zlen)
     }
 
+    (CODEC_RAW, plain.len())
+}
+
+/// Compresses a logical extent payload, returning an owned CompressedExtent.
+/// All-zero blocks collapse to CODEC_ZERO with an empty payload.
+/// Blocks that do not save at least MIN_COMPRESSION_SAVINGS bytes stay CODEC_RAW.
+pub fn compress_extent(plain: [u8], enable_zstd: bool, mut scratch: CodecScratch) -> CompressedExtent needs { IchorSys } {
+    let (codec, clen) = compress_extent_into(plain, enable_zstd, mut scratch)
+    if codec == CODEC_ZERO {
+        return CompressedExtent { codec: CODEC_ZERO, payload: [] }
+    }
+    if codec == CODEC_ZSTD {
+        return CompressedExtent {
+            codec: CODEC_ZSTD,
+            payload: copy_slice_vec(scratch.c_out.view_of()[0u64..clen]),
+        }
+    }
     CompressedExtent { codec: CODEC_RAW, payload: copy_slice_vec(plain) }
 }
 
