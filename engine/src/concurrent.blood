@@ -220,10 +220,10 @@ pub fn write_volume_concurrent(
             let sent_ok = false
             let attempt: u64 = 0u64
             // Retry briefly with backoff so rolling ichor-engine DaemonSet upgrades
-            // on a peer (~2-5s restart) never return spurious -EIO to mounted ext4.
-            while !sent_ok && attempt < 15u64 {
+            // on a peer (~2s restart) never return spurious -EIO to mounted ext4.
+            while !sent_ok && attempt < 8u64 {
                 if attempt > 1u64 {
-                    sleep_ms(300u64)
+                    sleep_ms(250u64)
                 }
                 let c_res = try take_or_connect_peer_unlocked(dm, peer.host, peer.port, prep.key.view_of())
                 match c_res {
@@ -311,9 +311,9 @@ pub fn flush_volume_concurrent(
             let ok = false
             let attempt: u64 = 0u64
             let last_err = EngineError { code: "repl", message: "sync peer flush failed" }
-            while !ok && attempt < 15u64 {
+            while !ok && attempt < 8u64 {
                 if attempt > 1u64 {
-                    sleep_ms(300u64)
+                    sleep_ms(250u64)
                 }
                 let cres = try take_or_connect_peer_unlocked(dm, peer.host, peer.port, key.view_of())
                 match cres {
@@ -885,6 +885,58 @@ pub fn serve_http_metrics_concurrent(
     fd_close(client_fd)
 }
 
+/// Serves one Unix socket IPC request on the dedicated IPC lane.
+/// Any op that mutates kernel ublk devices (`attach_volume`, `detach_volume`,
+/// `delete_volume`) is routed via `ublk_req_ch` / `ublk_resp_ch` onto the main
+/// ublk OS thread so Linux ublk_drv's `ubq_daemon` thread affinity is always met,
+/// while `ping`, `pool_info`, `list_volumes`, `create_volume`, etc. answer in < 1 ms.
+pub fn serve_ipc_routed(
+    dm: view std.sync.Mutex<EngineDaemon>,
+    client_fd: RawFd,
+    ublk_req_ch: view std.sync.Channel<str>,
+    ublk_resp_ch: view std.sync.Channel<str>,
+) needs { IchorSys } {
+    let buf = std.bytes.Bytes.new()
+    let chunk: [u8; 4096] = [0; 4096]
+    let handled = false
+    while !handled {
+        let n = stream_read(client_fd, mut chunk) catch { _ => 0u64 }
+        if n == 0u64 {
+            break
+        }
+        buf.push_bytes(chunk[0u64..n])
+        let nl = buf.view_of().find_byte(0u64, buf.len(), 10u8)
+        if nl < buf.len() {
+            let line = std.text.from_utf8_slice(buf.view_of()[0u64..nl]) catch { _ => "" }
+            let trimmed = line.trim()
+            if !trimmed.is_empty() {
+                let need_ublk_thread = trimmed.contains("\"attach_volume\"")
+                    || trimmed.contains("\"detach_volume\"")
+                    || trimmed.contains("\"delete_volume\"")
+                let resp = if need_ublk_thread {
+                    let sres = ublk_req_ch.send(trimmed.clone())
+                    if sres.is_ok() {
+                        match (try ublk_resp_ch.recv()) {
+                            .Ok(r) => r,
+                            .Err(_) => "{\"ok\":false,\"code\":\"closed\",\"error\":\"engine shutting down\"}\n",
+                        }
+                    } else {
+                        "{\"ok\":false,\"code\":\"closed\",\"error\":\"engine shutting down\"}\n"
+                    }
+                } else {
+                    dm.with { mut d => d.handle_ipc_request(trimmed) }
+                }
+                let _ = try stream_write_all(client_fd, resp)
+            }
+            handled = true
+        }
+        if buf.len() > 1048576u64 {
+            break
+        }
+    }
+    fd_close(client_fd)
+}
+
 /// Serves one Unix socket IPC request without holding `dm` during socket reads/writes.
 pub fn serve_ipc_concurrent(
     dm: view std.sync.Mutex<EngineDaemon>,
@@ -928,9 +980,9 @@ priv fn remote_read_concurrent(
     let key = dm.with { mut d => copy_slice_vec(d.cluster_key.view_of()) }
     let attempt: u64 = 0u64
     let last_err = EngineError { code: "net", message: "remote read failed" }
-    while attempt < 25u64 {
+    while attempt < 10u64 {
         if attempt > 1u64 {
-            sleep_ms(400u64)
+            sleep_ms(250u64)
         }
         let cres = try take_or_connect_peer_unlocked(dm, host, port, key.view_of())
         match cres {
@@ -971,9 +1023,9 @@ priv fn remote_write_concurrent(
     let key = dm.with { mut d => copy_slice_vec(d.cluster_key.view_of()) }
     let attempt: u64 = 0u64
     let last_err = EngineError { code: "net", message: "remote write failed" }
-    while attempt < 25u64 {
+    while attempt < 10u64 {
         if attempt > 1u64 {
-            sleep_ms(400u64)
+            sleep_ms(250u64)
         }
         let cres = try take_or_connect_peer_unlocked(dm, host, port, key.view_of())
         match cres {
@@ -1010,9 +1062,9 @@ priv fn remote_flush_concurrent(
     let key = dm.with { mut d => copy_slice_vec(d.cluster_key.view_of()) }
     let attempt: u64 = 0u64
     let last_err = EngineError { code: "net", message: "remote flush failed" }
-    while attempt < 25u64 {
+    while attempt < 10u64 {
         if attempt > 1u64 {
-            sleep_ms(400u64)
+            sleep_ms(250u64)
         }
         let cres = try take_or_connect_peer_unlocked(dm, host, port, key.view_of())
         match cres {

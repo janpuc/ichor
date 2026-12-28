@@ -63,6 +63,8 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
 
     let dm = std.sync.Mutex.new(move daemon)
     let stop_flag = std.sync.Atomic.new(false)
+    let ublk_req_ch = std.sync.Channel.new<str>(16u64)
+    let ublk_resp_ch = std.sync.Channel.new<str>(16u64)
 
     scope {
         // Lane 1: Dedicated /healthz (lock-free!) and /metrics HTTP listener
@@ -88,16 +90,73 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
             run_repl_server_pool(dm, repl_fd)
         }
 
-        // Lane 3 (main OS thread): ublk io_uring polling + Unix IPC control plane
-        // Keeping attach/recover/poll/commit/detach on the SAME OS thread satisfies
-        // Linux ublk_drv's strict `current == ubq->ubq_daemon` affinity invariant.
-        let last_gc_ns = monotonic_ns()
-        let last_dirty_ns = monotonic_ns()
-        let last_rebuild_ns = monotonic_ns()
+        // Lane 3: Dedicated Unix IPC control-plane listener
+        // Non-ublk ops (ping, pool_info, list_volumes, create_volume, snapshots)
+        // answer immediately (< 1 ms) without waiting on ublk I/O or peer retries.
+        // ublk ops (attach/detach/delete) route via channel onto Lane 5 (main OS thread).
+        let ipc_task = fork {
+            let ifds: [i32; 1] = [ipc_fd.raw]
+            let iready: [u8; 1] = [0u8]
+            while !stop_flag.load(std.sync.Ordering.Acquire) && !stop_requested() {
+                iready[0u64] = 0u8
+                let _ = poll_fds(ifds, 80, mut iready)
+                if iready[0u64] != 0u8 {
+                    let iopt = unix_accept(ipc_fd, 0) catch { _ => .None }
+                    if iopt is .Some(cfd) {
+                        serve_ipc_routed(dm, cfd, ublk_req_ch, ublk_resp_ch)
+                    }
+                }
+            }
+        }
+
+        // Lane 4: Dedicated background timers (dirty flush, async replication, delta rebuild, GC)
+        let bg_task = fork {
+            let last_gc_ns = monotonic_ns()
+            let last_dirty_ns = monotonic_ns()
+            let last_rebuild_ns = monotonic_ns()
+            while !stop_flag.load(std.sync.Ordering.Acquire) && !stop_requested() {
+                sleep_ms(30u64)
+                let now = monotonic_ns()
+                if now - last_dirty_ns > 50000000u64 {
+                    let need_flush = dm.with { mut d => d.store.dirty_count > 0u64 }
+                    if need_flush {
+                        let _ = dm.with { mut d => try d.store.flush_all_dirty() }
+                        last_dirty_ns = now
+                    }
+                }
+                let _ = try flush_async_queue_concurrent(dm, false)
+                if now - last_rebuild_ns > 3000000000u64 {
+                    let has_dirty = dm.with { mut d => !d.dirty_peers.is_empty() }
+                    if has_dirty {
+                        let _ = reconcile_dirty_peers_concurrent(dm)
+                    }
+                    last_rebuild_ns = now
+                }
+                if now - last_gc_ns > 60000000000u64 {
+                    let _ = dm.with { mut d => try d.store.compact_gc(50u64) }
+                    last_gc_ns = now
+                }
+            }
+        }
+
+        // Lane 5 (main OS thread): ublk io_uring polling + ublk attach/detach execution
+        // Satisfies Linux ublk_drv's strict `current == ubq->ubq_daemon` affinity invariant.
         let io_buf = make_zero_vec(262144u64)
 
         while !stop_requested() {
-            let (entries, has_work) = dm.with { mut d =>
+            // Drain any pending attach_volume / detach_volume / delete_volume commands
+            let draining = true
+            while draining {
+                match ublk_req_ch.try_recv() {
+                    .Ok(req_line) => {
+                        let resp = dm.with { mut d => d.handle_ipc_request(req_line) }
+                        let _ = ublk_resp_ch.send(resp)
+                    }
+                    .Err(_) => draining = false,
+                }
+            }
+
+            let entries = dm.with { mut d =>
                 let list: Vec<UblkPollEntry> = []
                 for vid in d.ublk_devices.keys_view() {
                     if d.ublk_devices.get_view(vid) is .Some(dev) {
@@ -113,64 +172,39 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
                         }
                     }
                 }
-                let busy = !d.async_queue.is_empty() || d.store.dirty_count > 0u64
-                (move list, busy)
+                list
             }
 
-            let poll_list: Vec<i32> = Vec.with_capacity<i32>(1u64 + entries.len())
-            let ready: Vec<u8> = Vec.with_capacity<u8>(1u64 + entries.len())
-            poll_list.push(ipc_fd.raw)
-            ready.push(0u8)
-            for e in entries {
-                poll_list.push(e.ring_fd)
-                ready.push(0u8)
-            }
-            let wait_ms: i32 = if has_work { 10 } else { 30 }
-            let _ = poll_fds(poll_list.view_of(), wait_ms, mut ready.view_of_mut())
-
-            let ublk_handled: u64 = 0u64
-            for idx in 0u64..entries.len() {
-                if ready[1u64 + idx] != 0u8 {
-                    ublk_handled = ublk_handled + drain_ublk_entry_concurrent(dm, entries[idx], mut io_buf.view_of_mut())
+            if entries.is_empty() {
+                sleep_ms(10u64)
+            } else {
+                let poll_list: Vec<i32> = Vec.with_capacity<i32>(entries.len())
+                let ready: Vec<u8> = Vec.with_capacity<u8>(entries.len())
+                for e in entries {
+                    poll_list.push(e.ring_fd)
+                    ready.push(0u8)
                 }
-            }
-
-            if ready[0u64] != 0u8 {
-                let iopt = unix_accept(ipc_fd, 0) catch { _ => .None }
-                if iopt is .Some(cfd) {
-                    serve_ipc_concurrent(dm, cfd)
+                let _ = poll_fds(poll_list.view_of(), 10, mut ready.view_of_mut())
+                for idx in 0u64..entries.len() {
+                    if ready[idx] != 0u8 {
+                        let _ = drain_ublk_entry_concurrent(dm, entries[idx], mut io_buf.view_of_mut())
+                    }
                 }
-            }
-
-            let now = monotonic_ns()
-            if ublk_handled == 0u64 || now - last_dirty_ns > 50000000u64 {
-                let need_flush = dm.with { mut d => d.store.dirty_count > 0u64 }
-                if need_flush {
-                    let _ = dm.with { mut d => try d.store.flush_all_dirty() }
-                    last_dirty_ns = now
-                }
-            }
-            let _ = try flush_async_queue_concurrent(dm, false)
-
-            if now - last_rebuild_ns > 3000000000u64 {
-                let has_dirty = dm.with { mut d => !d.dirty_peers.is_empty() }
-                if has_dirty {
-                    let _ = reconcile_dirty_peers_concurrent(dm)
-                }
-                last_rebuild_ns = now
-            }
-
-            if now - last_gc_ns > 60000000000u64 {
-                let _ = dm.with { mut d => try d.store.compact_gc(50u64) }
-                last_gc_ns = now
             }
         }
 
         stop_flag.store(true, std.sync.Ordering.Release)
         dm.with { mut d => d.shutting_down = true }
+        std.sync.Channel.close(ublk_req_ch)
+        std.sync.Channel.close(ublk_resp_ch)
         let _ = std.tasks.Task.join_ok(move metrics_task)
+        let _ = std.tasks.Task.join_ok(move ipc_task)
+        let _ = std.tasks.Task.join_ok(move bg_task)
         let _ = std.tasks.Task.join_ok(move repl_task)
     }
+
+    std.sync.Channel.release(move ublk_req_ch)
+    std.sync.Channel.release(move ublk_resp_ch)
 
     print_out("ichor-engine shutting down gracefully (quiescing ublk devices for recovery)\n")
     let _ = try flush_async_queue_concurrent(dm, true)

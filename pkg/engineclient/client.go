@@ -182,9 +182,6 @@ func (c *Client) Call(ctx context.Context, req map[string]any, out any) error {
 			return err
 		}
 	} else {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-
 		var d net.Dialer
 		d.Timeout = 10 * time.Second
 		conn, err := d.DialContext(ctx, "unix", c.sockPath)
