@@ -351,14 +351,12 @@ int32_t ichor_unix_connect(const uint8_t *path, size_t path_len, int32_t *out_fd
 }
 
 int32_t ichor_unix_accept(int32_t listen_fd, int32_t timeout_ms, int32_t *out_fd) {
-    struct timeval tv;
     if (timeout_ms >= 0) {
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(listen_fd, &rfds);
-        tv.tv_sec = timeout_ms / 1000;
-        tv.tv_usec = (timeout_ms % 1000) * 1000;
-        int ready = select(listen_fd + 1, &rfds, NULL, NULL, &tv);
+        struct pollfd pfd;
+        pfd.fd = listen_fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int ready = poll(&pfd, 1, timeout_ms);
         if (ready == 0) {
             *out_fd = -1;
             return 0;
@@ -368,7 +366,7 @@ int32_t ichor_unix_accept(int32_t listen_fd, int32_t timeout_ms, int32_t *out_fd
                 *out_fd = -1;
                 return 0;
             }
-            set_err("select accept failed", errno);
+            set_err("poll accept failed", errno);
             return -1;
         }
     }

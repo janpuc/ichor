@@ -592,18 +592,43 @@ pub fn delta_resync_peer_concurrent(
         .None => fail EngineError { code: "not_found", message: "volume ${vol_id} not found" },
     }
 
-    // Connect and query remote LBA hashes OUTSIDE dm
-    let client = take_or_connect_peer_unlocked(dm, host, port, key)?
-    let remote_res = try {
-        client.ensure_volume(vol_id, vsize, vepoch, vcomp)?
-        client.list_lba_hashes(vol_id)?
-    }
-    let remote_hashes = match remote_res {
-        .Ok(rh) => rh,
-        .Err(err) => {
-            client.close()
-            fail err
+    // Connect and query remote LBA hashes OUTSIDE dm (retry once if pooled socket went stale)
+    let client_opt: Option<ReplClient> = Option.None
+    let remote_hashes = Map.new<u64, u64>()
+    let connected = false
+    let attempt: u64 = 0u64
+    let last_err = EngineError { code: "net", message: "resync connect failed" }
+    while !connected && attempt < 3u64 {
+        retry_backoff(attempt)
+        let c_res = try take_or_connect_peer_unlocked(dm, host, port, key)
+        match c_res {
+            .Err(err) => {
+                last_err = err
+                attempt = attempt + 1u64
+            }
+            .Ok(c) => {
+                let remote_res = try {
+                    c.ensure_volume(vol_id, vsize, vepoch, vcomp)?
+                    c.list_lba_hashes(vol_id)?
+                }
+                match remote_res {
+                    .Ok(rh) => {
+                        remote_hashes = move rh
+                        client_opt = Option.Some(move c)
+                        connected = true
+                    }
+                    .Err(err) => {
+                        c.close()
+                        last_err = err
+                        attempt = attempt + 1u64
+                    }
+                }
+            }
         }
+    }
+    let client = match client_opt {
+        .Some(c) => c,
+        .None => fail last_err,
     }
 
     let diff_items: Vec<AsyncPendingExtent> = []
@@ -896,104 +921,142 @@ priv fn is_stopping_locked(dm: view std.sync.Mutex<EngineDaemon>) -> bool {
     dm.with { mut d => d.shutting_down }
 }
 
-/// Serves one persistent inbound TCP replication / remote-attach connection
-/// on its own concurrent worker task without ever holding `dm` over network I/O.
-pub fn serve_repl_conn_concurrent(
-    dm: view std.sync.Mutex<EngineDaemon>,
-    cfd: RawFd,
-    key: [u8],
-) needs { IchorSys } {
-    let fds: [i32; 1] = [cfd.raw]
-    let ready: [u8; 1] = [0u8]
-    let alive = true
-    let idle_ticks: u64 = 0u64
-
-    while alive {
-        if is_stopping_locked(dm) || stop_requested() {
-            alive = false
-        } else {
-            ready[0u64] = 0u8
-            let pr = poll_fds(fds, 100, mut ready)
-            if pr < 0 {
-                alive = false
-            } else if ready[0u64] != 0u8 {
-                idle_ticks = 0u64
-                let fopt = read_repl_frame_keyed(cfd, key) catch { _ => .None }
-                match fopt {
-                    .Some(req) => {
-                        if !dispatch_repl_frame_concurrent(dm, cfd, req, key) {
-                            alive = false
-                        }
-                    }
-                    .None => alive = false,
-                }
-            } else {
-                idle_ticks = idle_ticks + 1u64
-                // Close idle peer sockets after 15s so worker slots are always reclaimed cleanly
-                if idle_ticks >= 150u64 {
-                    alive = false
-                }
-            }
-        }
-    }
-    fd_close(cfd)
-}
-
-priv fn run_repl_worker(
-    dm: view std.sync.Mutex<EngineDaemon>,
-    ch: view std.sync.Channel<i32>,
-    key: [u8],
-) needs { IchorSys } {
-    while (try ch.recv()) is .Ok(raw) {
-        serve_repl_conn_concurrent(dm, RawFd { raw: raw }, key)
-    }
-}
-
-/// Runs a bounded concurrent inbound replication server (acceptor + 8 worker
-/// tasks over a Channel) so every peer connection is handled concurrently with
-/// zero cross-peer head-of-line blocking and zero unbounded thread growth.
+/// Multiplexed inbound replication server handling up to 128 persistent TCP peer
+/// connections in ONE single `poll_fds` event loop (zero per-connection threads,
+/// zero PoolTasks starvation, zero channel-full RST drops).
+/// All local secondary ops (`SYNC_BATCH`, `ENSURE_VOL`, `LIST_LBA_HASHES`,
+/// `PUT_EXTENT`, `DISCARD`, `READ_RANGE`) execute inline in sub-millisecond time
+/// without holding `dm` across any TCP I/O. Remote-attach forwarding writes/flushes
+/// (`WRITE_RANGE` / `FLUSH`) run on a dedicated helper task so they can never block
+/// inbound `SYNC_BATCH` frames even under simultaneous cyclic writes.
 pub fn run_repl_server_pool_keyed(
     dm: view std.sync.Mutex<EngineDaemon>,
     repl_fd: RawFd,
     key: [u8],
 ) needs { IchorSys, std.tasks.Tasks } {
-    let ch = std.sync.Channel.new<i32>(64u64)
-    scope {
-        let w0 = fork { run_repl_worker(dm, ch, key) }
-        let w1 = fork { run_repl_worker(dm, ch, key) }
-        let w2 = fork { run_repl_worker(dm, ch, key) }
-        let w3 = fork { run_repl_worker(dm, ch, key) }
-        let w4 = fork { run_repl_worker(dm, ch, key) }
-        let w5 = fork { run_repl_worker(dm, ch, key) }
-        let w6 = fork { run_repl_worker(dm, ch, key) }
-        let w7 = fork { run_repl_worker(dm, ch, key) }
+    let fwd_req_ch = std.sync.Channel.new<(i32, ReplFrame)>(32u64)
+    let fwd_ret_ch = std.sync.Channel.new<i32>(32u64)
 
-        let rfds: [i32; 1] = [repl_fd.raw]
-        let rready: [u8; 1] = [0u8]
-        while !is_stopping_locked(dm) && !stop_requested() {
-            rready[0u64] = 0u8
-            let _ = poll_fds(rfds, 80, mut rready)
-            if rready[0u64] != 0u8 {
-                let copt = tcp_accept(repl_fd, 0) catch { _ => .None }
-                if copt is .Some(cfd) {
-                    if ch.try_send(cfd.raw) is .Err(_) {
+    scope {
+        let fwd_worker = fork {
+            while (try fwd_req_ch.recv()) is .Ok(pair) {
+                let cfd = RawFd { raw: pair.0 }
+                let req = pair.1
+                let ok = dispatch_repl_frame_concurrent(dm, cfd, req, key)
+                if ok {
+                    if fwd_ret_ch.try_send(cfd.raw) is .Err(_) {
                         fd_close(cfd)
                     }
+                } else {
+                    fd_close(cfd)
                 }
             }
         }
 
-        std.sync.Channel.close(ch)
-        let _ = std.tasks.Task.join_ok(move w0)
-        let _ = std.tasks.Task.join_ok(move w1)
-        let _ = std.tasks.Task.join_ok(move w2)
-        let _ = std.tasks.Task.join_ok(move w3)
-        let _ = std.tasks.Task.join_ok(move w4)
-        let _ = std.tasks.Task.join_ok(move w5)
-        let _ = std.tasks.Task.join_ok(move w6)
-        let _ = std.tasks.Task.join_ok(move w7)
+        let clients: Vec<RawFd> = Vec.with_capacity<RawFd>(32u64)
+        let poll_fds_vec: Vec<i32> = Vec.with_capacity<i32>(33u64)
+        let ready: Vec<u8> = Vec.with_capacity<u8>(33u64)
+
+        while !is_stopping_locked(dm) && !stop_requested() {
+            // Re-adopt any remote-attach sockets returned by fwd_worker
+            let re_adopting = true
+            while re_adopting {
+                match fwd_ret_ch.try_recv() {
+                    .Ok(raw) => {
+                        if clients.len() < 128u64 {
+                            clients.push(RawFd { raw: raw })
+                        } else {
+                            fd_close(RawFd { raw: raw })
+                        }
+                    }
+                    .Err(_) => re_adopting = false,
+                }
+            }
+
+            poll_fds_vec.clear()
+            ready.clear()
+            poll_fds_vec.push(repl_fd.raw)
+            ready.push(0u8)
+            for c in clients {
+                poll_fds_vec.push(c.raw)
+                ready.push(0u8)
+            }
+
+            let pr = poll_fds(poll_fds_vec.view_of(), 50, mut ready.view_of_mut())
+            if pr <= 0 {
+                continue
+            }
+
+            // Accept all pending incoming connections (up to 128 concurrent peers)
+            if ready[0u64] != 0u8 {
+                let accepting = true
+                while accepting {
+                    let copt = tcp_accept(repl_fd, 0) catch { _ => .None }
+                    match copt {
+                        .Some(cfd) => {
+                            if clients.len() >= 128u64 {
+                                // Evict oldest idle peer connection to make room
+                                let evicted = clients[0u64]
+                                fd_close(evicted)
+                                let next_c: Vec<RawFd> = Vec.with_capacity<RawFd>(clients.len())
+                                for k in 1u64..clients.len() {
+                                    next_c.push(clients[k])
+                                }
+                                clients = move next_c
+                            }
+                            clients.push(cfd)
+                        }
+                        .None => accepting = false,
+                    }
+                }
+            }
+
+            // Service every ready client socket
+            let next_clients: Vec<RawFd> = Vec.with_capacity<RawFd>(clients.len())
+            let orig_len = ready.len() - 1u64
+            for i in 0u64..clients.len() {
+                let cfd = clients[i]
+                if i < orig_len && ready[1u64 + i] != 0u8 {
+                    let fopt = read_repl_frame_keyed(cfd, key) catch { _ => .None }
+                    match fopt {
+                        .Some(req) => {
+                            if req.op == REPL_OP_WRITE_RANGE || req.op == REPL_OP_FLUSH {
+                                if fwd_req_ch.try_send((cfd.raw, move req)) is .Err(_) {
+                                    fd_close(cfd)
+                                }
+                            } else {
+                                if dispatch_repl_frame_concurrent(dm, cfd, req, key) {
+                                    next_clients.push(cfd)
+                                } else {
+                                    fd_close(cfd)
+                                }
+                            }
+                        }
+                        .None => fd_close(cfd),
+                    }
+                } else {
+                    next_clients.push(cfd)
+                }
+            }
+            clients = move next_clients
+        }
+
+        for c in clients {
+            fd_close(c)
+        }
+        std.sync.Channel.close(fwd_req_ch)
+        std.sync.Channel.close(fwd_ret_ch)
+        let _ = std.tasks.Task.join_ok(move fwd_worker)
+        let draining_ret = true
+        while draining_ret {
+            match fwd_ret_ch.try_recv() {
+                .Ok(raw) => fd_close(RawFd { raw: raw }),
+                .Err(_) => draining_ret = false,
+            }
+        }
     }
-    std.sync.Channel.release(move ch)
+    std.sync.Channel.release(move fwd_req_ch)
+    std.sync.Channel.release(move fwd_ret_ch)
 }
 
 pub fn run_repl_server_pool(

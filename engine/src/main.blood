@@ -111,12 +111,13 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
         }
 
         // Lane 4: Dedicated background timers (dirty flush, async replication, delta rebuild, GC)
+        // Uses cooperative `std.tasks.sleep` so this lane lends its PoolTasks thread while sleeping.
         let bg_task = fork {
             let last_gc_ns = monotonic_ns()
             let last_dirty_ns = monotonic_ns()
             let last_rebuild_ns = monotonic_ns()
             while !stop_flag.load(std.sync.Ordering.Acquire) && !stop_requested() {
-                sleep_ms(30u64)
+                let _ = try std.tasks.sleep(std.time.millis(30))
                 let now = monotonic_ns()
                 if now - last_dirty_ns > 50000000u64 {
                     let need_flush = dm.with { mut d => d.store.dirty_count > 0u64 }
@@ -296,7 +297,7 @@ pub fn main() {
             return
         }
         if args[0u64] == "--version" || args[0u64] == "version" {
-            print_out("ichor-engine 0.2.11\n")
+            print_out("ichor-engine 0.2.12\n")
             return
         }
         if args[0u64] == "daemon" {
