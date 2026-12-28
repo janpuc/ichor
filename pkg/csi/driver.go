@@ -23,7 +23,7 @@ import (
 
 const (
 	DriverName      = "ichor.janpuc.com"
-	DriverVersion   = "0.2.14"
+	DriverVersion   = "0.2.15"
 	TopologyNodeKey = "topology.ichor.janpuc.com/node"
 
 	ParamReplMode     = "ichor.janpuc.com/replication"

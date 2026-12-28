@@ -7,6 +7,16 @@
 /// /healthz responds in < 0.1 ms regardless of disk or peer load.
 namespace ichor_engine
 
+/// Cap each async replication wire batch to 64 extents (<= 4 MiB uncompressed),
+/// staying 8x below the 32 MiB frame limit and bounding transient AEAD memory
+/// under multi-GiB concurrent write bursts.
+pub const ASYNC_BATCH_MAX_EXTENTS: u64 = 64u64
+
+/// Upper bound on queued async extents in RAM. If writers outpace an offline
+/// or slow peer beyond this cap, the peer is marked dirty so chunked delta
+/// resync catches it up with flat memory usage.
+pub const ASYNC_QUEUE_MAX_EXTENTS: u64 = 4096u64
+
 pub struct PreparedSyncWrite {
     pub vol_id: str
     pub vol_size: u64
@@ -176,6 +186,7 @@ priv fn record_repl_sent_locked(
     dm.with { mut d =>
         d.repl_metrics.bytes_sent = d.repl_metrics.bytes_sent + payload_bytes
         d.repl_metrics.extents_replicated = d.repl_metrics.extents_replicated + extents
+        d.repl_metrics.batches_sent = d.repl_metrics.batches_sent + 1u64
     }
 }
 
@@ -301,15 +312,23 @@ pub fn write_volume_concurrent_keyed(
                 }
             } else if repl_mode == REPL_ASYNC {
                 let lba = first_lba
-                while lba <= last_lba {
-                    d.async_queue.push(AsyncPendingExtent {
-                        vol_id: vol_id.clone(),
-                        lba: lba,
-                        epoch: epoch,
-                        enqueued_ns: t0,
-                        is_discard: false,
-                    })
-                    lba = lba + 1u64
+                if d.async_queue.len() >= ASYNC_QUEUE_MAX_EXTENTS {
+                    if d.vol_peers.lookup(vol_id) is .Some(ps) {
+                        for p in ps {
+                            d.dirty_peers.insert("${vol_id}\t${p.host}:${p.port}", true)
+                        }
+                    }
+                } else {
+                    while lba <= last_lba {
+                        d.async_queue.push(AsyncPendingExtent {
+                            vol_id: vol_id.clone(),
+                            lba: lba,
+                            epoch: epoch,
+                            enqueued_ns: t0,
+                            is_discard: false,
+                        })
+                        lba = lba + 1u64
+                    }
                 }
                 d.repl_metrics.lag_extents = d.async_queue.len()
                 d.write_hist.observe((monotonic_ns() - t0) / 1000u64)
@@ -445,114 +464,161 @@ pub fn flush_volume_concurrent(
     flush_volume_concurrent_keyed(dm, vol_id, key.view_of())?
 }
 
-/// Flushes pending async replication queue without holding `dm` during TCP sends.
+/// Flushes pending async replication queue in bounded `<= ASYNC_BATCH_MAX_EXTENTS`
+/// chunks without holding `dm` during TCP sends. Bounding each wire batch keeps
+/// transient serialization + AEAD memory under ~12 MiB even under multi-GiB write storms.
 pub fn flush_async_queue_concurrent_keyed(
     dm: view std.sync.Mutex<EngineDaemon>,
     force_flush_barrier: bool,
     key: [u8],
 ) -> u64 needs { IchorSys } fails { EngineError } {
-    let now = monotonic_ns()
-    let batches: Vec<PreparedAsyncBatch> = dm.with { mut d =>
-        let out: Vec<PreparedAsyncBatch> = []
-        if d.async_queue.is_empty() {
-            d.repl_metrics.lag_extents = 0u64
-            d.repl_metrics.lag_ms = 0u64
-            return out
-        }
-        if !force_flush_barrier && d.async_queue.len() < 16u64 && (now - d.last_async_flush_ns) < 50000000u64 {
-            let oldest = d.async_queue[0u64].enqueued_ns
-            d.repl_metrics.lag_ms = (now - oldest) / 1000000u64
-            return out
-        }
+    let max_chunks: u64 = if force_flush_barrier { 100000u64 } else { 16u64 }
+    let chunks_done: u64 = 0u64
+    let total_sent: u64 = 0u64
 
-        let by_vol = Map.new<str, Vec<AsyncPendingExtent>>()
-        let seen = Map.new<str, bool>()
-        let q = move d.async_queue
-        d.async_queue = []
-        let i = q.len()
-        while i > 0u64 {
-            i = i - 1u64
-            let item = q[i].clone()
-            let vid_key = item.vol_id.clone()
-            let dedup_key = "${vid_key}#${item.lba}"
-            if !seen.contains(dedup_key) {
-                seen.insert(dedup_key, true)
-                let list = match by_vol.remove(vid_key) {
-                    .Some(prev) => prev,
-                    .None => [],
+    while chunks_done < max_chunks {
+        let now = monotonic_ns()
+        let next_batch: Option<(PreparedAsyncBatch, bool)> = dm.with { mut d =>
+            if d.async_queue.is_empty() {
+                d.repl_metrics.lag_extents = 0u64
+                d.repl_metrics.lag_ms = 0u64
+                return Option.None
+            }
+            if chunks_done == 0u64 && !force_flush_barrier && d.async_queue.len() < 16u64 && (now - d.last_async_flush_ns) < 50000000u64 {
+                let oldest = d.async_queue[0u64].enqueued_ns
+                d.repl_metrics.lag_ms = (now - oldest) / 1000000u64
+                return Option.None
+            }
+
+            // Deduplicate pending items keeping the latest entry per (vol_id, lba).
+            let seen = Map.new<str, bool>()
+            let dedup: Vec<AsyncPendingExtent> = []
+            let q = move d.async_queue
+            d.async_queue = []
+            let i = q.len()
+            while i > 0u64 {
+                i = i - 1u64
+                let item = q[i].clone()
+                let dedup_key = "${item.vol_id}#${item.lba}"
+                if !seen.contains(dedup_key) {
+                    seen.insert(dedup_key, true)
+                    dedup.push(move item)
                 }
-                list.push(move item)
-                by_vol.insert(vid_key, move list)
+            }
+
+            // Select the first volume with live metadata and peers, pack at most
+            // ASYNC_BATCH_MAX_EXTENTS for it, and keep all remaining items queued.
+            let chosen_vol = ""
+            let chosen_peers: Vec<PeerEndpoint> = []
+            let chosen_size: u64 = 0u64
+            let chosen_epoch: u64 = 0u64
+            let chosen_comp = false
+            let chunk: Vec<AsyncPendingExtent> = []
+            let remaining: Vec<AsyncPendingExtent> = []
+
+            for item in dedup {
+                let vid = item.vol_id.clone()
+                if chosen_vol.is_empty() {
+                    let peers = match d.vol_peers.lookup(vid) {
+                        .Some(ps) => ps,
+                        .None => [],
+                    }
+                    if peers.is_empty() {
+                        continue
+                    }
+                    match d.store.volumes.get_view(vid) {
+                        .Some(v) => {
+                            chosen_vol = vid
+                            chosen_peers = move peers
+                            chosen_size = v.size_bytes
+                            chosen_epoch = v.epoch
+                            chosen_comp = v.compression
+                            chunk.push(item.clone())
+                        }
+                        .None => continue,
+                    }
+                } else if vid == chosen_vol && chunk.len() < ASYNC_BATCH_MAX_EXTENTS {
+                    chunk.push(item.clone())
+                } else {
+                    remaining.push(item.clone())
+                }
+            }
+
+            let queue_empty = remaining.is_empty()
+            d.async_queue = move remaining
+            d.last_async_flush_ns = monotonic_ns()
+            d.repl_metrics.lag_extents = d.async_queue.len()
+            if queue_empty {
+                d.repl_metrics.lag_ms = 0u64
+            } else {
+                let oldest = d.async_queue[0u64].enqueued_ns
+                d.repl_metrics.lag_ms = if d.last_async_flush_ns > oldest {
+                    (d.last_async_flush_ns - oldest) / 1000000u64
+                } else {
+                    0u64
+                }
+            }
+
+            if chosen_vol.is_empty() || chunk.is_empty() {
+                return Option.None
+            }
+            let _ = try d.store.flush_volume_dirty(chosen_vol)
+            let packed = try pack_items_into_batch(mut d.store, chunk.view_of())
+            match packed {
+                .Ok(res) => Option.Some((
+                    PreparedAsyncBatch {
+                        vol_id: chosen_vol,
+                        vol_size: chosen_size,
+                        epoch: chosen_epoch,
+                        comp: chosen_comp,
+                        peers: move chosen_peers,
+                        batch_bytes: move res.0,
+                        extent_count: res.1,
+                        payload_bytes: res.2,
+                    },
+                    queue_empty,
+                )),
+                .Err(_) => Option.None,
             }
         }
 
-        let vkeys: Vec<str> = []
-        for k in by_vol.keys_view() {
-            vkeys.push(k.clone())
-        }
-        for vid in vkeys {
-            let items = match by_vol.remove(vid) {
-                .Some(v) => v,
-                .None => continue,
-            }
-            let peers = match d.vol_peers.lookup(vid) {
-                .Some(ps) => ps,
-                .None => [],
-            }
-            if peers.is_empty() {
-                continue
-            }
-            let (vol_size, epoch, comp) = match d.store.volumes.get_view(vid) {
-                .Some(v) => (v.size_bytes, v.epoch, v.compression),
-                .None => continue,
-            }
-            let _ = try d.store.flush_volume_dirty(vid)
-            let packed = try pack_items_into_batch(mut d.store, items.view_of())
-            if packed is .Ok(res) {
-                out.push(PreparedAsyncBatch {
-                    vol_id: vid.clone(),
-                    vol_size: vol_size,
-                    epoch: epoch,
-                    comp: comp,
-                    peers: move peers,
-                    batch_bytes: move res.0,
-                    extent_count: res.1,
-                    payload_bytes: res.2,
-                })
+        match next_batch {
+            .None => break,
+            .Some(pair) => {
+                let batch = pair.0
+                let queue_empty = pair.1
+                let send_flush = force_flush_barrier && queue_empty
+                for peer in batch.peers {
+                    let sres = send_batch_to_peer_unlocked(
+                        dm,
+                        peer.host,
+                        peer.port,
+                        batch.vol_id,
+                        batch.vol_size,
+                        batch.epoch,
+                        batch.comp,
+                        batch.batch_bytes.view_of(),
+                        send_flush,
+                        key,
+                        2u64,
+                    )
+                    match sres {
+                        .Ok(_) => {
+                            total_sent = total_sent + batch.extent_count
+                            record_repl_sent_locked(dm, batch.extent_count, batch.payload_bytes)
+                        }
+                        .Err(_) => {
+                            mark_peer_dirty_locked(dm, batch.vol_id, peer.host, peer.port)
+                        }
+                    }
+                }
+                chunks_done = chunks_done + 1u64
             }
         }
-        d.last_async_flush_ns = monotonic_ns()
-        d.repl_metrics.lag_extents = 0u64
-        d.repl_metrics.lag_ms = 0u64
-        out
     }
 
-    let total_sent: u64 = 0u64
-    for batch in batches {
-        for peer in batch.peers {
-            let sres = send_batch_to_peer_unlocked(
-                dm,
-                peer.host,
-                peer.port,
-                batch.vol_id,
-                batch.vol_size,
-                batch.epoch,
-                batch.comp,
-                batch.batch_bytes.view_of(),
-                force_flush_barrier,
-                key,
-                2u64,
-            )
-            match sres {
-                .Ok(_) => {
-                    total_sent = total_sent + batch.extent_count
-                    record_repl_sent_locked(dm, batch.extent_count, batch.payload_bytes)
-                }
-                .Err(_) => {
-                    mark_peer_dirty_locked(dm, batch.vol_id, peer.host, peer.port)
-                }
-            }
-        }
+    if total_sent >= ASYNC_BATCH_MAX_EXTENTS {
+        malloc_trim()
     }
     total_sent
 }

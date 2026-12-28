@@ -556,3 +556,72 @@ test "3-node simultaneous cyclic sync writes never deadlock" {
         assert data_xxh64(v_ca.view_of()) == data_xxh64(p_ca.view_of())
     }
 }
+
+test "chunked async flush streams >2x batch cap cleanly under encryption" {
+    provide { std.sys.Host, std.tasks.PoolTasks, IchorSys } {
+        let tmp_p = std.r#test.TempDir.with_prefix("ichor-chunk-p-")?
+        let root_p = tmp_p.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move tmp_p) }
+
+        let tmp_s = std.r#test.TempDir.with_prefix("ichor-chunk-s-")?
+        let root_s = tmp_s.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move tmp_s) }
+
+        let key_str = "ichor-chunked-async-regression-test-key"
+        let key32 = crypto_sha256(key_str)
+
+        let dp = EngineDaemon.open("node-p", root_p, "dir", DEFAULT_EXTENT_SIZE, 16777216u64)?
+        dp.set_cluster_key(key_str)
+        let ds = EngineDaemon.open("node-s", root_s, "dir", DEFAULT_EXTENT_SIZE, 16777216u64)?
+        ds.set_cluster_key(key_str)
+
+        let (lfd_s, port_s) = tcp_listen("127.0.0.1", 0u16)?
+        let esz = DEFAULT_EXTENT_SIZE.to_u64()
+        let vol_size = 150u64 * esz
+        dp.store.create_volume("bulk-vol", vol_size, REPL_ASYNC, true)?
+        dp.set_peers("bulk-vol", move [PeerEndpoint { host: "127.0.0.1", port: port_s }])
+
+        let mp = std.sync.Mutex.new(move dp)
+        let ms = std.sync.Mutex.new(move ds)
+
+        let p0 = make_pseudo_random(esz, 1001u64)
+        let p_last = make_pseudo_random(esz, 1001u64 + 149u64)
+
+        let res = scope {
+            let srv = fork {
+                run_repl_server_pool_keyed(ms, lfd_s, key32.view_of())
+            }
+            let writer = fork {
+                for idx in 0u64..150u64 {
+                    let blk = make_pseudo_random(esz, 1001u64 + idx)
+                    write_volume_concurrent_keyed(mp, "bulk-vol", idx * esz, blk.view_of(), false, key32.view_of())?
+                }
+                let drained = flush_async_queue_concurrent_keyed(mp, true, key32.view_of())?
+                assert drained == 150u64
+                let (lag, batches) = mp.with { mut d => (d.async_queue.len(), d.repl_metrics.batches_sent) }
+                assert lag == 0u64
+                assert batches >= 3u64
+            }
+            let wr = std.tasks.Task.join(move writer)
+            ms.with { mut d => d.shutting_down = true }
+            let _ = std.tasks.Task.join_ok(move srv)
+            wr
+        }
+
+        let dp_end = std.sync.Mutex.into_inner(move mp)
+        let ds_end = std.sync.Mutex.into_inner(move ms)
+        defer {
+            dp_end.store.close()
+            ds_end.store.close()
+        }
+        match res { .Ok(_) => {}, .Err(e) => fail e }
+
+        let got0 = make_zero_vec(esz)
+        ds_end.store.read_range("bulk-vol", 0u64, mut got0.view_of_mut())?
+        assert data_xxh64(got0.view_of()) == data_xxh64(p0.view_of())
+
+        let got_last = make_zero_vec(esz)
+        ds_end.store.read_range("bulk-vol", 149u64 * esz, mut got_last.view_of_mut())?
+        assert data_xxh64(got_last.view_of()) == data_xxh64(p_last.view_of())
+    }
+}
