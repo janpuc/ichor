@@ -499,6 +499,7 @@ func (d *Driver) ControllerPublishVolume(ctx context.Context, req *csipb.Control
 
 	_ = d.RefreshPeersFromCRDsIfStale(ctx, 30*time.Second)
 	d.ensureVolumeHydrated(ctx, volID)
+	d.refreshVolumeFromCRD(ctx, volID)
 
 	d.mu.Lock()
 	rec, ok := d.volumes[volID]
@@ -536,12 +537,51 @@ func (d *Driver) ControllerPublishVolume(ctx context.Context, req *csipb.Control
 	sizeBytes := rec.SizeBytes
 	primNode := rec.PrimaryNode
 	repNodes := append([]string(nil), rec.ReplicaNodes...)
+	allNodes := rec.allNodes()
 	d.mu.Unlock()
 
-	// If an RWO replicated volume attaches on a secondary replica node, promote
-	// that node to primary so writes replicate cleanly to the other replica(s).
-	if !isRWX && hasLocal && primNode != nodeID && len(repNodes) > 0 {
-		_ = d.promoteVolumePrimary(ctx, volID, nodeID, peersCopy, nil, 0, false, false, fmt.Sprintf("attached on replica %s", nodeID))
+	// For replicated RWO volumes attaching locally:
+	// 1. Query live engine epochs across all replica nodes so we never mount at a
+	//    stale epoch that a standby replica would fence.
+	// 2. If attaching on a secondary replica, drain + delta-resync oldPrimary -> nodeID
+	//    BEFORE promoting nodeID (and fail with Unavailable if the alive oldPrimary
+	//    cannot finish syncing, so kubelet retries instead of mounting stale data).
+	if !isRWX && hasLocal && len(repNodes) > 0 {
+		epochs, maxEngineEpoch := d.queryVolumeEpochs(ctx, volID, poolName, allNodes, peersCopy)
+		if primNode != nodeID {
+			if err := d.promoteVolumePrimary(
+				ctx,
+				volID,
+				nodeID,
+				peersCopy,
+				nil,
+				maxEngineEpoch,
+				false,
+				false,
+				true,
+				fmt.Sprintf("attached on replica %s", nodeID),
+			); err != nil {
+				d.mu.Lock()
+				if cur, ok := d.volumes[volID]; ok {
+					delete(cur.PublishedTo, nodeID)
+				}
+				d.mu.Unlock()
+				return nil, status.Errorf(codes.Unavailable, "promote replica %s for %s: %v", nodeID, volID, err)
+			}
+		} else if epochs[nodeID] > 0 && epochs[nodeID] < maxEngineEpoch {
+			_ = d.promoteVolumePrimary(
+				ctx,
+				volID,
+				nodeID,
+				peersCopy,
+				nil,
+				maxEngineEpoch,
+				false,
+				false,
+				false,
+				fmt.Sprintf("healed primary %s epoch above standby max %d on attach", nodeID, maxEngineEpoch),
+			)
+		}
 	}
 
 	if isRWX && shareSvc == "" && d.shareManager != nil {

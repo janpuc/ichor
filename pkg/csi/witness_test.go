@@ -8,6 +8,10 @@ import (
 	"sync"
 	"testing"
 
+	csipb "github.com/container-storage-interface/spec/lib/go/csi"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/janpuc/ichor/pkg/engineclient"
 )
 
@@ -17,7 +21,9 @@ type mockNodeAgent struct {
 	peersSet    []string
 	peersSetCnt int
 	epochSet    uint64
+	drainCnt    int
 	resyncPeers []string
+	failResync  bool
 }
 
 func (m *mockNodeAgent) handler() http.Handler {
@@ -49,7 +55,14 @@ func (m *mockNodeAgent) handler() http.Handler {
 				m.peersSet = []string{pstr}
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "data": map[string]any{"volume_id": req["volume_id"]}})
+		case "drain_volume":
+			m.drainCnt++
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "data": map[string]any{"extents_drained": 5}})
 		case "resync_peer":
+			if m.failResync {
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "code": "net", "error": "injected resync failure"})
+				return
+			}
 			pstr, _ := req["peer"].(string)
 			m.resyncPeers = append(m.resyncPeers, pstr)
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "data": map[string]any{"extents_rebuilt": 42, "bytes_sent": 102400}})
@@ -127,5 +140,155 @@ func TestWitnessAlignsPrimaryToLiveMountedReplica(t *testing.T) {
 	drv.reconcileWitnessOnce(context.Background())
 	if rec.Epoch != 3 || len(agent0.resyncPeers) != 1 {
 		t.Fatalf("expected second witness cycle to be a no-op, got epoch=%d resyncs=%d", rec.Epoch, len(agent0.resyncPeers))
+	}
+}
+
+func TestControllerPublishSyncsFromOldPrimaryBeforePromotingReplica(t *testing.T) {
+	// Pod moves from oldPrimary k8s-1 to secondary replica k8s-2.
+	// ControllerPublishVolume must drain + delta-resync k8s-1 -> k8s-2 BEFORE promoting k8s-2.
+	agent1 := &mockNodeAgent{
+		vols: []engineclient.VolumeInfo{
+			{ID: "vol-slskd", SizeBytes: 5 << 30, Epoch: 1, ReplMode: "async"},
+		},
+	}
+	agent2 := &mockNodeAgent{
+		vols: []engineclient.VolumeInfo{
+			{ID: "vol-slskd", SizeBytes: 5 << 30, Epoch: 1, ReplMode: "async"},
+		},
+	}
+	srv1 := httptest.NewServer(agent1.handler())
+	defer srv1.Close()
+	srv2 := httptest.NewServer(agent2.handler())
+	defer srv2.Close()
+
+	drv := NewDriver(Config{
+		Mode: "controller",
+		StaticPeers: []NodePeer{
+			{NodeName: "k8s-1", AgentAddress: srv1.URL, ReplHost: "192.168.69.21", ReplPort: 7420, Client: engineclient.NewHTTP(srv1.URL)},
+			{NodeName: "k8s-2", AgentAddress: srv2.URL, ReplHost: "192.168.69.22", ReplPort: 7420, Client: engineclient.NewHTTP(srv2.URL)},
+		},
+	})
+	drv.volumes["vol-slskd"] = &volumeRecord{
+		ID:           "vol-slskd",
+		Name:         "vol-slskd",
+		Pool:         DefaultPoolName,
+		SizeBytes:    5 << 30,
+		ReplMode:     "async",
+		Replicas:     2,
+		Compression:  true,
+		AccessMode:   "RWO",
+		QuorumPolicy: "strict",
+		PrimaryNode:  "k8s-1",
+		ReplicaNodes: []string{"k8s-2"},
+		Epoch:        1,
+		PublishedTo:  map[string]bool{},
+	}
+
+	capReq := &csipb.VolumeCapability{
+		AccessType: &csipb.VolumeCapability_Mount{Mount: &csipb.VolumeCapability_MountVolume{FsType: "ext4"}},
+		AccessMode: &csipb.VolumeCapability_AccessMode{Mode: csipb.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
+	}
+
+	// 1. If alive oldPrimary fails resync, ControllerPublishVolume must return Unavailable
+	//    and refuse to promote or publish the stale replica.
+	agent1.failResync = true
+	_, err := drv.ControllerPublishVolume(context.Background(), &csipb.ControllerPublishVolumeRequest{
+		VolumeId:         "vol-slskd",
+		NodeId:           "k8s-2",
+		VolumeCapability: capReq,
+	})
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("expected codes.Unavailable on pre-promote resync failure, got %v", err)
+	}
+	if drv.volumes["vol-slskd"].PrimaryNode != "k8s-1" || len(drv.volumes["vol-slskd"].PublishedTo) != 0 {
+		t.Fatalf("expected primary unchanged and PublishedTo rolled back, got prim=%s pub=%v",
+			drv.volumes["vol-slskd"].PrimaryNode, drv.volumes["vol-slskd"].PublishedTo)
+	}
+
+	// 2. Once resync succeeds, k8s-1 drains + resyncs to k8s-2, then k8s-2 is promoted to epoch 2.
+	agent1.failResync = false
+	resp, err := drv.ControllerPublishVolume(context.Background(), &csipb.ControllerPublishVolumeRequest{
+		VolumeId:         "vol-slskd",
+		NodeId:           "k8s-2",
+		VolumeCapability: capReq,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error on publish: %v", err)
+	}
+	if agent1.drainCnt < 2 || len(agent1.resyncPeers) != 1 || agent1.resyncPeers[0] != "192.168.69.22:7420" {
+		t.Fatalf("expected k8s-1 drain + resync to 192.168.69.22:7420, got drain=%d resync=%v", agent1.drainCnt, agent1.resyncPeers)
+	}
+	if drv.volumes["vol-slskd"].PrimaryNode != "k8s-2" || agent2.epochSet != 2 || resp.PublishContext["epoch"] != "2" {
+		t.Fatalf("expected k8s-2 promoted at epoch 2, got prim=%s engineEp=%d ctx=%v",
+			drv.volumes["vol-slskd"].PrimaryNode, agent2.epochSet, resp.PublishContext)
+	}
+}
+
+func TestControllerPublishAndWitnessHealFencedPrimaryEpoch(t *testing.T) {
+	// Standby k8s-0 is at epoch 2 while primary k8s-2 is at epoch 1.
+	// Both ControllerPublishVolume and reconcileWitnessOnce must bump k8s-2 to epoch 3.
+	agent0 := &mockNodeAgent{
+		vols: []engineclient.VolumeInfo{
+			{ID: "vol-qui", SizeBytes: 2 << 30, Epoch: 2, ReplMode: "sync"},
+		},
+	}
+	agent2 := &mockNodeAgent{
+		vols: []engineclient.VolumeInfo{
+			{ID: "vol-qui", SizeBytes: 2 << 30, Epoch: 1, ReplMode: "sync", DevicePath: "/dev/ublkb3"},
+		},
+	}
+	srv0 := httptest.NewServer(agent0.handler())
+	defer srv0.Close()
+	srv2 := httptest.NewServer(agent2.handler())
+	defer srv2.Close()
+
+	drv := NewDriver(Config{
+		Mode: "controller",
+		StaticPeers: []NodePeer{
+			{NodeName: "k8s-0", AgentAddress: srv0.URL, ReplHost: "192.168.69.20", ReplPort: 7420, Client: engineclient.NewHTTP(srv0.URL)},
+			{NodeName: "k8s-2", AgentAddress: srv2.URL, ReplHost: "192.168.69.22", ReplPort: 7420, Client: engineclient.NewHTTP(srv2.URL)},
+		},
+	})
+	drv.volumes["vol-qui"] = &volumeRecord{
+		ID:           "vol-qui",
+		Name:         "vol-qui",
+		Pool:         DefaultPoolName,
+		SizeBytes:    2 << 30,
+		ReplMode:     "sync",
+		Replicas:     2,
+		Compression:  true,
+		AccessMode:   "RWO",
+		QuorumPolicy: "strict",
+		PrimaryNode:  "k8s-2",
+		ReplicaNodes: []string{"k8s-0"},
+		Epoch:        1,
+		PublishedTo:  map[string]bool{},
+	}
+
+	capReq := &csipb.VolumeCapability{
+		AccessType: &csipb.VolumeCapability_Mount{Mount: &csipb.VolumeCapability_MountVolume{FsType: "ext4"}},
+		AccessMode: &csipb.VolumeCapability_AccessMode{Mode: csipb.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
+	}
+	resp, err := drv.ControllerPublishVolume(context.Background(), &csipb.ControllerPublishVolumeRequest{
+		VolumeId:         "vol-qui",
+		NodeId:           "k8s-2",
+		VolumeCapability: capReq,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if agent2.epochSet != 3 || drv.volumes["vol-qui"].Epoch != 3 || resp.PublishContext["epoch"] != "3" {
+		t.Fatalf("expected k8s-2 healed to epoch 3, got engine=%d rec=%d ctx=%v",
+			agent2.epochSet, drv.volumes["vol-qui"].Epoch, resp.PublishContext)
+	}
+
+	// Now simulate standby jumping ahead to epoch 4 while k8s-2 is mounted at epoch 3:
+	// witness Case 0b must heal k8s-2 to epoch 5.
+	agent0.vols[0].Epoch = 4
+	agent2.vols[0].Epoch = 3
+	drv.reconcileWitnessOnce(context.Background())
+	if agent2.epochSet != 5 || drv.volumes["vol-qui"].Epoch != 5 {
+		t.Fatalf("expected witness to heal fenced primary to epoch 5, got engine=%d rec=%d",
+			agent2.epochSet, drv.volumes["vol-qui"].Epoch)
 	}
 }

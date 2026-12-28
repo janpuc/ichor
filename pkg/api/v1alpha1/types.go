@@ -304,6 +304,32 @@ type VolumeEntry struct {
 	Status IchorVolumeStatus
 }
 
+func decodeVolumeEntry(obj map[string]any) VolumeEntry {
+	var ve VolumeEntry
+	if raw, err := json.Marshal(obj["spec"]); err == nil {
+		_ = json.Unmarshal(raw, &ve.Spec)
+	}
+	if raw, err := json.Marshal(obj["status"]); err == nil {
+		_ = json.Unmarshal(raw, &ve.Status)
+	}
+	return ve
+}
+
+func (s *Store) GetVolume(ctx context.Context, name string) (*VolumeEntry, error) {
+	if s.dyn == nil || name == "" {
+		return nil, nil
+	}
+	item, err := s.dyn.Resource(IchorVolumeGVR).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return nil, err
+	}
+	ve := decodeVolumeEntry(item.Object)
+	if ve.Spec.VolumeID == "" {
+		return nil, nil
+	}
+	return &ve, nil
+}
+
 func (s *Store) ListVolumes(ctx context.Context) ([]VolumeEntry, error) {
 	if s.dyn == nil {
 		return nil, nil
@@ -314,13 +340,7 @@ func (s *Store) ListVolumes(ctx context.Context) ([]VolumeEntry, error) {
 	}
 	out := make([]VolumeEntry, 0, len(list.Items))
 	for _, item := range list.Items {
-		var ve VolumeEntry
-		if raw, err := json.Marshal(item.Object["spec"]); err == nil {
-			_ = json.Unmarshal(raw, &ve.Spec)
-		}
-		if raw, err := json.Marshal(item.Object["status"]); err == nil {
-			_ = json.Unmarshal(raw, &ve.Status)
-		}
+		ve := decodeVolumeEntry(item.Object)
 		if ve.Spec.VolumeID != "" {
 			out = append(out, ve)
 		}
