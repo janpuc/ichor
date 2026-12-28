@@ -104,10 +104,15 @@ priv fn take_or_connect_peer_unlocked(
     }
 }
 
-priv fn return_peer_unlocked(dm: view std.sync.Mutex<EngineDaemon>, move c: ReplClient) {
+priv fn return_peer_unlocked(dm: view std.sync.Mutex<EngineDaemon>, move c: ReplClient) needs { IchorSys } {
     let pk = "${c.host}:${c.port}"
-    dm.with { mut d =>
+    let old = dm.with { mut d =>
+        let prev = d.peer_conns.remove(pk)
         d.peer_conns.insert(pk, move c)
+        prev
+    }
+    if old is .Some(prev_c) {
+        prev_c.close()
     }
 }
 
@@ -779,6 +784,7 @@ pub fn serve_repl_conn_concurrent(
     let fds: Vec<i32> = [cfd.raw]
     let ready: Vec<u8> = [0u8]
     let alive = true
+    let idle_ticks: u64 = 0u64
 
     while alive {
         if is_stopping_locked(dm) || stop_requested() {
@@ -789,6 +795,7 @@ pub fn serve_repl_conn_concurrent(
             if pr < 0 {
                 alive = false
             } else if ready[0u64] != 0u8 {
+                idle_ticks = 0u64
                 let fopt = read_repl_frame_keyed(cfd, key.view_of()) catch { _ => .None }
                 match fopt {
                     .Some(req) => {
@@ -797,6 +804,12 @@ pub fn serve_repl_conn_concurrent(
                         }
                     }
                     .None => alive = false,
+                }
+            } else {
+                idle_ticks = idle_ticks + 1u64
+                // Close idle peer sockets after 15s so worker slots are always reclaimed cleanly
+                if idle_ticks >= 150u64 {
+                    alive = false
                 }
             }
         }

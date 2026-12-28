@@ -110,6 +110,7 @@ type Driver struct {
 	mu          sync.RWMutex
 	peers       map[string]NodePeer
 	peersSynced map[string]string
+	downStrikes map[string]int
 	volumes     map[string]*volumeRecord
 	volByName  map[string]string
 	snapshots  map[string]*snapshotRecord
@@ -183,6 +184,7 @@ func NewDriver(cfg Config) *Driver {
 		shareManager: cfg.ShareManager,
 		peers:        make(map[string]NodePeer),
 		peersSynced:  make(map[string]string),
+		downStrikes:  make(map[string]int),
 		volumes:      make(map[string]*volumeRecord),
 		volByName:    make(map[string]string),
 		snapshots:    make(map[string]*snapshotRecord),
@@ -380,17 +382,30 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 		return
 	}
 
-	// Probe each node once per cycle
+	// Probe each node once per cycle with a 3-strike debounce (~45s) before
+	// treating a node as down so brief DaemonSet restarts or scrubs never flap epochs.
 	alive := make(map[string]bool, len(peersCopy))
+	confirmedDown := make(map[string]bool, len(peersCopy))
 	for name, p := range peersCopy {
-		pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		pctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 		_, err := p.Client.Ping(pctx)
 		cancel()
-		alive[name] = err == nil
+		d.mu.Lock()
+		if err == nil {
+			d.downStrikes[name] = 0
+			alive[name] = true
+		} else {
+			d.downStrikes[name]++
+			if d.downStrikes[name] >= 3 {
+				confirmedDown[name] = true
+			}
+		}
+		d.mu.Unlock()
 	}
 
 	for _, v := range volsCopy {
 		primAlive := alive[v.PrimaryNode]
+		primConfirmedDown := confirmedDown[v.PrimaryNode]
 		var healthyReps []string
 		var deadReps []string
 		for _, rn := range v.ReplicaNodes {
@@ -406,7 +421,8 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 			delete(d.peersSynced, v.ID)
 			d.mu.Unlock()
 		} else {
-			// Ensure primary engine has current replica peer list persisted
+			// Ensure primary engine has current replica peer list persisted and
+			// standby replicas have empty peer lists (no reverse ping-pong).
 			var peerAddrs []string
 			for _, rn := range v.ReplicaNodes {
 				if rp, ok := peersCopy[rn]; ok {
@@ -424,6 +440,13 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 					err := primPeer.PoolClient(v.Pool).SetPeers(pctx, v.ID, peerAddrs)
 					cancel()
 					if err == nil {
+						for _, rn := range v.ReplicaNodes {
+							if rp, ok := peersCopy[rn]; ok && alive[rn] {
+								rctx, rcancel := context.WithTimeout(ctx, 3*time.Second)
+								_ = rp.PoolClient(v.Pool).SetPeers(rctx, v.ID, nil)
+								rcancel()
+							}
+						}
 						d.mu.Lock()
 						d.peersSynced[v.ID] = fp
 						d.mu.Unlock()
@@ -436,8 +459,8 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 			continue
 		}
 
-		// Case 1: Primary died while a replica is alive (2-replica auto-failover)
-		if !primAlive && len(healthyReps) > 0 && v.QuorumPolicy == "auto-failover" {
+		// Case 1: Primary confirmed down (>= 3 strikes / ~45s) while a replica is alive
+		if primConfirmedDown && len(healthyReps) > 0 && v.QuorumPolicy == "auto-failover" {
 			newPrimaryName := healthyReps[0]
 			newPrimary := peersCopy[newPrimaryName]
 			newEpoch := v.Epoch + 1

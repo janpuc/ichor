@@ -537,6 +537,58 @@ func (d *Driver) ControllerPublishVolume(ctx context.Context, req *csipb.Control
 	repNodes := append([]string(nil), rec.ReplicaNodes...)
 	d.mu.Unlock()
 
+	// If an RWO replicated volume attaches on a secondary replica node, promote
+	// that node to primary so writes replicate cleanly to the other replica(s).
+	if !isRWX && hasLocal && primNode != nodeID && len(repNodes) > 0 {
+		newReplicas := make([]string, 0, len(repNodes))
+		newReplicas = append(newReplicas, primNode)
+		for _, rn := range repNodes {
+			if rn != nodeID {
+				newReplicas = append(newReplicas, rn)
+			}
+		}
+		d.mu.Lock()
+		newEpoch := rec.Epoch + 1
+		rec.PrimaryNode = nodeID
+		rec.ReplicaNodes = newReplicas
+		rec.Epoch = newEpoch
+		delete(d.peersSynced, volID)
+		newPrimPeer := d.peers[nodeID]
+		oldPrimPeer := d.peers[primNode]
+		var newPeerAddrs []string
+		for _, rn := range newReplicas {
+			if rp, exists := d.peers[rn]; exists {
+				h, pt := rp.PoolReplEndpoint(poolName)
+				newPeerAddrs = append(newPeerAddrs, fmt.Sprintf("%s:%d", h, pt))
+			}
+		}
+		recCopy := *rec
+		d.mu.Unlock()
+
+		_ = oldPrimPeer.PoolClient(poolName).SetPeers(ctx, volID, nil)
+		_ = newPrimPeer.PoolClient(poolName).SetEpoch(ctx, volID, newEpoch)
+		_ = newPrimPeer.PoolClient(poolName).SetPeers(ctx, volID, newPeerAddrs)
+		_ = d.crds.UpsertVolume(ctx, volID, v1alpha1.IchorVolumeSpec{
+			VolumeID:     recCopy.ID,
+			Pool:         recCopy.Pool,
+			SizeBytes:    uint64(recCopy.SizeBytes),
+			ReplMode:     recCopy.ReplMode,
+			Replicas:     recCopy.Replicas,
+			Compression:  recCopy.Compression,
+			Encrypted:    recCopy.Encrypted,
+			AccessMode:   recCopy.AccessMode,
+			QuorumPolicy: recCopy.QuorumPolicy,
+			ShareService: recCopy.ShareService,
+			PrimaryNode:  recCopy.PrimaryNode,
+			ReplicaNodes: recCopy.ReplicaNodes,
+			Epoch:        recCopy.Epoch,
+		}, v1alpha1.IchorVolumeStatus{
+			Phase:           "Ready",
+			HealthyReplicas: append([]string{recCopy.PrimaryNode}, recCopy.ReplicaNodes...),
+			Degraded:        false,
+		})
+	}
+
 	if isRWX && shareSvc == "" && d.shareManager != nil {
 		prefNodes := append([]string{primNode}, repNodes...)
 		ph, pp := primaryPeer.PoolReplEndpoint(poolName)

@@ -284,8 +284,11 @@ priv fn EngineDaemon.take_or_connect_peer(mut d: EngineDaemon, host: str, port: 
     ReplClient.connect_keyed(host, port, 5000, d.cluster_key.view_of())?
 }
 
-priv fn EngineDaemon.return_peer(mut d: EngineDaemon, move c: ReplClient) {
+priv fn EngineDaemon.return_peer(mut d: EngineDaemon, move c: ReplClient) needs { IchorSys } {
     let key = peer_key(c.host, c.port)
+    if d.peer_conns.remove(key) is .Some(prev) {
+        prev.close()
+    }
     d.peer_conns.insert(key, move c)
 }
 
