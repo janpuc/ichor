@@ -219,7 +219,12 @@ pub fn write_volume_concurrent(
         for peer in prep.peers {
             let sent_ok = false
             let attempt: u64 = 0u64
-            while !sent_ok && attempt < 2u64 {
+            // Retry briefly with backoff so rolling ichor-engine DaemonSet upgrades
+            // on a peer (~2-5s restart) never return spurious -EIO to mounted ext4.
+            while !sent_ok && attempt < 15u64 {
+                if attempt > 1u64 {
+                    sleep_ms(300u64)
+                }
                 let c_res = try take_or_connect_peer_unlocked(dm, peer.host, peer.port, prep.key.view_of())
                 match c_res {
                     .Err(e) => {
@@ -303,22 +308,37 @@ pub fn flush_volume_concurrent(
     let key = info.3
     if repl_mode == REPL_SYNC {
         for peer in peers {
-            let c = take_or_connect_peer_unlocked(dm, peer.host, peer.port, key.view_of())?
-            let fr = try c.flush_volume(vol_id, epoch)
-            match fr {
-                .Ok(_) => return_peer_unlocked(dm, move c),
-                .Err(_) => {
-                    c.close()
-                    let c2 = ReplClient.connect_keyed(peer.host, peer.port, 5000, key.view_of())?
-                    let fr2 = try c2.flush_volume(vol_id, epoch)
-                    match fr2 {
-                        .Ok(_) => return_peer_unlocked(dm, move c2),
-                        .Err(e2) => {
-                            c2.close()
-                            fail e2
+            let ok = false
+            let attempt: u64 = 0u64
+            let last_err = EngineError { code: "repl", message: "sync peer flush failed" }
+            while !ok && attempt < 15u64 {
+                if attempt > 1u64 {
+                    sleep_ms(300u64)
+                }
+                let cres = try take_or_connect_peer_unlocked(dm, peer.host, peer.port, key.view_of())
+                match cres {
+                    .Err(e) => {
+                        last_err = e
+                        attempt = attempt + 1u64
+                    }
+                    .Ok(c) => {
+                        let fr = try c.flush_volume(vol_id, epoch)
+                        match fr {
+                            .Ok(_) => {
+                                return_peer_unlocked(dm, move c)
+                                ok = true
+                            }
+                            .Err(e) => {
+                                c.close()
+                                last_err = e
+                                attempt = attempt + 1u64
+                            }
                         }
                     }
                 }
+            }
+            if !ok {
+                fail last_err
             }
         }
     }
@@ -906,31 +926,36 @@ priv fn remote_read_concurrent(
 ) -> Vec<u8> needs { IchorSys } fails { EngineError } {
     let t0 = monotonic_ns()
     let key = dm.with { mut d => copy_slice_vec(d.cluster_key.view_of()) }
-    let c = take_or_connect_peer_unlocked(dm, host, port, key.view_of())?
-    let res = try c.remote_read(vol_id, offset, len)
-    let out = match res {
-        .Ok(data) => {
-            return_peer_unlocked(dm, move c)
-            data
+    let attempt: u64 = 0u64
+    let last_err = EngineError { code: "net", message: "remote read failed" }
+    while attempt < 25u64 {
+        if attempt > 1u64 {
+            sleep_ms(400u64)
         }
-        .Err(_) => {
-            c.close()
-            let c2 = ReplClient.connect_keyed(host, port, 5000, key.view_of())?
-            let r2 = try c2.remote_read(vol_id, offset, len)
-            match r2 {
-                .Ok(data2) => {
-                    return_peer_unlocked(dm, move c2)
-                    data2
-                }
-                .Err(e2) => {
-                    c2.close()
-                    fail e2
+        let cres = try take_or_connect_peer_unlocked(dm, host, port, key.view_of())
+        match cres {
+            .Err(e) => {
+                last_err = e
+                attempt = attempt + 1u64
+            }
+            .Ok(c) => {
+                let res = try c.remote_read(vol_id, offset, len)
+                match res {
+                    .Ok(data) => {
+                        return_peer_unlocked(dm, move c)
+                        dm.with { mut d => d.read_hist.observe((monotonic_ns() - t0) / 1000u64) }
+                        return data
+                    }
+                    .Err(e) => {
+                        c.close()
+                        last_err = e
+                        attempt = attempt + 1u64
+                    }
                 }
             }
         }
     }
-    dm.with { mut d => d.read_hist.observe((monotonic_ns() - t0) / 1000u64) }
-    out
+    fail last_err
 }
 
 priv fn remote_write_concurrent(
@@ -944,24 +969,36 @@ priv fn remote_write_concurrent(
 ) needs { IchorSys } fails { EngineError } {
     let t0 = monotonic_ns()
     let key = dm.with { mut d => copy_slice_vec(d.cluster_key.view_of()) }
-    let c = take_or_connect_peer_unlocked(dm, host, port, key.view_of())?
-    let res = try c.remote_write(vol_id, offset, 0u64, data, fua)
-    match res {
-        .Ok(_) => return_peer_unlocked(dm, move c),
-        .Err(_) => {
-            c.close()
-            let c2 = ReplClient.connect_keyed(host, port, 5000, key.view_of())?
-            let r2 = try c2.remote_write(vol_id, offset, 0u64, data, fua)
-            match r2 {
-                .Ok(_) => return_peer_unlocked(dm, move c2),
-                .Err(e2) => {
-                    c2.close()
-                    fail e2
+    let attempt: u64 = 0u64
+    let last_err = EngineError { code: "net", message: "remote write failed" }
+    while attempt < 25u64 {
+        if attempt > 1u64 {
+            sleep_ms(400u64)
+        }
+        let cres = try take_or_connect_peer_unlocked(dm, host, port, key.view_of())
+        match cres {
+            .Err(e) => {
+                last_err = e
+                attempt = attempt + 1u64
+            }
+            .Ok(c) => {
+                let res = try c.remote_write(vol_id, offset, 0u64, data, fua)
+                match res {
+                    .Ok(_) => {
+                        return_peer_unlocked(dm, move c)
+                        dm.with { mut d => d.write_hist.observe((monotonic_ns() - t0) / 1000u64) }
+                        return
+                    }
+                    .Err(e) => {
+                        c.close()
+                        last_err = e
+                        attempt = attempt + 1u64
+                    }
                 }
             }
         }
     }
-    dm.with { mut d => d.write_hist.observe((monotonic_ns() - t0) / 1000u64) }
+    fail last_err
 }
 
 priv fn remote_flush_concurrent(
@@ -971,23 +1008,35 @@ priv fn remote_flush_concurrent(
     vol_id: str,
 ) needs { IchorSys } fails { EngineError } {
     let key = dm.with { mut d => copy_slice_vec(d.cluster_key.view_of()) }
-    let c = take_or_connect_peer_unlocked(dm, host, port, key.view_of())?
-    let res = try c.flush_volume(vol_id, 0u64)
-    match res {
-        .Ok(_) => return_peer_unlocked(dm, move c),
-        .Err(_) => {
-            c.close()
-            let c2 = ReplClient.connect_keyed(host, port, 5000, key.view_of())?
-            let r2 = try c2.flush_volume(vol_id, 0u64)
-            match r2 {
-                .Ok(_) => return_peer_unlocked(dm, move c2),
-                .Err(e2) => {
-                    c2.close()
-                    fail e2
+    let attempt: u64 = 0u64
+    let last_err = EngineError { code: "net", message: "remote flush failed" }
+    while attempt < 25u64 {
+        if attempt > 1u64 {
+            sleep_ms(400u64)
+        }
+        let cres = try take_or_connect_peer_unlocked(dm, host, port, key.view_of())
+        match cres {
+            .Err(e) => {
+                last_err = e
+                attempt = attempt + 1u64
+            }
+            .Ok(c) => {
+                let res = try c.flush_volume(vol_id, 0u64)
+                match res {
+                    .Ok(_) => {
+                        return_peer_unlocked(dm, move c)
+                        return
+                    }
+                    .Err(e) => {
+                        c.close()
+                        last_err = e
+                        attempt = attempt + 1u64
+                    }
                 }
             }
         }
     }
+    fail last_err
 }
 
 priv fn service_ublk_io_concurrent(
