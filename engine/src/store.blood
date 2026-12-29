@@ -2271,15 +2271,17 @@ pub fn PoolStore.read_raw_extent(
     .Some((eref, payload))
 }
 
-/// Discards or zeroes a byte range. Full extents are unmapped immediately in O(1),
-/// partial edge extents are zero-patched via RMW.
+/// Discards or zeroes a byte range. Full extents are unmapped in O(k) with a
+/// single batched WAL write (segment accounting is recomputed lazily by GC).
 pub fn PoolStore.discard_range(
     mut s: PoolStore,
     vol_id: str,
     offset: u64,
     len: u64,
 ) needs { IchorSys } fails { EngineError } {
-    s.flush_volume_dirty(vol_id)?
+    if s.dirty_by_vol.contains(vol_id) {
+        s.flush_volume_dirty(vol_id)?
+    }
     let (vol_size, vol_epoch) = match s.volumes.get_view(vol_id) {
         .Some(v) => (v.size_bytes, v.epoch),
         .None => fail EngineError { code: "not_found", message: "volume ${vol_id} not found" },
@@ -2307,21 +2309,37 @@ pub fn PoolStore.discard_range(
                 .None => false,
             }
             if exists {
-                let wpayload = encode_wal_discard_extent(vol_id, lba)
-                let _ = s.wal.append(WAL_OP_DISCARD_EXTENT, 0u16, vol_epoch, wpayload.view_of(), false)?
                 unmapped_lbas.push(lba)
             }
         } else {
-            let zeros: Vec<u8> = Vec.with_capacity<u8>(chunk)
-            for _ in 0u64..chunk {
-                zeros.push(0u8)
-            }
+            let zeros = make_zero_vec(chunk)
             s.write_range(vol_id, abs_off, zeros.view_of(), false)?
         }
         cursor = cursor + chunk
     }
 
     if unmapped_lbas.len() > 0u64 {
+        if s.wal.is_block && s.wal.write_pos + unmapped_lbas.len() * (WAL_HEADER_LEN + 32u64 + vol_id.len()) + 262144u64 > s.wal.region_len {
+            s.checkpoint_wal()?
+        }
+        s.wal_batch_buf.clear()
+        let base_lsn = s.wal.next_lsn
+        let batch_n: u64 = 0u64
+        for lba in unmapped_lbas {
+            s.wal_payload_buf.clear()
+            push_len_str(mut s.wal_payload_buf, vol_id)
+            s.wal_payload_buf.push_u64_le(lba)
+            encode_wal_record_into(
+                mut s.wal_batch_buf,
+                WAL_OP_DISCARD_EXTENT,
+                0u16,
+                base_lsn + batch_n,
+                vol_epoch,
+                s.wal_payload_buf.view_of(),
+            )
+            batch_n = batch_n + 1u64
+        }
+        s.wal.append_encoded_batch(s.wal_batch_buf.view_of(), batch_n, false)?
         if s.volumes.remove(vol_id) is .Some(vol) {
             let v = vol
             for lba in unmapped_lbas {
@@ -2329,7 +2347,6 @@ pub fn PoolStore.discard_range(
             }
             s.volumes.insert(v.id.clone(), move v)
         }
-        s.recompute_segment_accounting()
     }
     s.discards_total = s.discards_total + 1u64
 }
