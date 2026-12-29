@@ -557,3 +557,81 @@ func TestControllerPublishClearsStalePublishedToWhenOldNodeUnmounted(t *testing.
 			resp.PublishContext, drv.volumes["vol-graf"].PublishedTo)
 	}
 }
+
+func TestWitnessAlignsPrimaryToLiveRemoteAttachTarget(t *testing.T) {
+	// Reproduces gatus-sidecar-data remote-attach drift:
+	// CRD thinks PrimaryNode=k8s-0, ReplicaNodes=[k8s-1], while k8s-2 holds a
+	// remote-attached ublk device actively writing to k8s-1 (192.168.69.21:7420).
+	// Witness must promote k8s-1 to primary, restore k8s-1's peer list, clear
+	// k8s-0's peers, and delta-resync k8s-1 -> k8s-0 with zero pod restarts.
+	agent0 := &mockNodeAgent{
+		vols: []engineclient.VolumeInfo{
+			{ID: "vol-gatus", SizeBytes: 5 << 30, Epoch: 5, ReplMode: "sync"},
+		},
+	}
+	agent1 := &mockNodeAgent{
+		vols: []engineclient.VolumeInfo{
+			{ID: "vol-gatus", SizeBytes: 5 << 30, Epoch: 5, ReplMode: "sync"},
+		},
+	}
+	agent2 := &mockNodeAgent{
+		vols: []engineclient.VolumeInfo{
+			{ID: "vol-gatus", SizeBytes: 5 << 30, Epoch: 0, ReplMode: "remote", DevicePath: "/dev/ublkb9", RemoteHost: "192.168.69.21", RemotePort: 7420},
+		},
+	}
+	srv0 := httptest.NewServer(agent0.handler())
+	defer srv0.Close()
+	srv1 := httptest.NewServer(agent1.handler())
+	defer srv1.Close()
+	srv2 := httptest.NewServer(agent2.handler())
+	defer srv2.Close()
+
+	drv := NewDriver(Config{
+		Mode: "controller",
+		StaticPeers: []NodePeer{
+			{NodeName: "k8s-0", AgentAddress: srv0.URL, ReplHost: "192.168.69.20", ReplPort: 7420, Client: engineclient.NewHTTP(srv0.URL)},
+			{NodeName: "k8s-1", AgentAddress: srv1.URL, ReplHost: "192.168.69.21", ReplPort: 7420, Client: engineclient.NewHTTP(srv1.URL)},
+			{NodeName: "k8s-2", AgentAddress: srv2.URL, ReplHost: "192.168.69.22", ReplPort: 7420, Client: engineclient.NewHTTP(srv2.URL)},
+		},
+	})
+	drv.volumes["vol-gatus"] = &volumeRecord{
+		ID:           "vol-gatus",
+		Name:         "vol-gatus",
+		Pool:         DefaultPoolName,
+		SizeBytes:    5 << 30,
+		ReplMode:     "sync",
+		Replicas:     2,
+		Compression:  true,
+		AccessMode:   "RWO",
+		QuorumPolicy: "auto-failover",
+		PrimaryNode:  "k8s-0",
+		ReplicaNodes: []string{"k8s-1"},
+		Epoch:        5,
+		PublishedTo:  map[string]bool{"k8s-2": true},
+	}
+
+	drv.reconcileWitnessOnce(context.Background())
+
+	rec := drv.volumes["vol-gatus"]
+	if rec.PrimaryNode != "k8s-1" {
+		t.Fatalf("expected witness to promote live remote-attach target k8s-1, got %s", rec.PrimaryNode)
+	}
+	if rec.Epoch != 6 || agent1.epochSet != 6 {
+		t.Fatalf("expected epoch 6 on k8s-1, got rec=%d engine=%d", rec.Epoch, agent1.epochSet)
+	}
+	if len(agent1.peersSet) != 1 || agent1.peersSet[0] != "192.168.69.20:7420" {
+		t.Fatalf("expected k8s-1 peers=[192.168.69.20:7420], got %v", agent1.peersSet)
+	}
+	if agent0.peersSetCnt == 0 || len(agent0.peersSet) != 0 {
+		t.Fatalf("expected standby k8s-0 peers cleared, got cnt=%d peers=%v", agent0.peersSetCnt, agent0.peersSet)
+	}
+	if len(agent1.resyncPeers) != 1 || agent1.resyncPeers[0] != "192.168.69.20:7420" {
+		t.Fatalf("expected delta resync triggered k8s-1 -> 192.168.69.20:7420, got %v", agent1.resyncPeers)
+	}
+
+	// Second cycle must be a no-op (no duplicate promotions or resyncs)
+	drv.reconcileWitnessOnce(context.Background())
+	if rec.Epoch != 6 || len(agent1.resyncPeers) != 1 {
+		t.Fatalf("expected second witness cycle to be a no-op, got epoch=%d resyncs=%d", rec.Epoch, len(agent1.resyncPeers))
+	}
+}

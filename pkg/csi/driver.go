@@ -731,20 +731,23 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 	}
 
 	// Probe all peers in parallel via ListVolumes (single lightweight RPC per node
-	// that checks liveness AND discovers live mounted ublk ownership and on-disk epoch).
+	// that checks liveness AND discovers live mounted ublk ownership, remote-attach
+	// targets, and on-disk epoch).
 	type nodeProbe struct {
-		name    string
-		ok      bool
-		mounted map[string]bool
-		epochs  map[string]uint64
+		name         string
+		ok           bool
+		mounted      map[string]bool
+		remoteTarget map[string]string
+		epochs       map[string]uint64
 	}
 	probeCh := make(chan nodeProbe, len(peersCopy))
 	for name, p := range peersCopy {
 		go func(nodeName string, peer NodePeer) {
 			res := nodeProbe{
-				name:    nodeName,
-				mounted: make(map[string]bool),
-				epochs:  make(map[string]uint64),
+				name:         nodeName,
+				mounted:      make(map[string]bool),
+				remoteTarget: make(map[string]string),
+				epochs:       make(map[string]uint64),
 			}
 			if peer.Client == nil {
 				probeCh <- res
@@ -761,7 +764,11 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 					res.ok = true
 					for _, lv := range vols {
 						if lv.DevicePath != "" {
-							res.mounted[lv.ID] = true
+							if lv.RemoteHost != "" {
+								res.remoteTarget[lv.ID] = lv.RemoteHost
+							} else {
+								res.mounted[lv.ID] = true
+							}
 						}
 						if lv.Epoch > res.epochs[lv.ID] {
 							res.epochs[lv.ID] = lv.Epoch
@@ -777,12 +784,16 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 	standbyDown := make(map[string]bool, len(peersCopy))
 	confirmedDown := make(map[string]bool, len(peersCopy))
 	mountedByNode := make(map[string]map[string]bool, len(peersCopy))
+	remoteTargetByVol := make(map[string]string)
 	epochByNode := make(map[string]map[string]uint64, len(peersCopy))
 	maxEpochByVol := make(map[string]uint64)
 	for range peersCopy {
 		pr := <-probeCh
 		mountedByNode[pr.name] = pr.mounted
 		epochByNode[pr.name] = pr.epochs
+		for vid, rhost := range pr.remoteTarget {
+			remoteTargetByVol[vid] = rhost
+		}
 		for vid, ep := range pr.epochs {
 			if ep > maxEpochByVol[vid] {
 				maxEpochByVol[vid] = ep
@@ -822,19 +833,42 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 			}
 		}
 
-		// Case 0: Live-mount primary alignment. If a replica holds the active ublk
-		// mount while the CRD PrimaryNode does not, refresh CRD state first (to avoid
-		// HA controller double-promotions on cached state), then promote the live writer
+		// Case 0: Live-writer primary alignment. If a healthy replica holds either the
+		// active local ublk mount OR is the active target of a remote-attached ublk mount
+		// while the CRD PrimaryNode does not, refresh CRD state first (to avoid HA
+		// controller double-promotions on cached state), then promote the live writer
 		// and delta-resync standby replicas automatically with zero pod restarts.
 		if !mountedByNode[v.PrimaryNode][v.ID] {
-			mountedRep := ""
+			activeWriter := ""
+			alignReason := ""
 			for _, rn := range healthyReps {
 				if mountedByNode[rn][v.ID] {
-					mountedRep = rn
+					activeWriter = rn
+					alignReason = fmt.Sprintf("aligned primary to live mounted node %s", rn)
 					break
 				}
 			}
-			if mountedRep != "" {
+			if activeWriter == "" {
+				if rhost := remoteTargetByVol[v.ID]; rhost != "" {
+					primHost := ""
+					if pp, ok := peersCopy[v.PrimaryNode]; ok {
+						primHost, _ = pp.PoolReplEndpoint(v.Pool)
+					}
+					if rhost != primHost {
+						for _, rn := range healthyReps {
+							if rp, ok := peersCopy[rn]; ok {
+								rh, _ := rp.PoolReplEndpoint(v.Pool)
+								if rh == rhost || rp.ReplHost == rhost {
+									activeWriter = rn
+									alignReason = fmt.Sprintf("aligned primary to live remote-attach target %s", rn)
+									break
+								}
+							}
+						}
+					}
+				}
+			}
+			if activeWriter != "" {
 				d.refreshVolumeFromCRD(ctx, v.ID)
 				d.mu.RLock()
 				latestPrim := v.PrimaryNode
@@ -842,18 +876,18 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 					latestPrim = cur.PrimaryNode
 				}
 				d.mu.RUnlock()
-				if latestPrim != mountedRep {
+				if latestPrim != activeWriter {
 					_ = d.promoteVolumePrimary(
 						ctx,
 						v.ID,
-						mountedRep,
+						activeWriter,
 						peersCopy,
 						alive,
 						maxEpochByVol[v.ID],
 						!primAlive,
 						true,
 						false,
-						fmt.Sprintf("aligned primary to live mounted node %s", mountedRep),
+						alignReason,
 					)
 				}
 				continue

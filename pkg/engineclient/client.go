@@ -58,6 +58,8 @@ type VolumeInfo struct {
 	LogicalBytes  uint64 `json:"logical_bytes"`
 	PhysicalBytes uint64 `json:"physical_bytes"`
 	DevicePath    string `json:"device_path"`
+	RemoteHost    string `json:"remote_host,omitempty"`
+	RemotePort    uint16 `json:"remote_port,omitempty"`
 }
 
 type SnapshotInfo struct {

@@ -1043,9 +1043,9 @@ pub fn EngineDaemon.handle_ipc_request(mut d: EngineDaemon, line: str) -> str ne
                     out.push_str(",")
                 }
                 first = false
-                let dev_path = match d.ublk_devices.get_view(v.id) {
-                    .Some(dev) => dev.device_path(),
-                    .None => "",
+                let (dev_path, rhost, rport) = match d.ublk_devices.get_view(v.id) {
+                    .Some(dev) => (dev.device_path(), dev.remote_host.clone(), dev.remote_port),
+                    .None => ("", "", 0u16),
                 }
                 let logical = v.extents.len() * d.store.extent_size
                 let physical: u64 = 0u64
@@ -1056,7 +1056,20 @@ pub fn EngineDaemon.handle_ipc_request(mut d: EngineDaemon, line: str) -> str ne
                         }
                     }
                 }
-                out.push_str("{\"id\":\"${json_escape(v.id)}\",\"size_bytes\":${v.size_bytes},\"epoch\":${v.epoch},\"repl_mode\":\"${repl_mode_name(v.repl_mode)}\",\"compression\":${v.compression},\"extents\":${v.extents.len()},\"logical_bytes\":${logical},\"physical_bytes\":${physical},\"device_path\":\"${json_escape(dev_path)}\"}")
+                out.push_str("{\"id\":\"${json_escape(v.id)}\",\"size_bytes\":${v.size_bytes},\"epoch\":${v.epoch},\"repl_mode\":\"${repl_mode_name(v.repl_mode)}\",\"compression\":${v.compression},\"extents\":${v.extents.len()},\"logical_bytes\":${logical},\"physical_bytes\":${physical},\"device_path\":\"${json_escape(dev_path)}\",\"remote_host\":\"${json_escape(rhost)}\",\"remote_port\":${rport}}")
+            }
+        }
+        // Also report remote-attached ublk mounts (no local replica in d.store.volumes)
+        // so witness and ControllerPublishVolume see active remote writers and their target.
+        for vid in d.ublk_devices.keys_view() {
+            if !d.store.volumes.contains(vid) {
+                if d.ublk_devices.get_view(vid) is .Some(dev) {
+                    if !first {
+                        out.push_str(",")
+                    }
+                    first = false
+                    out.push_str("{\"id\":\"${json_escape(vid)}\",\"size_bytes\":${dev.size_bytes},\"epoch\":0,\"repl_mode\":\"remote\",\"compression\":false,\"extents\":0,\"logical_bytes\":0,\"physical_bytes\":0,\"device_path\":\"${json_escape(dev.device_path())}\",\"remote_host\":\"${json_escape(dev.remote_host)}\",\"remote_port\":${dev.remote_port}}")
+                }
             }
         }
         out.push_str("]")
