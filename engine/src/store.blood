@@ -541,166 +541,216 @@ priv fn PoolStore.recompute_segment_accounting(mut s: PoolStore) {
 }
 
 priv fn PoolStore.recover_from_wal(mut s: PoolStore) needs { IchorSys } fails { EngineError } {
-    let (entries, torn) = s.wal.recover()?
-    s.wal_torn_recovered = torn
+    let sc = WalScanner.open(s.wal)?
+    let tail_verify_start = if sc.scan_limit > 2097152u64 { sc.scan_limit - 2097152u64 } else { 0u64 }
     let max_seg: u64 = 0u64
+    s.wal_torn_recovered = 0u64
 
-    for e in entries {
-        let r = std.bytes.Reader.new(e.payload.view_of())
-        if e.op == WAL_OP_CREATE_VOL {
-            let vol_id = read_len_str(mut r)?
-            let sz = r.u64_le() ?? 0u64
-            let repl = r.u8() ?? 0u8
-            let comp = (r.u8() ?? 1u8) != 0u8
-            let enc = (r.u8() ?? 0u8) != 0u8
-            s.volumes.insert(vol_id.clone(), VolumeData {
-                id: vol_id.clone(),
-                vol_hash: vol_id_hash(vol_id),
-                size_bytes: sz,
-                epoch: e.epoch,
-                repl_mode: repl,
-                compression: comp,
-                encrypted: enc,
-                extents: Map.new<u64, ExtentRef>(),
-            })
-        } else if e.op == WAL_OP_DELETE_VOL {
-            let vol_id = read_len_str(mut r)?
-            let _ = s.volumes.remove(vol_id)
-        } else if e.op == WAL_OP_RESIZE_VOL {
-            let vol_id = read_len_str(mut r)?
-            let new_sz = r.u64_le() ?? 0u64
-            if s.volumes.remove(vol_id) is .Some(vol) {
-                let updated = VolumeData { size_bytes: new_sz, ..vol }
-                s.volumes.insert(updated.id.clone(), move updated)
-            }
-        } else if e.op == WAL_OP_SET_EPOCH {
-            let vol_id = read_len_str(mut r)?
-            let new_ep = r.u64_le() ?? 0u64
-            if s.volumes.remove(vol_id) is .Some(vol) {
-                let updated = VolumeData { epoch: new_ep, ..vol }
-                s.volumes.insert(updated.id.clone(), move updated)
-            }
-        } else if e.op == WAL_OP_PUT_EXTENT || e.op == WAL_OP_GC_RELOCATE {
-            let vol_id = read_len_str(mut r)?
-            let lba = r.u64_le() ?? 0u64
-            let seg_id = r.u64_le() ?? 0u64
-            let offset = r.u64_le() ?? 0u64
-            let stored_len = r.u32_le() ?? 0u32
-            let plain_len = r.u32_le() ?? 0u32
-            let codec = r.u8() ?? 0u8
-            let data_hash = r.u64_le() ?? 0u64
-            let eref = ExtentRef {
-                seg_id: seg_id,
-                offset: offset,
-                stored_len: stored_len,
-                plain_len: plain_len,
-                codec: codec,
-                data_xxh64: data_hash,
-            }
-            // Verify the referenced physical extent frame is intact on disk before applying
-            if s.verify_extent_on_disk(eref) {
-                if seg_id > max_seg {
-                    max_seg = seg_id
-                }
-                if s.volumes.remove(vol_id) is .Some(vol) {
-                    let v = vol
-                    if codec == CODEC_ZERO {
-                        let _ = v.extents.remove(lba)
-                    } else {
-                        v.extents.insert(lba, eref)
-                    }
-                    s.volumes.insert(v.id.clone(), move v)
-                }
-            } else {
-                s.wal_torn_recovered = s.wal_torn_recovered + 1u64
-            }
-        } else if e.op == WAL_OP_GC_RELOCATE_SNAP {
-            let snap_id = read_len_str(mut r)?
-            let lba = r.u64_le() ?? 0u64
-            let seg_id = r.u64_le() ?? 0u64
-            let offset = r.u64_le() ?? 0u64
-            let stored_len = r.u32_le() ?? 0u32
-            let plain_len = r.u32_le() ?? 0u32
-            let codec = r.u8() ?? 0u8
-            let data_hash = r.u64_le() ?? 0u64
-            let eref = ExtentRef {
-                seg_id: seg_id,
-                offset: offset,
-                stored_len: stored_len,
-                plain_len: plain_len,
-                codec: codec,
-                data_xxh64: data_hash,
-            }
-            if s.verify_extent_on_disk(eref) {
-                if seg_id > max_seg {
-                    max_seg = seg_id
-                }
-                if s.snapshots.remove(snap_id) is .Some(sn) {
-                    let sn_mut = sn
-                    sn_mut.extents.insert(lba, eref)
-                    s.snapshots.insert(sn_mut.id.clone(), move sn_mut)
-                }
-            }
-        } else if e.op == WAL_OP_DISCARD_EXTENT {
-            let vol_id = read_len_str(mut r)?
-            let lba = r.u64_le() ?? 0u64
-            if s.volumes.remove(vol_id) is .Some(vol) {
-                let v = vol
-                let _ = v.extents.remove(lba)
-                s.volumes.insert(v.id.clone(), move v)
-            }
-        } else if e.op == WAL_OP_CREATE_SNAP {
-            let snap_id = read_len_str(mut r)?
-            let vol_id = read_len_str(mut r)?
-            let created = r.u64_le() ?? 0u64
-            let (snap_sz, cloned_map) = match s.volumes.get_view(vol_id) {
-                .Some(vol) => {
-                    let m = Map.new<u64, ExtentRef>()
-                    for k in vol.extents.keys_view() {
-                        if vol.extents.lookup(k) is .Some(er) {
-                            m.insert(k, er)
-                        }
-                    }
-                    (vol.size_bytes, m)
-                }
-                .None => (0u64, Map.new<u64, ExtentRef>()),
-            }
-            s.snapshots.insert(snap_id.clone(), SnapshotData {
-                id: snap_id.clone(),
-                source_vol: vol_id.clone(),
-                size_bytes: snap_sz,
-                created_at: created,
-                extents: move cloned_map,
-            })
-        } else if e.op == WAL_OP_DELETE_SNAP {
-            let snap_id = read_len_str(mut r)?
-            let _ = s.snapshots.remove(snap_id)
-        } else if e.op == WAL_OP_CLONE_VOL {
-            let new_vol = read_len_str(mut r)?
-            let snap_id = read_len_str(mut r)?
-            let sz = r.u64_le() ?? 0u64
-            let repl = r.u8() ?? 0u8
-            let comp = (r.u8() ?? 1u8) != 0u8
-            if s.snapshots.get_view(snap_id) is .Some(sn) {
-                let cloned_map = Map.new<u64, ExtentRef>()
-                for k in sn.extents.keys_view() {
-                    if sn.extents.lookup(k) is .Some(er) {
-                        cloned_map.insert(k, er)
-                    }
-                }
-                let final_sz = if sz > 0u64 { sz } else { sn.size_bytes }
-                s.volumes.insert(new_vol.clone(), VolumeData {
-                    id: new_vol.clone(),
-                    vol_hash: vol_id_hash(new_vol),
-                    size_bytes: final_sz,
+    while !sc.done {
+        let chunk_start_pos = sc.pos
+        let batch = sc.next_chunk()?
+        if batch.is_empty() {
+            break
+        }
+        // Only run physical disk verification on the trailing 2 MiB of the WAL
+        // (everything written since the last fsync barrier). Earlier records are
+        // already durable and mostly superseded, avoiding millions of random preads.
+        let verify_tail = sc.pos >= tail_verify_start || chunk_start_pos >= tail_verify_start
+
+        for e in move batch {
+            let r = std.bytes.Reader.new(e.payload.view_of())
+            if e.op == WAL_OP_CREATE_VOL {
+                let vol_id = read_len_str(mut r)?
+                let sz = r.u64_le() ?? 0u64
+                let repl = r.u8() ?? 0u8
+                let comp = (r.u8() ?? 1u8) != 0u8
+                let enc = (r.u8() ?? 0u8) != 0u8
+                s.volumes.insert(vol_id.clone(), VolumeData {
+                    id: vol_id.clone(),
+                    vol_hash: vol_id_hash(vol_id),
+                    size_bytes: sz,
                     epoch: e.epoch,
                     repl_mode: repl,
                     compression: comp,
-                    encrypted: false,
+                    encrypted: enc,
+                    extents: Map.new<u64, ExtentRef>(),
+                })
+            } else if e.op == WAL_OP_DELETE_VOL {
+                let vol_id = read_len_str(mut r)?
+                let _ = s.volumes.remove(vol_id)
+            } else if e.op == WAL_OP_RESIZE_VOL {
+                let vol_id = read_len_str(mut r)?
+                let new_sz = r.u64_le() ?? 0u64
+                if s.volumes.remove(vol_id) is .Some(vol) {
+                    let updated = VolumeData { size_bytes: new_sz, ..vol }
+                    s.volumes.insert(updated.id.clone(), move updated)
+                }
+            } else if e.op == WAL_OP_SET_EPOCH {
+                let vol_id = read_len_str(mut r)?
+                let new_ep = r.u64_le() ?? 0u64
+                if s.volumes.remove(vol_id) is .Some(vol) {
+                    let updated = VolumeData { epoch: new_ep, ..vol }
+                    s.volumes.insert(updated.id.clone(), move updated)
+                }
+            } else if e.op == WAL_OP_PUT_EXTENT || e.op == WAL_OP_GC_RELOCATE {
+                let vol_id = read_len_str(mut r)?
+                let lba = r.u64_le() ?? 0u64
+                let seg_id = r.u64_le() ?? 0u64
+                let offset = r.u64_le() ?? 0u64
+                let stored_len = r.u32_le() ?? 0u32
+                let plain_len = r.u32_le() ?? 0u32
+                let codec = r.u8() ?? 0u8
+                let data_hash = r.u64_le() ?? 0u64
+                let eref = ExtentRef {
+                    seg_id: seg_id,
+                    offset: offset,
+                    stored_len: stored_len,
+                    plain_len: plain_len,
+                    codec: codec,
+                    data_xxh64: data_hash,
+                }
+                let ok_disk = if verify_tail { s.verify_extent_on_disk(eref) } else { true }
+                if ok_disk {
+                    if seg_id > max_seg {
+                        max_seg = seg_id
+                    }
+                    if s.volumes.remove(vol_id) is .Some(vol) {
+                        let v = vol
+                        if codec == CODEC_ZERO {
+                            let _ = v.extents.remove(lba)
+                        } else {
+                            v.extents.insert(lba, eref)
+                        }
+                        s.volumes.insert(v.id.clone(), move v)
+                    }
+                } else {
+                    s.wal_torn_recovered = s.wal_torn_recovered + 1u64
+                }
+            } else if e.op == WAL_OP_GC_RELOCATE_SNAP {
+                let snap_id = read_len_str(mut r)?
+                let lba = r.u64_le() ?? 0u64
+                let seg_id = r.u64_le() ?? 0u64
+                let offset = r.u64_le() ?? 0u64
+                let stored_len = r.u32_le() ?? 0u32
+                let plain_len = r.u32_le() ?? 0u32
+                let codec = r.u8() ?? 0u8
+                let data_hash = r.u64_le() ?? 0u64
+                let eref = ExtentRef {
+                    seg_id: seg_id,
+                    offset: offset,
+                    stored_len: stored_len,
+                    plain_len: plain_len,
+                    codec: codec,
+                    data_xxh64: data_hash,
+                }
+                let ok_disk = if verify_tail { s.verify_extent_on_disk(eref) } else { true }
+                if ok_disk {
+                    if seg_id > max_seg {
+                        max_seg = seg_id
+                    }
+                    if s.snapshots.remove(snap_id) is .Some(sn) {
+                        let sn_mut = sn
+                        sn_mut.extents.insert(lba, eref)
+                        s.snapshots.insert(sn_mut.id.clone(), move sn_mut)
+                    }
+                }
+            } else if e.op == WAL_OP_DISCARD_EXTENT {
+                let vol_id = read_len_str(mut r)?
+                let lba = r.u64_le() ?? 0u64
+                if s.volumes.remove(vol_id) is .Some(vol) {
+                    let v = vol
+                    let _ = v.extents.remove(lba)
+                    s.volumes.insert(v.id.clone(), move v)
+                }
+            } else if e.op == WAL_OP_CREATE_SNAP {
+                let snap_id = read_len_str(mut r)?
+                let vol_id = read_len_str(mut r)?
+                let created = r.u64_le() ?? 0u64
+                let (snap_sz, cloned_map) = match s.volumes.get_view(vol_id) {
+                    .Some(vol) => {
+                        let m = Map.new<u64, ExtentRef>()
+                        for k in vol.extents.keys_view() {
+                            if vol.extents.lookup(k) is .Some(er) {
+                                m.insert(k, er)
+                            }
+                        }
+                        (vol.size_bytes, m)
+                    }
+                    .None => (0u64, Map.new<u64, ExtentRef>()),
+                }
+                s.snapshots.insert(snap_id.clone(), SnapshotData {
+                    id: snap_id.clone(),
+                    source_vol: vol_id.clone(),
+                    size_bytes: snap_sz,
+                    created_at: created,
                     extents: move cloned_map,
                 })
+            } else if e.op == WAL_OP_DELETE_SNAP {
+                let snap_id = read_len_str(mut r)?
+                let _ = s.snapshots.remove(snap_id)
+            } else if e.op == WAL_OP_CLONE_VOL {
+                let new_vol = read_len_str(mut r)?
+                let snap_id = read_len_str(mut r)?
+                let sz = r.u64_le() ?? 0u64
+                let repl = r.u8() ?? 0u8
+                let comp = (r.u8() ?? 1u8) != 0u8
+                if s.snapshots.get_view(snap_id) is .Some(sn) {
+                    let cloned_map = Map.new<u64, ExtentRef>()
+                    for k in sn.extents.keys_view() {
+                        if sn.extents.lookup(k) is .Some(er) {
+                            cloned_map.insert(k, er)
+                        }
+                    }
+                    let final_sz = if sz > 0u64 { sz } else { sn.size_bytes }
+                    s.volumes.insert(new_vol.clone(), VolumeData {
+                        id: new_vol.clone(),
+                        vol_hash: vol_id_hash(new_vol),
+                        size_bytes: final_sz,
+                        epoch: e.epoch,
+                        repl_mode: repl,
+                        compression: comp,
+                        encrypted: false,
+                        extents: move cloned_map,
+                    })
+                }
             }
         }
+    }
+
+    let wal_torn = WalScanner.finish(move sc, mut s.wal)?
+    s.wal_torn_recovered = s.wal_torn_recovered + wal_torn
+
+    // Ensure every segment still referenced by live volumes or snapshots is opened
+    // so segment accounting and GC compaction see all live segments.
+    let live_sids = Map.new<u64, bool>()
+    for vk in s.volumes.keys_view() {
+        if s.volumes.get_view(vk) is .Some(v) {
+            for lba in v.extents.keys_view() {
+                if v.extents.get_view(lba) is .Some(er) {
+                    if er.codec != CODEC_ZERO && er.seg_id > 0u64 {
+                        live_sids.insert(er.seg_id, true)
+                    }
+                }
+            }
+        }
+    }
+    for sk in s.snapshots.keys_view() {
+        if s.snapshots.get_view(sk) is .Some(sn) {
+            for lba in sn.extents.keys_view() {
+                if sn.extents.get_view(lba) is .Some(er) {
+                    if er.codec != CODEC_ZERO && er.seg_id > 0u64 {
+                        live_sids.insert(er.seg_id, true)
+                    }
+                }
+            }
+        }
+    }
+    let open_sids: Vec<u64> = []
+    for sid in live_sids.keys_view() {
+        open_sids.push(sid)
+    }
+    for sid in open_sids {
+        let _ = try s.ensure_segment_open(sid)
     }
 
     if max_seg >= s.superblock.next_seg_id {

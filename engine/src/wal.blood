@@ -58,98 +58,186 @@ pub fn WalLog.open_region(fd: RawFd, base_offset: u64, region_len: u64) -> WalLo
     }
 }
 
-/// Scans the WAL from the start, returning all valid consecutive records with
-/// monotonically increasing LSNs. Stops cleanly on EOF, zero sentinel, or any
-/// torn/corrupt record, and repositions write_pos (truncating torn tail in file mode).
-pub fn WalLog.recover(mut w: WalLog) -> (Vec<WalEntry>, u64) needs { IchorSys } fails { EngineError } {
-    let entries: Vec<WalEntry> = []
+/// Streaming 4 MiB buffered WAL scanner: replays arbitrary-size WAL files with
+/// O(1) memory (~4 MiB buffer) and 1 sequential pread syscall per 4 MiB instead
+/// of 2 pread syscalls per record.
+pub struct WalScanner {
+    pub fd: RawFd
+    pub is_block: bool
+    pub base_offset: u64
+    pub scan_limit: u64
+    pub pos: u64
+    pub last_lsn: u64
+    pub torn_count: u64
+    pub done: bool
+    pub buf: Vec<u8>
+}
+
+pub fn WalScanner.open(w: WalLog) -> WalScanner needs { IchorSys } fails { EngineError } {
     let scan_limit = if w.is_block { w.region_len } else {
         let (sz, _) = fd_size(w.fd)?
         sz
     }
-    let pos: u64 = 0u64
-    let last_lsn: u64 = 0u64
-    let torn_count: u64 = 0u64
-    let hdr_buf: Vec<u8> = Vec.with_capacity<u8>(WAL_HEADER_LEN)
-    for _ in 0u64..WAL_HEADER_LEN {
-        hdr_buf.push(0u8)
+    let cap: u64 = 4194304u64
+    let buf_len = if scan_limit > cap { cap } else if scan_limit > WAL_HEADER_LEN { scan_limit } else { WAL_HEADER_LEN }
+    WalScanner {
+        fd: w.fd,
+        is_block: w.is_block,
+        base_offset: w.base_offset,
+        scan_limit: scan_limit,
+        pos: 0u64,
+        last_lsn: 0u64,
+        torn_count: 0u64,
+        done: false,
+        buf: make_zero_vec(buf_len),
+    }
+}
+
+/// Reads and verifies the next buffered chunk of WAL records (up to 4 MiB per call).
+/// Returns an empty vector when replay is finished.
+pub fn WalScanner.next_chunk(mut sc: WalScanner) -> Vec<WalEntry> needs { IchorSys } fails { EngineError } {
+    let entries: Vec<WalEntry> = []
+    if sc.done || sc.pos + WAL_HEADER_LEN > sc.scan_limit {
+        sc.done = true
+        return entries
     }
 
-    while pos + WAL_HEADER_LEN <= scan_limit {
-        let got = fd_pread_all(w.fd, w.base_offset + pos, mut hdr_buf.view_of_mut())?
-        if got < WAL_HEADER_LEN {
-            torn_count = torn_count + 1u64
+    let want = sc.scan_limit - sc.pos
+    let chunk_cap = if want > sc.buf.len() { sc.buf.len() } else { want }
+    let got = fd_pread_n(sc.fd, sc.base_offset + sc.pos, mut sc.buf.view_of_mut(), chunk_cap)?
+    if got < WAL_HEADER_LEN {
+        sc.torn_count = sc.torn_count + 1u64
+        sc.done = true
+        return entries
+    }
+
+    let off: u64 = 0u64
+    while off + WAL_HEADER_LEN <= got {
+        let hdr_slice = sc.buf.view_of()[off..(off + WAL_HEADER_LEN)]
+        if is_all_zero(hdr_slice) {
+            sc.done = true
             break
         }
-        // Check for clean zero sentinel in block mode
-        if is_all_zero(hdr_buf.view_of()) {
-            break
-        }
-        let hdr_res = try decode_wal_header(hdr_buf.view_of())
+        let hdr_res = try decode_wal_header(hdr_slice)
         let hdr = match hdr_res {
             .Ok(h) => h,
             .Err(_) => {
-                torn_count = torn_count + 1u64
+                sc.torn_count = sc.torn_count + 1u64
+                sc.done = true
                 break
             }
         }
         let plen = hdr.payload_len.to_u64()
-        // Reject impossible payload lengths or truncated payloads
-        if plen > 16777216u64 || pos + WAL_HEADER_LEN + plen > scan_limit {
-            torn_count = torn_count + 1u64
+        if plen > 16777216u64 || sc.pos + WAL_HEADER_LEN + plen > sc.scan_limit {
+            sc.torn_count = sc.torn_count + 1u64
+            sc.done = true
             break
         }
-        // Enforce strict monotonic LSN continuity across power-cut boundaries
-        if hdr.lsn <= last_lsn {
+        if hdr.lsn <= sc.last_lsn {
+            sc.done = true
             break
         }
-        let payload: Vec<u8> = Vec.with_capacity<u8>(plen)
-        for _ in 0u64..plen {
-            payload.push(0u8)
-        }
-        if plen > 0u64 {
-            let pgot = fd_pread_all(w.fd, w.base_offset + pos + WAL_HEADER_LEN, mut payload.view_of_mut())?
-            if pgot < plen {
-                torn_count = torn_count + 1u64
-                break
+        let rec_len = WAL_HEADER_LEN + plen
+        if off + rec_len > got {
+            // Record spans beyond current buffer window: if it's the first record in
+            // this window (larger than 4 MiB), read it directly; otherwise stop this
+            // chunk and let the next `next_chunk` start cleanly at `sc.pos`.
+            if off == 0u64 {
+                let payload = make_zero_vec(plen)
+                if plen > 0u64 {
+                    let pgot = fd_pread_all(sc.fd, sc.base_offset + sc.pos + WAL_HEADER_LEN, mut payload.view_of_mut())?
+                    if pgot < plen {
+                        sc.torn_count = sc.torn_count + 1u64
+                        sc.done = true
+                        break
+                    }
+                }
+                let verified = try verify_wal_record(hdr_slice, payload.view_of())
+                match verified {
+                    .Ok(_) => {
+                        sc.last_lsn = hdr.lsn
+                        sc.pos = sc.pos + rec_len
+                        entries.push(WalEntry {
+                            op: hdr.op,
+                            flags: hdr.flags,
+                            lsn: hdr.lsn,
+                            epoch: hdr.epoch,
+                            payload: move payload,
+                        })
+                    }
+                    .Err(_) => {
+                        sc.torn_count = sc.torn_count + 1u64
+                        sc.done = true
+                    }
+                }
             }
+            break
         }
-        let verified = try verify_wal_record(hdr_buf.view_of(), payload.view_of())
+
+        let pl_slice = sc.buf.view_of()[(off + WAL_HEADER_LEN)..(off + rec_len)]
+        let verified = try verify_wal_record(hdr_slice, pl_slice)
         match verified {
             .Ok(_) => {
-                last_lsn = hdr.lsn
-                pos = pos + WAL_HEADER_LEN + plen
+                sc.last_lsn = hdr.lsn
+                sc.pos = sc.pos + rec_len
+                off = off + rec_len
                 entries.push(WalEntry {
                     op: hdr.op,
                     flags: hdr.flags,
                     lsn: hdr.lsn,
                     epoch: hdr.epoch,
-                    payload: move payload,
+                    payload: copy_slice_vec(pl_slice),
                 })
             }
             .Err(_) => {
-                torn_count = torn_count + 1u64
+                sc.torn_count = sc.torn_count + 1u64
+                sc.done = true
                 break
             }
         }
     }
 
-    // Detect trailing partial header bytes (< WAL_HEADER_LEN) left by a mid-write crash
-    if pos < scan_limit && !w.is_block {
-        let rem = scan_limit - pos
+    if entries.is_empty() {
+        sc.done = true
+    }
+    entries
+}
+
+/// Finalizes WAL scan state, truncating any torn tail in file mode, and returns torn count.
+pub fn WalScanner.finish(move sc: WalScanner, mut w: WalLog) -> u64 needs { IchorSys } fails { EngineError } {
+    let torn = sc.torn_count
+    if sc.pos < sc.scan_limit && !w.is_block {
+        let rem = sc.scan_limit - sc.pos
         if rem < WAL_HEADER_LEN {
-            torn_count = torn_count + 1u64
+            torn = torn + 1u64
         }
     }
-
-    w.write_pos = pos
-    w.next_lsn = last_lsn + 1u64
-    if !w.is_block && pos < scan_limit {
-        // Truncate torn tail safely so future appends stay aligned
-        fd_truncate(w.fd, pos)?
+    w.write_pos = sc.pos
+    w.next_lsn = sc.last_lsn + 1u64
+    if !w.is_block && sc.pos < sc.scan_limit {
+        fd_truncate(w.fd, sc.pos)?
         fd_fdatasync(w.fd)?
     }
-    (entries, torn_count)
+    torn
+}
+
+/// Scans the WAL from the start, returning all valid consecutive records with
+/// monotonically increasing LSNs. Stops cleanly on EOF, zero sentinel, or any
+/// torn/corrupt record, and repositions write_pos (truncating torn tail in file mode).
+pub fn WalLog.recover(mut w: WalLog) -> (Vec<WalEntry>, u64) needs { IchorSys } fails { EngineError } {
+    let sc = WalScanner.open(w)?
+    let entries: Vec<WalEntry> = []
+    while !sc.done {
+        let batch = sc.next_chunk()?
+        if batch.is_empty() {
+            break
+        }
+        for e in move batch {
+            entries.push(move e)
+        }
+    }
+    let torn = WalScanner.finish(move sc, mut w)?
+    (entries, torn)
 }
 
 /// Appends one WAL record and returns its assigned LSN.
