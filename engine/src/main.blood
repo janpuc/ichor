@@ -68,6 +68,7 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
     let ublk_req_ch = std.sync.Channel.new<str>(16u64)
     let ublk_resp_ch = std.sync.Channel.new<str>(16u64)
     let metrics_req_ch = std.sync.Channel.new<i32>(8u64)
+    let slow_ipc_ch = std.sync.Channel.new<(i32, str)>(32u64)
     let read_req_ch = std.sync.Channel.new<ReadMissJob>(64u64)
     let read_resp_ch = std.sync.Channel.new<ReadMissResult>(64u64)
 
@@ -78,6 +79,11 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
         let read_w1 = fork { run_read_worker(read_req_ch, read_resp_ch, cluster_key.view_of()) }
         let read_w2 = fork { run_read_worker(read_req_ch, read_resp_ch, cluster_key.view_of()) }
         let read_w3 = fork { run_read_worker(read_req_ch, read_resp_ch, cluster_key.view_of()) }
+
+        // Dedicated slow IPC workers (drain_volume, resync_peer, scrub, hydrate_volume)
+        // so multi-GiB drains/rebuilds never head-of-line block unix_accept on Lane 3.
+        let slow_ipc_w0 = fork { run_slow_ipc_worker(dm, slow_ipc_ch, cluster_key.view_of()) }
+        let slow_ipc_w1 = fork { run_slow_ipc_worker(dm, slow_ipc_ch, cluster_key.view_of()) }
         // Lane 1a: Dedicated /metrics worker so /healthz never queues behind a metrics scrape
         let metrics_worker = fork {
             let running = true
@@ -125,7 +131,7 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
                 if iready[0u64] != 0u8 {
                     let iopt = unix_accept(ipc_fd, 0) catch { _ => .None }
                     if iopt is .Some(cfd) {
-                        serve_ipc_routed(dm, cfd, ublk_req_ch, ublk_resp_ch, cluster_key.view_of())
+                        serve_ipc_routed(dm, cfd, ublk_req_ch, ublk_resp_ch, slow_ipc_ch, cluster_key.view_of())
                     }
                 }
             }
@@ -279,8 +285,11 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
         std.sync.Channel.close(ublk_req_ch)
         std.sync.Channel.close(ublk_resp_ch)
         std.sync.Channel.close(metrics_req_ch)
+        std.sync.Channel.close(slow_ipc_ch)
         std.sync.Channel.close(read_req_ch)
         std.sync.Channel.close(read_resp_ch)
+        let _ = std.tasks.Task.join_ok(move slow_ipc_w0)
+        let _ = std.tasks.Task.join_ok(move slow_ipc_w1)
         let _ = std.tasks.Task.join_ok(move read_w0)
         let _ = std.tasks.Task.join_ok(move read_w1)
         let _ = std.tasks.Task.join_ok(move read_w2)
@@ -295,6 +304,7 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
     std.sync.Channel.release(move ublk_req_ch)
     std.sync.Channel.release(move ublk_resp_ch)
     std.sync.Channel.release(move metrics_req_ch)
+    std.sync.Channel.release(move slow_ipc_ch)
     std.sync.Channel.release(move read_req_ch)
     std.sync.Channel.release(move read_resp_ch)
 

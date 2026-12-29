@@ -586,9 +586,12 @@ pub fn flush_volume_concurrent(
 /// Flushes pending async replication queue in bounded `<= ASYNC_BATCH_MAX_EXTENTS`
 /// chunks without holding `dm` during TCP sends. Bounding each wire batch keeps
 /// transient serialization + AEAD memory under ~12 MiB even under multi-GiB write storms.
-pub fn flush_async_queue_concurrent_keyed(
+/// When `target_vol` is non-empty, only drains extents belonging to that volume so
+/// unstaging a small volume never waits behind an unrelated multi-GiB volume.
+pub fn flush_async_queue_for_vol_concurrent_keyed(
     dm: view std.sync.Mutex<EngineDaemon>,
     force_flush_barrier: bool,
+    target_vol: str,
     key: [u8],
 ) -> u64 needs { IchorSys } fails { EngineError } {
     let max_chunks: u64 = if force_flush_barrier { 100000u64 } else { 16u64 }
@@ -609,9 +612,9 @@ pub fn flush_async_queue_concurrent_keyed(
                 return Option.None
             }
 
-            // Select the first queued volume with live metadata and peers, deduplicate
-            // up to ASYNC_BATCH_MAX_EXTENTS by integer LBA (zero string allocations),
-            // and keep remaining items queued in order.
+            // Select the first queued volume (or `target_vol` when set) with live
+            // metadata and peers, deduplicate up to ASYNC_BATCH_MAX_EXTENTS by
+            // integer LBA (zero string allocations), and keep remaining items queued.
             let q = move d.async_queue
             d.async_queue = []
             let chosen_vol = ""
@@ -627,6 +630,10 @@ pub fn flush_async_queue_concurrent_keyed(
             while i > 0u64 {
                 i = i - 1u64
                 let item = q[i].clone()
+                if !target_vol.is_empty() && item.vol_id != target_vol {
+                    remaining.push(move item)
+                    continue
+                }
                 if chosen_vol.is_empty() {
                     let peers = match d.vol_peers.lookup(item.vol_id) {
                         .Some(ps) => ps,
@@ -694,6 +701,18 @@ pub fn flush_async_queue_concurrent_keyed(
             }
             let _ = try d.store.flush_volume_dirty(chosen_vol)
             let packed = try pack_items_into_batch(mut d.store, chunk.view_of())
+            let vol_done = if target_vol.is_empty() {
+                queue_empty
+            } else {
+                let still_has = false
+                for ritem in d.async_queue {
+                    if ritem.vol_id == target_vol {
+                        still_has = true
+                        break
+                    }
+                }
+                !still_has
+            }
             match packed {
                 .Ok(res) => Option.Some((
                     PreparedAsyncBatch {
@@ -706,7 +725,7 @@ pub fn flush_async_queue_concurrent_keyed(
                         extent_count: res.1,
                         payload_bytes: res.2,
                     },
-                    queue_empty,
+                    vol_done,
                 )),
                 .Err(_) => Option.None,
             }
@@ -755,6 +774,14 @@ pub fn flush_async_queue_concurrent_keyed(
         malloc_trim()
     }
     total_sent
+}
+
+pub fn flush_async_queue_concurrent_keyed(
+    dm: view std.sync.Mutex<EngineDaemon>,
+    force_flush_barrier: bool,
+    key: [u8],
+) -> u64 needs { IchorSys } fails { EngineError } {
+    flush_async_queue_for_vol_concurrent_keyed(dm, force_flush_barrier, "", key)?
 }
 
 /// Lock-free delta rebuild of a single `(vol_id, host, port)` pair.
@@ -866,6 +893,8 @@ pub fn delta_resync_peer_concurrent(
     let batch_idx: u64 = 0u64
     let sent_extents: u64 = 0u64
     let sent_bytes: u64 = 0u64
+    let reported_extents: u64 = 0u64
+    let reported_bytes: u64 = 0u64
     while cursor < diff_items.len() {
         let end = if cursor + 32u64 < diff_items.len() { cursor + 32u64 } else { diff_items.len() }
         let is_last = end == diff_items.len()
@@ -903,6 +932,13 @@ pub fn delta_resync_peer_concurrent(
         cursor = end
         batch_idx = batch_idx + 1u64
         if (batch_idx % 16u64) == 0u64 {
+            let de = sent_extents - reported_extents
+            let db = sent_bytes - reported_bytes
+            if de > 0u64 || db > 0u64 {
+                record_repl_sent_locked(dm, de, db)
+                reported_extents = sent_extents
+                reported_bytes = sent_bytes
+            }
             malloc_trim()
         }
     }
@@ -912,11 +948,13 @@ pub fn delta_resync_peer_concurrent(
 
     return_peer_unlocked(dm, move client)
     let dk = "${vol_id}\t${host}:${port}"
+    let rem_ext = sent_extents - reported_extents
+    let rem_bytes = sent_bytes - reported_bytes
     dm.with { mut d =>
         let _ = d.dirty_peers.remove(dk)
         d.repl_metrics.dirty_extents = d.dirty_peers.len()
-        d.repl_metrics.bytes_sent = d.repl_metrics.bytes_sent + sent_bytes
-        d.repl_metrics.extents_replicated = d.repl_metrics.extents_replicated + sent_extents
+        d.repl_metrics.bytes_sent = d.repl_metrics.bytes_sent + rem_bytes
+        d.repl_metrics.extents_replicated = d.repl_metrics.extents_replicated + rem_ext
         if sent_extents > 0u64 {
             d.repl_metrics.rebuilds_total = d.repl_metrics.rebuilds_total + 1u64
         }
@@ -1992,11 +2030,48 @@ priv fn handle_resync_ipc_concurrent(
     }
 }
 
+/// Executes slow network/disk IPC requests (`drain_volume`, `resync_peer`, `scrub`,
+/// `hydrate_volume`) on dedicated background workers so Lane 3 (`ipc_task`) NEVER
+/// stalls `unix_accept` for `attach_volume` / `detach_volume` / `ping` / `pool_info`.
+pub fn run_slow_ipc_worker(
+    dm: view std.sync.Mutex<EngineDaemon>,
+    slow_ch: view std.sync.Channel<(i32, str)>,
+    key: [u8],
+) needs { IchorSys, std.tasks.Tasks } {
+    let running = true
+    while running {
+        match (try slow_ch.recv()) {
+            .Ok(item) => {
+                let cfd = RawFd { raw: item.0 }
+                let trimmed = item.1
+                let resp = if trimmed.contains("\"drain_volume\"") {
+                    let target_vol = json_str_field(std.json.Cursor.new(trimmed), "volume_id", "")
+                    match (try flush_async_queue_for_vol_concurrent_keyed(dm, true, target_vol, key)) {
+                        .Ok(n) => ok_json("{\"drained_extents\":${n}}"),
+                        .Err(err) => err_json(err.code, err.message),
+                    }
+                } else if trimmed.contains("\"resync_peer\"") {
+                    handle_resync_ipc_concurrent(dm, trimmed, key)
+                } else if trimmed.contains("\"scrub\"") {
+                    let rep = scrub_all_concurrent(dm, key)
+                    dm.with { mut d => d.scrubs_total = d.scrubs_total + 1u64 }
+                    ok_json("{\"extents_checked\":${rep.extents_checked},\"bytes_checked\":${rep.bytes_checked},\"errors_found\":${rep.errors_found}}")
+                } else {
+                    dm.with { mut d => d.handle_ipc_request(trimmed) }
+                }
+                let _ = try stream_write_all(cfd, resp)
+                fd_close(cfd)
+            }
+            .Err(_) => running = false,
+        }
+    }
+}
+
 /// Serves one Unix socket IPC request on the dedicated IPC lane.
 /// - `attach_volume`, `detach_volume`, `delete_volume` route via channel onto
 ///   Lane 5 (main OS thread) so Linux ublk_drv's `ubq_daemon` affinity is met.
-/// - `drain_volume` and `resync_peer` execute lock-free outside `dm` so network
-///   rebuilds never stall live local ublk I/O.
+/// - `drain_volume`, `resync_peer`, `scrub`, `hydrate_volume` hand off `client_fd`
+///   to `slow_ipc_ch` immediately so multi-GiB drains/rebuilds never stall `unix_accept`.
 /// - All other metadata ops (`ping`, `pool_info`, `list_volumes`, snapshots)
 ///   answer in < 1 ms under a brief `dm` lock.
 pub fn serve_ipc_routed(
@@ -2004,11 +2079,13 @@ pub fn serve_ipc_routed(
     client_fd: RawFd,
     ublk_req_ch: view std.sync.Channel<str>,
     ublk_resp_ch: view std.sync.Channel<str>,
+    slow_ipc_ch: view std.sync.Channel<(i32, str)>,
     key: [u8],
 ) needs { IchorSys, std.tasks.Tasks } {
     let buf = std.bytes.Bytes.new()
     let chunk: [u8; 4096] = [0; 4096]
     let handled = false
+    let handed_off = false
     while !handled {
         let n = stream_read(client_fd, mut chunk) catch { _ => 0u64 }
         if n == 0u64 {
@@ -2025,31 +2102,32 @@ pub fn serve_ipc_routed(
                     || trimmed.contains("\"delete_volume\"")
                     || trimmed.contains("\"resize_volume\"")
                     || trimmed.contains("\"retarget_remote\"")
-                let resp = if need_ublk_thread {
-                    let sres = ublk_req_ch.send(trimmed.clone())
-                    if sres.is_ok() {
-                        match (try ublk_resp_ch.recv()) {
-                            .Ok(r) => r,
-                            .Err(_) => "{\"ok\":false,\"code\":\"closed\",\"error\":\"engine shutting down\"}\n",
+                let is_slow_ipc = trimmed.contains("\"drain_volume\"")
+                    || trimmed.contains("\"resync_peer\"")
+                    || trimmed.contains("\"scrub\"")
+                    || trimmed.contains("\"hydrate_volume\"")
+                if is_slow_ipc {
+                    if slow_ipc_ch.send((client_fd.raw, trimmed.clone())).is_ok() {
+                        handed_off = true
+                    } else {
+                        let _ = try stream_write_all(client_fd, "{\"ok\":false,\"code\":\"closed\",\"error\":\"engine shutting down\"}\n")
+                    }
+                } else {
+                    let resp = if need_ublk_thread {
+                        let sres = ublk_req_ch.send(trimmed.clone())
+                        if sres.is_ok() {
+                            match (try ublk_resp_ch.recv()) {
+                                .Ok(r) => r,
+                                .Err(_) => "{\"ok\":false,\"code\":\"closed\",\"error\":\"engine shutting down\"}\n",
+                            }
+                        } else {
+                            "{\"ok\":false,\"code\":\"closed\",\"error\":\"engine shutting down\"}\n"
                         }
                     } else {
-                        "{\"ok\":false,\"code\":\"closed\",\"error\":\"engine shutting down\"}\n"
+                        dm.with { mut d => d.handle_ipc_request(trimmed) }
                     }
-                } else if trimmed.contains("\"drain_volume\"") {
-                    match (try flush_async_queue_concurrent_keyed(dm, true, key)) {
-                        .Ok(n) => ok_json("{\"drained_extents\":${n}}"),
-                        .Err(err) => err_json(err.code, err.message),
-                    }
-                } else if trimmed.contains("\"resync_peer\"") {
-                    handle_resync_ipc_concurrent(dm, trimmed, key)
-                } else if trimmed.contains("\"scrub\"") {
-                    let rep = scrub_all_concurrent(dm, key)
-                    dm.with { mut d => d.scrubs_total = d.scrubs_total + 1u64 }
-                    ok_json("{\"extents_checked\":${rep.extents_checked},\"bytes_checked\":${rep.bytes_checked},\"errors_found\":${rep.errors_found}}")
-                } else {
-                    dm.with { mut d => d.handle_ipc_request(trimmed) }
+                    let _ = try stream_write_all(client_fd, resp)
                 }
-                let _ = try stream_write_all(client_fd, resp)
             }
             handled = true
         }
@@ -2057,7 +2135,9 @@ pub fn serve_ipc_routed(
             break
         }
     }
-    fd_close(client_fd)
+    if !handed_off {
+        fd_close(client_fd)
+    }
 }
 
 priv fn remote_read_concurrent(
