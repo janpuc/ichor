@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"sort"
 	"strconv"
 	"strings"
@@ -528,8 +529,64 @@ func (d *Driver) ControllerPublishVolume(ctx context.Context, req *csipb.Control
 		rec.AccessMode = "RWX"
 	}
 	if !isRWX && len(rec.PublishedTo) > 0 && !rec.PublishedTo[nodeID] {
+		otherNodes := make([]string, 0, len(rec.PublishedTo))
+		for on := range rec.PublishedTo {
+			if on != nodeID {
+				otherNodes = append(otherNodes, on)
+			}
+		}
+		poolForCheck := rec.Pool
 		d.mu.Unlock()
-		return nil, status.Errorf(codes.FailedPrecondition, "volume %q already published to another node", volID)
+
+		// Before rejecting with FailedPrecondition, verify whether each previously
+		// published node still holds an active ublk mount. After a node reboot or
+		// control-plane timeout, ControllerUnpublishVolume may have been missed
+		// even though the old node no longer mounts the volume.
+		staleNodes := make([]string, 0, len(otherNodes))
+		stillActive := make([]string, 0, len(otherNodes))
+		for _, on := range otherNodes {
+			op, hasPeer := peersCopy[on]
+			if !hasPeer || op.Client == nil {
+				stillActive = append(stillActive, on)
+				continue
+			}
+			checkCtx, checkCancel := context.WithTimeout(ctx, 3*time.Second)
+			vols, lerr := op.PoolClient(poolForCheck).ListVolumes(checkCtx)
+			checkCancel()
+			if lerr != nil {
+				stillActive = append(stillActive, on)
+				continue
+			}
+			mounted := false
+			for _, lv := range vols {
+				if lv.ID == volID && lv.DevicePath != "" {
+					mounted = true
+					break
+				}
+			}
+			if mounted {
+				stillActive = append(stillActive, on)
+			} else {
+				staleNodes = append(staleNodes, on)
+			}
+		}
+
+		d.mu.Lock()
+		rec, ok = d.volumes[volID]
+		if !ok {
+			d.mu.Unlock()
+			return nil, status.Errorf(codes.NotFound, "volume %q not found", volID)
+		}
+		for _, sn := range staleNodes {
+			delete(rec.PublishedTo, sn)
+		}
+		if len(staleNodes) > 0 {
+			log.Printf("ichor-csi: cleared stale PublishedTo %v for %s before publishing to %s", staleNodes, volID, nodeID)
+		}
+		if len(stillActive) > 0 || (len(rec.PublishedTo) > 0 && !rec.PublishedTo[nodeID]) {
+			d.mu.Unlock()
+			return nil, status.Errorf(codes.FailedPrecondition, "volume %q already published to another node", volID)
+		}
 	}
 	rec.PublishedTo[nodeID] = true
 	shareSvc := rec.ShareService

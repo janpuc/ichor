@@ -29,6 +29,7 @@ pub struct PreparedSyncWrite {
     pub extent_count: u64
     pub payload_bytes: u64
     pub t0_ns: u64
+    pub prev_extents: Vec<(u64, Option<ExtentRef>)>
 }
 
 pub struct PreparedAsyncBatch {
@@ -262,8 +263,23 @@ priv fn wait_transient_retry(
     true
 }
 
+priv fn is_vol_degraded_locked(dm: view std.sync.Mutex<EngineDaemon>, vol_id: str) -> bool {
+    dm.with { mut d => d.degraded_vols.contains(vol_id) }
+}
+
+priv fn rollback_sync_extents_locked(
+    dm: view std.sync.Mutex<EngineDaemon>,
+    vol_id: str,
+    prev_extents: [(u64, Option<ExtentRef>)],
+) needs { IchorSys } {
+    dm.with { mut d =>
+        d.store.rollback_extents(vol_id, prev_extents)
+    }
+}
+
 /// Sends a prepared extent batch to one peer with pooled connection reuse and
-/// bounded transient-network retry budget.
+/// bounded transient-network retry budget. Stops early when `stop_on_degraded`
+/// is set and witness enables degraded single-node writes mid-retry.
 priv fn send_batch_to_peer_unlocked(
     dm: view std.sync.Mutex<EngineDaemon>,
     host: str,
@@ -276,6 +292,7 @@ priv fn send_batch_to_peer_unlocked(
     fua: bool,
     key: [u8],
     max_wait_ns: u64,
+    stop_on_degraded: bool,
 ) -> Result<bool, EngineError> needs { IchorSys } {
     let t0 = monotonic_ns()
     let attempt: u64 = 0u64
@@ -304,6 +321,9 @@ priv fn send_batch_to_peer_unlocked(
                 }
             }
         }
+        if stop_on_degraded && is_vol_degraded_locked(dm, vol_id) {
+            break
+        }
         if !wait_transient_retry(attempt, t0, max_wait_ns, last_err.code) {
             break
         }
@@ -313,6 +333,8 @@ priv fn send_batch_to_peer_unlocked(
 }
 
 /// Writes locally under `dm`, then releases `dm` before shipping sync quorum RPCs over TCP.
+/// If a strict REPL_SYNC write fails quorum, rolls back local extent pointers atomically
+/// before returning -EIO. If witness enables degraded mode mid-retry, completes cleanly.
 pub fn write_volume_concurrent_keyed(
     dm: view std.sync.Mutex<EngineDaemon>,
     vol_id: str,
@@ -329,27 +351,44 @@ pub fn write_volume_concurrent_keyed(
                 .Some(v) => (v.repl_mode, v.epoch, v.size_bytes, v.compression),
                 .None => fail EngineError { code: "not_found", message: "volume ${vol_id} not found" },
             }
-            d.store.write_range(vol_id, offset, data, fua)?
-
             let esz = d.store.extent_size
             let first_lba = offset / esz
             let last_lba = if data.len() == 0u64 { first_lba } else { (offset + data.len() - 1u64) / esz }
+
+            // Snapshot pre-write extent pointers for REPL_SYNC so strict quorum failure
+            // can roll back atomically without leaving partial writes on local disk.
+            let prev_extents: Vec<(u64, Option<ExtentRef>)> = []
+            if repl_mode == REPL_SYNC && !d.degraded_vols.contains(vol_id) {
+                d.store.flush_volume_dirty(vol_id)?
+                if d.store.volumes.get_view(vol_id) is .Some(v) {
+                    let lba = first_lba
+                    while lba <= last_lba {
+                        prev_extents.push((lba, v.extents.lookup(lba)))
+                        lba = lba + 1u64
+                    }
+                }
+            }
+
+            d.store.write_range(vol_id, offset, data, fua)?
 
             if repl_mode == REPL_SYNC {
                 let peers = match d.vol_peers.lookup(vol_id) {
                     .Some(ps) => ps,
                     .None => [],
                 }
-                if peers.is_empty() {
+                if peers.is_empty() || d.degraded_vols.contains(vol_id) {
+                    if !peers.is_empty() {
+                        for p in peers {
+                            d.dirty_peers.insert("${vol_id}\t${p.host}:${p.port}", true)
+                        }
+                        d.repl_metrics.dirty_extents = d.dirty_peers.len()
+                    }
+                    d.repl_metrics.sync_writes = d.repl_metrics.sync_writes + 1u64
                     d.write_hist.observe((monotonic_ns() - t0) / 1000u64)
                     Option.None
                 } else {
                     let total_nodes = 1u64 + peers.len()
-                    let quorum_needed: u64 = if d.degraded_vols.contains(vol_id) {
-                        1u64
-                    } else {
-                        (total_nodes / 2u64) + 1u64
-                    }
+                    let quorum_needed: u64 = (total_nodes / 2u64) + 1u64
                     let (batch_bytes, cnt, pbytes) = pack_lba_range_into_batch(mut d.store, vol_id, first_lba, last_lba, epoch)?
                     Option.Some(PreparedSyncWrite {
                         vol_id: vol_id.clone(),
@@ -363,6 +402,7 @@ pub fn write_volume_concurrent_keyed(
                         extent_count: cnt,
                         payload_bytes: pbytes,
                         t0_ns: t0,
+                        prev_extents: move prev_extents,
                     })
                 }
             } else if repl_mode == REPL_ASYNC {
@@ -413,6 +453,7 @@ pub fn write_volume_concurrent_keyed(
                 prep.fua,
                 key,
                 SYNC_RETRY_BUDGET_NS,
+                true,
             )
             match sres {
                 .Ok(_) => {
@@ -425,7 +466,13 @@ pub fn write_volume_concurrent_keyed(
                 }
             }
         }
-        if acks < prep.quorum_needed {
+        let effective_quorum = if is_vol_degraded_locked(dm, prep.vol_id) {
+            1u64
+        } else {
+            prep.quorum_needed
+        }
+        if acks < effective_quorum {
+            rollback_sync_extents_locked(dm, prep.vol_id, prep.prev_extents.view_of())
             fail last_err
         }
         dm.with { mut d =>
@@ -459,7 +506,7 @@ pub fn flush_volume_concurrent_keyed(
                 .None => fail EngineError { code: "not_found", message: "volume ${vol_id} not found" },
             }
             d.store.flush()?
-            let peers = if repl_mode == REPL_SYNC {
+            let peers = if repl_mode == REPL_SYNC && !d.degraded_vols.contains(vol_id) {
                 match d.vol_peers.lookup(vol_id) {
                     .Some(ps) => ps,
                     .None => [],
@@ -475,12 +522,15 @@ pub fn flush_volume_concurrent_keyed(
     let repl_mode = info.0
     let epoch = info.1
     let peers = info.2
-    if repl_mode == REPL_SYNC {
+    if repl_mode == REPL_SYNC && !peers.is_empty() {
+        let total_nodes = 1u64 + peers.len()
+        let quorum_needed = (total_nodes / 2u64) + 1u64
+        let acks: u64 = 1u64
+        let last_err = EngineError { code: "repl", message: "sync peer flush failed" }
         for peer in peers {
             let t0 = monotonic_ns()
             let ok = false
             let attempt: u64 = 0u64
-            let last_err = EngineError { code: "repl", message: "sync peer flush failed" }
             while !ok {
                 let cres = try take_or_connect_peer_unlocked(dm, peer.host, peer.port, key)
                 match cres {
@@ -502,16 +552,25 @@ pub fn flush_volume_concurrent_keyed(
                     }
                 }
                 if !ok {
+                    if is_vol_degraded_locked(dm, vol_id) {
+                        break
+                    }
                     if !wait_transient_retry(attempt, t0, SYNC_RETRY_BUDGET_NS, last_err.code) {
                         break
                     }
                     attempt = attempt + 1u64
                 }
             }
-            if !ok {
-                log_repl_err_throttled(dm, "sync_flush vol=${vol_id} peer=${peer.host}:${peer.port} err=${last_err.message}")
-                fail last_err
+            if ok {
+                acks = acks + 1u64
+            } else {
+                mark_peer_dirty_locked(dm, vol_id, peer.host, peer.port, last_err.message)
             }
+        }
+        let effective_quorum = if is_vol_degraded_locked(dm, vol_id) { 1u64 } else { quorum_needed }
+        if acks < effective_quorum {
+            log_repl_err_throttled(dm, "sync_flush vol=${vol_id} err=${last_err.message}")
+            fail last_err
         }
     }
 }
@@ -661,6 +720,7 @@ pub fn flush_async_queue_concurrent_keyed(
                         send_flush,
                         key,
                         ASYNC_RETRY_BUDGET_NS,
+                        false,
                     )
                     match sres {
                         .Ok(_) => {
@@ -1220,6 +1280,7 @@ pub fn discard_volume_concurrent_keyed(
                     false,
                     key,
                     SYNC_RETRY_BUDGET_NS,
+                    true,
                 )
                 match sres {
                     .Ok(_) => {
@@ -1232,7 +1293,8 @@ pub fn discard_volume_concurrent_keyed(
                     }
                 }
             }
-            if acks < quorum_needed {
+            let effective_quorum = if is_vol_degraded_locked(dm, vol_id) { 1u64 } else { quorum_needed }
+            if acks < effective_quorum {
                 fail last_err
             }
             cur = chunk_end + 1u64

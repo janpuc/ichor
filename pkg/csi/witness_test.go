@@ -449,18 +449,11 @@ func TestWitnessDegradesPrimaryWhenStandbyConfirmedDownAndRetargetsRemote(t *tes
 		PublishedTo:  map[string]bool{"k8s-2": true},
 	}
 
-	// 3 ticks: not confirmed down yet (< 4 strikes)
-	for i := 0; i < 3; i++ {
-		drv.reconcileWitnessOnce(context.Background())
-	}
-	if drv.volumes["vol-sync"].Degraded {
-		t.Fatalf("expected volume not degraded before 4 strikes")
-	}
-
-	// 4th tick: standby k8s-1 confirmed down -> Case 1b must enable degraded writes on k8s-0
+	// 1st tick: standby k8s-1 unreachable -> Case 1b enables degraded writes immediately
+	// (inside the engine's 20s sync retry window) while primary failover still requires 4 strikes.
 	drv.reconcileWitnessOnce(context.Background())
 	if !drv.volumes["vol-sync"].Degraded || agent0.degradedSet == nil || !*agent0.degradedSet {
-		t.Fatalf("expected Case 1b to enable degraded mode on k8s-0")
+		t.Fatalf("expected Case 1b to enable degraded mode on k8s-0 on strike 1")
 	}
 
 	// Standby k8s-1 returns -> Case 2 must delta-resync and clear degraded mode
@@ -473,18 +466,94 @@ func TestWitnessDegradesPrimaryWhenStandbyConfirmedDownAndRetargetsRemote(t *tes
 			drv.volumes["vol-sync"].Degraded, agent0.resyncPeers)
 	}
 
-	// 2. Now primary k8s-0 goes down for 4 strikes -> Case 1 promotes k8s-1 AND retargets remote node k8s-2!
+	// 2. Now primary k8s-0 goes down: must NOT fail over on ticks 1..3, only on tick 4!
 	downMu.Lock()
 	k8s0Down = true
 	downMu.Unlock()
-	for i := 0; i < 4; i++ {
+	for i := 0; i < 3; i++ {
 		drv.reconcileWitnessOnce(context.Background())
+		if drv.volumes["vol-sync"].PrimaryNode != "k8s-0" {
+			t.Fatalf("primary failover must wait for 4 strikes, promoted early on tick %d", i+1)
+		}
 	}
+	drv.reconcileWitnessOnce(context.Background())
 	if drv.volumes["vol-sync"].PrimaryNode != "k8s-1" {
-		t.Fatalf("expected failover to k8s-1, got %s", drv.volumes["vol-sync"].PrimaryNode)
+		t.Fatalf("expected failover to k8s-1 on strike 4, got %s", drv.volumes["vol-sync"].PrimaryNode)
 	}
 	if agent2.retargetHost != "192.168.69.21" || agent2.retargetPort != 7420 {
 		t.Fatalf("expected remote node k8s-2 retargeted to 192.168.69.21:7420, got %s:%d",
 			agent2.retargetHost, agent2.retargetPort)
+	}
+}
+
+func TestControllerPublishClearsStalePublishedToWhenOldNodeUnmounted(t *testing.T) {
+	// Simulate post-reboot stale PublishedTo["k8s-0"] when k8s-0 no longer holds a ublk device.
+	agent0 := &mockNodeAgent{
+		vols: []engineclient.VolumeInfo{
+			{ID: "vol-graf", SizeBytes: 1 << 30, Epoch: 2, ReplMode: "async", DevicePath: ""},
+		},
+	}
+	agent2 := &mockNodeAgent{
+		vols: []engineclient.VolumeInfo{
+			{ID: "vol-graf", SizeBytes: 1 << 30, Epoch: 2, ReplMode: "async", DevicePath: ""},
+		},
+	}
+	srv0 := httptest.NewServer(agent0.handler())
+	defer srv0.Close()
+	srv2 := httptest.NewServer(agent2.handler())
+	defer srv2.Close()
+
+	drv := NewDriver(Config{
+		Mode: "controller",
+		StaticPeers: []NodePeer{
+			{NodeName: "k8s-0", AgentAddress: srv0.URL, ReplHost: "192.168.69.20", ReplPort: 7420, Client: engineclient.NewHTTP(srv0.URL)},
+			{NodeName: "k8s-2", AgentAddress: srv2.URL, ReplHost: "192.168.69.22", ReplPort: 7420, Client: engineclient.NewHTTP(srv2.URL)},
+		},
+	})
+	drv.volumes["vol-graf"] = &volumeRecord{
+		ID:           "vol-graf",
+		Name:         "vol-graf",
+		Pool:         DefaultPoolName,
+		SizeBytes:    1 << 30,
+		ReplMode:     "async",
+		Replicas:     2,
+		Compression:  true,
+		AccessMode:   "RWO",
+		QuorumPolicy: "strict",
+		PrimaryNode:  "k8s-0",
+		ReplicaNodes: []string{"k8s-2"},
+		Epoch:        2,
+		PublishedTo:  map[string]bool{"k8s-0": true},
+	}
+
+	capReq := &csipb.VolumeCapability{
+		AccessType: &csipb.VolumeCapability_Mount{Mount: &csipb.VolumeCapability_MountVolume{FsType: "ext4"}},
+		AccessMode: &csipb.VolumeCapability_AccessMode{Mode: csipb.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
+	}
+
+	// 1. If k8s-0 genuinely has DevicePath live, RWO exclusivity must still return FailedPrecondition
+	agent0.vols[0].DevicePath = "/dev/ublkb1"
+	_, err := drv.ControllerPublishVolume(context.Background(), &csipb.ControllerPublishVolumeRequest{
+		VolumeId:         "vol-graf",
+		NodeId:           "k8s-2",
+		VolumeCapability: capReq,
+	})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("expected FailedPrecondition while k8s-0 holds live mount, got %v", err)
+	}
+
+	// 2. Once k8s-0 reports DevicePath == "", stale PublishedTo must auto-clear and publish succeeds!
+	agent0.vols[0].DevicePath = ""
+	resp, err := drv.ControllerPublishVolume(context.Background(), &csipb.ControllerPublishVolumeRequest{
+		VolumeId:         "vol-graf",
+		NodeId:           "k8s-2",
+		VolumeCapability: capReq,
+	})
+	if err != nil {
+		t.Fatalf("expected stale PublishedTo cleared cleanly, got %v", err)
+	}
+	if resp.PublishContext["primaryNode"] != "k8s-2" || drv.volumes["vol-graf"].PublishedTo["k8s-0"] {
+		t.Fatalf("expected k8s-2 published and stale k8s-0 cleared, ctx=%v pub=%v",
+			resp.PublishContext, drv.volumes["vol-graf"].PublishedTo)
 	}
 }

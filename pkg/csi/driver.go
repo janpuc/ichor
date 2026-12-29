@@ -774,6 +774,7 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 	}
 
 	alive := make(map[string]bool, len(peersCopy))
+	standbyDown := make(map[string]bool, len(peersCopy))
 	confirmedDown := make(map[string]bool, len(peersCopy))
 	mountedByNode := make(map[string]map[string]bool, len(peersCopy))
 	epochByNode := make(map[string]map[string]uint64, len(peersCopy))
@@ -795,6 +796,12 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 			d.downStrikes[pr.name]++
 			// Invalidate cached peer IPs immediately if a node pod restarted with a new IP
 			d.lastPeersRefresh = time.Time{}
+			// Standby-only degrade fires on strike 1 (~1-15s, inside the engine's 20s sync
+			// retry window) so 2-replica sync volumes stay RW during planned node reboots.
+			// Primary failover still waits for 4 strikes (~60s) to avoid false failovers.
+			if d.downStrikes[pr.name] >= 1 {
+				standbyDown[pr.name] = true
+			}
 			if d.downStrikes[pr.name] >= 4 {
 				confirmedDown[pr.name] = true
 			}
@@ -938,21 +945,22 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 			continue
 		}
 
-		// Case 1b: Primary is alive, but standby replica(s) are confirmed down below sync
+		// Case 1b: Primary is alive, but standby replica(s) are unreachable below sync
 		// quorum (e.g. planned node reboot on a 2-replica sync volume). Enable degraded
-		// single-node writes so ext4 stays RW, then Case 2 delta-resyncs when standby returns.
+		// single-node writes on strike 1 (inside the 20s sync retry window) so ext4 stays
+		// RW with zero -EIO, then Case 2 delta-resyncs when standby returns.
 		if primAlive && !v.Degraded && len(deadReps) > 0 && v.QuorumPolicy == "auto-failover" {
 			totalNodes := 1 + len(v.ReplicaNodes)
 			quorumNeeded := (totalNodes / 2) + 1
 			surviving := 1 + len(healthyReps)
-			allDeadConfirmed := true
+			allDeadUnreachable := true
 			for _, dn := range deadReps {
-				if !confirmedDown[dn] {
-					allDeadConfirmed = false
+				if !standbyDown[dn] {
+					allDeadUnreachable = false
 					break
 				}
 			}
-			if surviving < quorumNeeded && allDeadConfirmed {
+			if surviving < quorumNeeded && allDeadUnreachable {
 				primPeer := peersCopy[v.PrimaryNode]
 				dctx, dcancel := context.WithTimeout(ctx, 5*time.Second)
 				err := primPeer.PoolClient(v.Pool).SetDegraded(dctx, v.ID, true)

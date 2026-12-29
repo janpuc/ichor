@@ -929,3 +929,86 @@ test "retarget_remote, delete_volume cache cleanup, and stale ublk-state purge" 
         d.store.close()
     }
 }
+
+priv fn set_epoch_for_test(dm: view std.sync.Mutex<EngineDaemon>, vol_id: str, ep: u64) needs { IchorSys } {
+    let _ = dm.with { mut d => try d.store.set_volume_epoch(vol_id, ep) }
+}
+
+priv fn set_degraded_for_test(dm: view std.sync.Mutex<EngineDaemon>, vol_id: str, deg: bool) {
+    dm.with { mut d =>
+        if deg {
+            d.degraded_vols.insert(vol_id.clone(), true)
+        } else {
+            let _ = d.degraded_vols.remove(vol_id)
+        }
+    }
+}
+
+test "strict sync write rolls back local extents on fenced failure and degraded flush succeeds" {
+    provide { std.sys.Host, IchorSys, std.tasks.PoolTasks } {
+        let tmp_p = std.r#test.TempDir.with_prefix("ichor-rb-p-")?
+        let root_p = tmp_p.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move tmp_p) }
+
+        let tmp_s = std.r#test.TempDir.with_prefix("ichor-rb-s-")?
+        let root_s = tmp_s.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move tmp_s) }
+
+        let key_str = "rollback-test-key-v042"
+        let key32 = crypto_sha256(key_str)
+
+        let dp = EngineDaemon.open("node-p", root_p, "dir", DEFAULT_EXTENT_SIZE, 4194304u64)?
+        dp.set_cluster_key(key_str)
+        let ds = EngineDaemon.open("node-s", root_s, "dir", DEFAULT_EXTENT_SIZE, 4194304u64)?
+        ds.set_cluster_key(key_str)
+
+        let (lfd_s, port_s) = tcp_listen("127.0.0.1", 0u16)?
+        let esz = DEFAULT_EXTENT_SIZE.to_u64()
+        dp.store.create_volume("rb-vol", 2u64 * esz, REPL_SYNC, true)?
+        dp.set_peers("rb-vol", move [PeerEndpoint { host: "127.0.0.1", port: port_s }])
+        // Pre-seed standby at a higher epoch so strict write fails immediately with fenced
+        ds.store.create_volume("rb-vol", 2u64 * esz, REPL_SYNC, true)?
+        ds.store.set_volume_epoch("rb-vol", 1u64)?
+
+        let mp = std.sync.Mutex.new(move dp)
+        let ms = std.sync.Mutex.new(move ds)
+        let orig = make_pseudo_random(esz, 4242u64)
+        let bad = make_pseudo_random(esz, 9999u64)
+
+        let res = scope {
+            let srv = fork { run_repl_server_pool_keyed(ms, lfd_s, key32.view_of()) }
+            let runner = fork {
+                // 1. Initial sync write at epoch 1 succeeds on both
+                write_volume_concurrent_keyed(mp, "rb-vol", 0u64, orig.view_of(), true, key32.view_of())?
+
+                // 2. Bump standby to epoch 5 so primary's next strict write gets fenced immediately
+                set_epoch_for_test(ms, "rb-vol", 5u64)
+                let wr = try write_volume_concurrent_keyed(mp, "rb-vol", 0u64, bad.view_of(), true, key32.view_of())
+                assert wr.is_err()
+
+                // 3. Primary local disk MUST still read `orig` (rolled back atomically, never `bad`!)
+                let after = read_volume_concurrent_keyed(mp, "rb-vol", 0u64, esz, key32.view_of())?
+                assert data_xxh64(after.view_of()) == data_xxh64(orig.view_of())
+
+                // 4. Enabling degraded mode lets both write and flush succeed cleanly without dead peer
+                set_degraded_for_test(mp, "rb-vol", true)
+                write_volume_concurrent_keyed(mp, "rb-vol", 0u64, bad.view_of(), true, key32.view_of())?
+                flush_volume_concurrent_keyed(mp, "rb-vol", key32.view_of())?
+                let deg_read = read_volume_concurrent_keyed(mp, "rb-vol", 0u64, esz, key32.view_of())?
+                assert data_xxh64(deg_read.view_of()) == data_xxh64(bad.view_of())
+            }
+            let rr = std.tasks.Task.join(move runner)
+            ms.with { mut d => d.shutting_down = true }
+            let _ = std.tasks.Task.join_ok(move srv)
+            rr
+        }
+
+        let dp_end = std.sync.Mutex.into_inner(move mp)
+        let ds_end = std.sync.Mutex.into_inner(move ms)
+        defer {
+            dp_end.store.close()
+            ds_end.store.close()
+        }
+        match res { .Ok(_) => {}, .Err(e) => fail e }
+    }
+}

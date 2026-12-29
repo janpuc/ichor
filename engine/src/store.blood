@@ -1644,6 +1644,47 @@ pub fn PoolStore.create_volume(
     s.create_volume_ext(vol_id, size_bytes, repl_mode, compression, false)?
 }
 
+/// Atomically rolls back uncommitted extent pointers for `vol_id` after a
+/// failed strict REPL_SYNC quorum write so partial pages never leak on disk.
+pub fn PoolStore.rollback_extents(
+    mut s: PoolStore,
+    vol_id: str,
+    prev_extents: [(u64, Option<ExtentRef>)],
+) needs { IchorSys } {
+    let _ = try s.flush_volume_dirty(vol_id)
+    if s.volumes.remove(vol_id) is .Some(vol) {
+        let v = vol
+        let ep = v.epoch
+        for pair in prev_extents {
+            let lba = pair.0
+            match pair.1 {
+                .Some(old_er) => {
+                    v.extents.insert(lba, old_er)
+                    let wpl = encode_wal_put_extent(
+                        vol_id,
+                        lba,
+                        old_er.seg_id,
+                        old_er.offset,
+                        old_er.stored_len,
+                        old_er.plain_len,
+                        old_er.codec,
+                        old_er.data_xxh64,
+                    )
+                    let _ = try s.wal.append(WAL_OP_PUT_EXTENT, 0u16, ep, wpl.view_of(), false)
+                }
+                .None => {
+                    let _ = v.extents.remove(lba)
+                    let wpl = encode_wal_discard_extent(vol_id, lba)
+                    let _ = try s.wal.append(WAL_OP_DISCARD_EXTENT, 0u16, ep, wpl.view_of(), false)
+                }
+            }
+        }
+        s.volumes.insert(v.id.clone(), move v)
+        let _ = try s.wal.sync()
+        s.recompute_segment_accounting()
+    }
+}
+
 pub fn PoolStore.delete_volume(mut s: PoolStore, vol_id: str) needs { IchorSys } fails { EngineError } {
     if !s.volumes.contains(vol_id) {
         return
