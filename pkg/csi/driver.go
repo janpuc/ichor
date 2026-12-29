@@ -112,8 +112,10 @@ type Driver struct {
 	lastPeersRefresh time.Time
 	lastVolsRefresh  time.Time
 	peersSynced      map[string]string
-	downStrikes map[string]int
-	volumes     map[string]*volumeRecord
+	downStrikes      map[string]int
+	driftStrikes     map[string]int
+	resyncInFlight   map[string]bool
+	volumes          map[string]*volumeRecord
 	volByName  map[string]string
 	snapshots  map[string]*snapshotRecord
 	snapByName map[string]string
@@ -224,9 +226,11 @@ func NewDriver(cfg Config) *Driver {
 		crds:         cfg.CRDStore,
 		shareManager: cfg.ShareManager,
 		peers:        make(map[string]NodePeer),
-		peersSynced:  make(map[string]string),
-		downStrikes:  make(map[string]int),
-		volumes:      make(map[string]*volumeRecord),
+		peersSynced:    make(map[string]string),
+		downStrikes:    make(map[string]int),
+		driftStrikes:   make(map[string]int),
+		resyncInFlight: make(map[string]bool),
+		volumes:        make(map[string]*volumeRecord),
 		volByName:    make(map[string]string),
 		snapshots:    make(map[string]*snapshotRecord),
 		snapByName:   make(map[string]string),
@@ -739,6 +743,7 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 		mounted      map[string]bool
 		remoteTarget map[string]string
 		epochs       map[string]uint64
+		logicalBytes map[string]uint64
 	}
 	probeCh := make(chan nodeProbe, len(peersCopy))
 	for name, p := range peersCopy {
@@ -748,6 +753,7 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 				mounted:      make(map[string]bool),
 				remoteTarget: make(map[string]string),
 				epochs:       make(map[string]uint64),
+				logicalBytes: make(map[string]uint64),
 			}
 			if peer.Client == nil {
 				probeCh <- res
@@ -773,6 +779,9 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 						if lv.Epoch > res.epochs[lv.ID] {
 							res.epochs[lv.ID] = lv.Epoch
 						}
+						if lv.RemoteHost == "" {
+							res.logicalBytes[lv.ID] = lv.LogicalBytes
+						}
 					}
 				}
 			}
@@ -786,11 +795,13 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 	mountedByNode := make(map[string]map[string]bool, len(peersCopy))
 	remoteTargetByVol := make(map[string]string)
 	epochByNode := make(map[string]map[string]uint64, len(peersCopy))
+	logicalBytesByNode := make(map[string]map[string]uint64, len(peersCopy))
 	maxEpochByVol := make(map[string]uint64)
 	for range peersCopy {
 		pr := <-probeCh
 		mountedByNode[pr.name] = pr.mounted
 		epochByNode[pr.name] = pr.epochs
+		logicalBytesByNode[pr.name] = pr.logicalBytes
 		for vid, rhost := range pr.remoteTarget {
 			remoteTargetByVol[vid] = rhost
 		}
@@ -953,6 +964,67 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 							d.mu.Unlock()
 						}
 					}
+				}
+			}
+		}
+
+		// Case 0c: Standby replica logical-bytes drift auto-heal (both async and sync).
+		// If a primary engine restarts rapidly and drops its in-memory async queue,
+		// standby replicas can remain behind while both nodes stay healthy. Requiring
+		// 2 consecutive witness ticks (60s) avoids false triggers during normal async
+		// batching while healing genuine drift automatically without alerts.
+		if primAlive && !v.Degraded {
+			primLogical, primHas := logicalBytesByNode[v.PrimaryNode][v.ID]
+			for _, rn := range healthyReps {
+				dk := v.ID + "|" + rn
+				repLogical := logicalBytesByNode[rn][v.ID]
+				if primHas && primLogical != repLogical {
+					d.mu.Lock()
+					d.driftStrikes[dk]++
+					strikes := d.driftStrikes[dk]
+					busy := d.resyncInFlight[dk]
+					if strikes >= 2 && !busy {
+						d.resyncInFlight[dk] = true
+						delete(d.peersSynced, v.ID)
+					}
+					d.mu.Unlock()
+					if strikes >= 2 && !busy {
+						primPeer := peersCopy[v.PrimaryNode]
+						repPeer := peersCopy[rn]
+						h, pt := repPeer.PoolReplEndpoint(v.Pool)
+						if h != "" && pt > 0 {
+							addr := fmt.Sprintf("%s:%d", h, pt)
+							pcli := primPeer.PoolClient(v.Pool)
+							volID := v.ID
+							primNode := v.PrimaryNode
+							repNode := rn
+							go func() {
+								defer func() {
+									d.mu.Lock()
+									delete(d.resyncInFlight, dk)
+									d.driftStrikes[dk] = 0
+									d.mu.Unlock()
+								}()
+								rctx, rcancel := context.WithTimeout(ctx, 180*time.Second)
+								defer rcancel()
+								res, rerr := pcli.ResyncPeer(rctx, volID, addr)
+								if rerr != nil {
+									log.Printf("ichor-witness: drift auto-resync %s (%s -> %s) failed: %v", volID, primNode, repNode, rerr)
+								} else {
+									log.Printf("ichor-witness: drift auto-resync %s (%s -> %s) complete (extents=%d bytes=%d)",
+										volID, primNode, repNode, res.ExtentsRebuilt, res.BytesSent)
+								}
+							}()
+						} else {
+							d.mu.Lock()
+							delete(d.resyncInFlight, dk)
+							d.mu.Unlock()
+						}
+					}
+				} else {
+					d.mu.Lock()
+					delete(d.driftStrikes, dk)
+					d.mu.Unlock()
 				}
 			}
 		}

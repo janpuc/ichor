@@ -12,10 +12,19 @@ spec:
     {{- include "ichor.selectorLabels" . | nindent 4 }}
     app.kubernetes.io/component: engine
   ports:
+    {{- if gt (len .Values.node.pools) 0 }}
+    {{- range $p := .Values.node.pools }}
+    - name: met-{{ $p.name }}
+      port: {{ $p.metricsPort }}
+      targetPort: met-{{ $p.name }}
+      protocol: TCP
+    {{- end }}
+    {{- else }}
     - name: engine-metrics
       port: {{ .Values.node.engineMetricsPort }}
       targetPort: engine-metrics
       protocol: TCP
+    {{- end }}
 ---
 apiVersion: v1
 kind: Service

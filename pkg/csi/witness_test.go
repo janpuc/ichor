@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 
 	csipb "github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
@@ -633,5 +634,77 @@ func TestWitnessAlignsPrimaryToLiveRemoteAttachTarget(t *testing.T) {
 	drv.reconcileWitnessOnce(context.Background())
 	if rec.Epoch != 6 || len(agent1.resyncPeers) != 1 {
 		t.Fatalf("expected second witness cycle to be a no-op, got epoch=%d resyncs=%d", rec.Epoch, len(agent1.resyncPeers))
+	}
+}
+
+func TestWitnessAutoHealsAsyncStandbyDriftAfterPrimaryRestart(t *testing.T) {
+	// Simulates a primary engine restarting mid-async-flush (e.g. OOMKill):
+	// both nodes stay healthy, primary has 12 GiB logical bytes, standby has 10 GiB.
+	// Tick 1 records drift strike 1 without resyncing prematurely (normal async lag).
+	// Tick 2 triggers delta-resync automatically and invalidates peersSynced.
+	agent0 := &mockNodeAgent{
+		vols: []engineclient.VolumeInfo{
+			{ID: "vol-paseo", SizeBytes: 20 << 30, Epoch: 1, ReplMode: "async", LogicalBytes: 12 << 30},
+		},
+	}
+	agent1 := &mockNodeAgent{
+		vols: []engineclient.VolumeInfo{
+			{ID: "vol-paseo", SizeBytes: 20 << 30, Epoch: 1, ReplMode: "async", LogicalBytes: 10 << 30},
+		},
+	}
+	srv0 := httptest.NewServer(agent0.handler())
+	defer srv0.Close()
+	srv1 := httptest.NewServer(agent1.handler())
+	defer srv1.Close()
+
+	drv := NewDriver(Config{
+		Mode: "controller",
+		StaticPeers: []NodePeer{
+			{NodeName: "k8s-0", AgentAddress: srv0.URL, ReplHost: "192.168.69.20", ReplPort: 7420, Client: engineclient.NewHTTP(srv0.URL)},
+			{NodeName: "k8s-1", AgentAddress: srv1.URL, ReplHost: "192.168.69.21", ReplPort: 7420, Client: engineclient.NewHTTP(srv1.URL)},
+		},
+	})
+	drv.volumes["vol-paseo"] = &volumeRecord{
+		ID:           "vol-paseo",
+		Name:         "vol-paseo",
+		Pool:         DefaultPoolName,
+		SizeBytes:    20 << 30,
+		ReplMode:     "async",
+		Replicas:     2,
+		Compression:  true,
+		AccessMode:   "RWO",
+		QuorumPolicy: "strict",
+		PrimaryNode:  "k8s-0",
+		ReplicaNodes: []string{"k8s-1"},
+		Epoch:        1,
+	}
+
+	// Tick 1: single strike must NOT fire resync yet
+	drv.reconcileWitnessOnce(context.Background())
+	time.Sleep(20 * time.Millisecond)
+	agent0.mu.Lock()
+	c1 := len(agent0.resyncPeers)
+	agent0.mu.Unlock()
+	if c1 != 0 {
+		t.Fatalf("expected 0 resyncs on first drift tick, got %d", c1)
+	}
+
+	// Tick 2: sustained drift triggers async delta-resync goroutine
+	drv.reconcileWitnessOnce(context.Background())
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		agent0.mu.Lock()
+		n := len(agent0.resyncPeers)
+		agent0.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	agent0.mu.Lock()
+	got := append([]string(nil), agent0.resyncPeers...)
+	agent0.mu.Unlock()
+	if len(got) != 1 || got[0] != "192.168.69.21:7420" {
+		t.Fatalf("expected drift auto-resync k8s-0 -> 192.168.69.21:7420, got %v", got)
 	}
 }

@@ -609,57 +609,68 @@ pub fn flush_async_queue_concurrent_keyed(
                 return Option.None
             }
 
-            // Deduplicate pending items keeping the latest entry per (vol_id, lba).
-            let seen = Map.new<str, bool>()
-            let dedup: Vec<AsyncPendingExtent> = []
+            // Select the first queued volume with live metadata and peers, deduplicate
+            // up to ASYNC_BATCH_MAX_EXTENTS by integer LBA (zero string allocations),
+            // and keep remaining items queued in order.
             let q = move d.async_queue
             d.async_queue = []
-            let i = q.len()
-            while i > 0u64 {
-                i = i - 1u64
-                let item = q[i].clone()
-                let dedup_key = "${item.vol_id}#${item.lba}"
-                if !seen.contains(dedup_key) {
-                    seen.insert(dedup_key, true)
-                    dedup.push(move item)
-                }
-            }
-
-            // Select the first volume with live metadata and peers, pack at most
-            // ASYNC_BATCH_MAX_EXTENTS for it, and keep all remaining items queued.
             let chosen_vol = ""
             let chosen_peers: Vec<PeerEndpoint> = []
             let chosen_size: u64 = 0u64
             let chosen_epoch: u64 = 0u64
             let chosen_comp = false
+            let seen_lba = Map.new<u64, bool>()
             let chunk: Vec<AsyncPendingExtent> = []
             let remaining: Vec<AsyncPendingExtent> = []
 
-            for item in dedup {
-                let vid = item.vol_id.clone()
+            let i = q.len()
+            while i > 0u64 {
+                i = i - 1u64
+                let item = q[i].clone()
                 if chosen_vol.is_empty() {
-                    let peers = match d.vol_peers.lookup(vid) {
+                    let peers = match d.vol_peers.lookup(item.vol_id) {
                         .Some(ps) => ps,
                         .None => [],
                     }
                     if peers.is_empty() {
                         continue
                     }
-                    match d.store.volumes.get_view(vid) {
+                    match d.store.volumes.get_view(item.vol_id) {
                         .Some(v) => {
-                            chosen_vol = vid
+                            chosen_vol = item.vol_id.clone()
                             chosen_peers = move peers
                             chosen_size = v.size_bytes
                             chosen_epoch = v.epoch
                             chosen_comp = v.compression
-                            chunk.push(item.clone())
+                            seen_lba.insert(item.lba, true)
+                            chunk.push(move item)
                         }
                         .None => continue,
                     }
-                } else if vid == chosen_vol && chunk.len() < ASYNC_BATCH_MAX_EXTENTS {
-                    chunk.push(item.clone())
+                } else if item.vol_id == chosen_vol {
+                    if seen_lba.contains(item.lba) {
+                        continue
+                    }
+                    if chunk.len() < ASYNC_BATCH_MAX_EXTENTS {
+                        seen_lba.insert(item.lba, true)
+                        chunk.push(move item)
+                    } else {
+                        remaining.push(move item)
+                    }
                 } else {
-                    remaining.push(item.clone())
+                    remaining.push(move item)
+                }
+            }
+            // Restore chronological order in remaining so oldest enqueued_ns stays at [0].
+            if remaining.len() > 1u64 {
+                let lo: u64 = 0u64
+                let hi: u64 = remaining.len() - 1u64
+                while lo < hi {
+                    let tmp = remaining[lo].clone()
+                    remaining[lo] = remaining[hi].clone()
+                    remaining[hi] = move tmp
+                    lo = lo + 1u64
+                    hi = hi - 1u64
                 }
             }
 
@@ -733,6 +744,9 @@ pub fn flush_async_queue_concurrent_keyed(
                     }
                 }
                 chunks_done = chunks_done + 1u64
+                if (chunks_done % 16u64) == 0u64 {
+                    malloc_trim()
+                }
             }
         }
     }
@@ -821,38 +835,35 @@ pub fn delta_resync_peer_concurrent(
         .None => fail last_err,
     }
 
-    let diff_items: Vec<AsyncPendingExtent> = []
-    let now = monotonic_ns()
-    for lba in local_hashes.keys_view() {
-        if local_hashes.lookup(lba) is .Some(lh) {
-            let need = match remote_hashes.lookup(lba) {
-                .Some(rh) => rh != lh,
-                .None => true,
-            }
-            if need {
-                diff_items.push(AsyncPendingExtent {
-                    vol_id: vol_id.clone(),
-                    lba: lba,
-                    epoch: vepoch,
-                    enqueued_ns: now,
-                    is_discard: false,
-                })
+    // Compute compact (lba, is_discard) diff list in an inner scope so both
+    // hash maps are freed before packing and sending multi-GiB batches.
+    let diff_items: Vec<(u64, bool)> = {
+        let out: Vec<(u64, bool)> = []
+        for lba in local_hashes.keys_view() {
+            if local_hashes.lookup(lba) is .Some(lh) {
+                let need = match remote_hashes.lookup(lba) {
+                    .Some(rh) => rh != lh,
+                    .None => true,
+                }
+                if need {
+                    out.push((lba, false))
+                }
             }
         }
+        for rlba in remote_hashes.keys_view() {
+            if !local_hashes.contains(rlba) {
+                out.push((rlba, true))
+            }
+        }
+        out
     }
-    for rlba in remote_hashes.keys_view() {
-        if !local_hashes.contains(rlba) {
-            diff_items.push(AsyncPendingExtent {
-                vol_id: vol_id.clone(),
-                lba: rlba,
-                epoch: vepoch,
-                enqueued_ns: now,
-                is_discard: true,
-            })
-        }
+    if diff_items.len() >= 1024u64 {
+        malloc_trim()
     }
 
+    let now = monotonic_ns()
     let cursor: u64 = 0u64
+    let batch_idx: u64 = 0u64
     let sent_extents: u64 = 0u64
     let sent_bytes: u64 = 0u64
     while cursor < diff_items.len() {
@@ -860,7 +871,14 @@ pub fn delta_resync_peer_concurrent(
         let is_last = end == diff_items.len()
         let slice_items: Vec<AsyncPendingExtent> = Vec.with_capacity<AsyncPendingExtent>(end - cursor)
         for j in cursor..end {
-            slice_items.push(diff_items[j].clone())
+            let entry = diff_items[j]
+            slice_items.push(AsyncPendingExtent {
+                vol_id: vol_id.clone(),
+                lba: entry.0,
+                epoch: vepoch,
+                enqueued_ns: now,
+                is_discard: entry.1,
+            })
         }
         let packed = dm.with { mut d => try pack_items_into_batch(mut d.store, slice_items.view_of()) }
         match packed {
@@ -883,6 +901,13 @@ pub fn delta_resync_peer_concurrent(
             }
         }
         cursor = end
+        batch_idx = batch_idx + 1u64
+        if (batch_idx % 16u64) == 0u64 {
+            malloc_trim()
+        }
+    }
+    if sent_extents >= 64u64 {
+        malloc_trim()
     }
 
     return_peer_unlocked(dm, move client)
