@@ -111,6 +111,10 @@ pub fn monotonic_ns() -> u64 needs { IchorSys } {
     IchorSys.ichor_monotonic_ns()
 }
 
+pub fn elapsed_ns(now: u64, since: u64) -> u64 {
+    if now > since { now - since } else { 0u64 }
+}
+
 pub fn realtime_secs() -> u64 needs { IchorSys } {
     IchorSys.ichor_realtime_secs()
 }

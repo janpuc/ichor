@@ -424,20 +424,51 @@ priv fn PoolStore.verify_extent_on_disk(mut s: PoolStore, eref: ExtentRef) -> bo
     if eref.codec == CODEC_ZERO {
         return true
     }
-    let open_res = try s.ensure_segment_open(eref.seg_id)
-    if open_res.is_err() {
-        return false
+    let total_len = EXTENT_HEADER_LEN + eref.stored_len.to_u64()
+    if total_len > s.raw_io_buf.len() {
+        s.raw_io_buf = make_zero_vec(total_len)
     }
-    let seg = match s.segments.get_view(eref.seg_id) {
-        .Some(v) => v,
+    // Never create 0-byte ghost segment files for old GC-deleted segments during WAL replay:
+    // in dir mode, open existing segment files with OPEN_RDWR (without OPEN_CREAT).
+    if !s.segments.contains(eref.seg_id) {
+        if s.pool_mode == POOL_MODE_DIR {
+            let path = seg_file_path(s.root_path, eref.seg_id)
+            let fd_res = try fd_open(path, OPEN_RDWR)
+            let fd = match fd_res {
+                .Ok(f) => f,
+                .Err(_) => return false,
+            }
+            let sz_res = try fd_size(fd)
+            let sz = match sz_res {
+                .Ok(pair) => pair.0,
+                .Err(_) => {
+                    fd_close(fd)
+                    return false
+                }
+            }
+            s.segments.insert(eref.seg_id, SegmentInfo {
+                seg_id: eref.seg_id,
+                fd: fd,
+                slot_offset: 0u64,
+                write_pos: sz,
+                capacity: s.segment_size,
+                live_bytes: 0u64,
+                total_bytes: sz,
+                closed: false,
+                dirty: false,
+            })
+        } else {
+            let open_res = try s.ensure_segment_open(eref.seg_id)
+            if open_res.is_err() {
+                return false
+            }
+        }
+    }
+    let (seg_fd, seg_slot_off) = match s.segments.get_view(eref.seg_id) {
+        .Some(v) => (v.fd, v.slot_offset),
         .None => return false,
     }
-    let total_len = EXTENT_HEADER_LEN + eref.stored_len.to_u64()
-    let raw: Vec<u8> = Vec.with_capacity<u8>(total_len)
-    for _ in 0u64..total_len {
-        raw.push(0u8)
-    }
-    let read_res = try fd_pread_all(seg.fd, seg.slot_offset + eref.offset, mut raw.view_of_mut())
+    let read_res = try fd_pread_n(seg_fd, seg_slot_off + eref.offset, mut s.raw_io_buf.view_of_mut(), total_len)
     let got = match read_res {
         .Ok(n) => n,
         .Err(_) => return false,
@@ -446,8 +477,8 @@ priv fn PoolStore.verify_extent_on_disk(mut s: PoolStore, eref: ExtentRef) -> bo
         return false
     }
     let vres = try verify_extent_frame(
-        raw.view_of()[0u64..EXTENT_HEADER_LEN],
-        raw.view_of()[EXTENT_HEADER_LEN..total_len],
+        s.raw_io_buf.view_of()[0u64..EXTENT_HEADER_LEN],
+        s.raw_io_buf.view_of()[EXTENT_HEADER_LEN..total_len],
     )
     match vres {
         .Ok(hdr) => hdr.data_xxh64 == eref.data_xxh64 && hdr.stored_len == eref.stored_len,

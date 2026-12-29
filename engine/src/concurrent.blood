@@ -195,9 +195,9 @@ priv fn log_repl_err_throttled(
     dm: view std.sync.Mutex<EngineDaemon>,
     detail: str,
 ) needs { IchorSys } {
-    let now = monotonic_ns()
     let should_log = dm.with { mut d =>
-        if now - d.last_err_log_ns >= 2000000000u64 {
+        let now = monotonic_ns()
+        if elapsed_ns(now, d.last_err_log_ns) >= 2000000000u64 {
             d.last_err_log_ns = now
             true
         } else {
@@ -241,7 +241,7 @@ priv fn wait_transient_retry(
     if err_code == "fenced" || err_code == "not_found" || err_code == "invalid" || err_code == "auth" || err_code == "corrupt" {
         return false
     }
-    let elapsed = monotonic_ns() - started_ns
+    let elapsed = elapsed_ns(monotonic_ns(), started_ns)
     if elapsed >= max_wait_ns {
         return false
     }
@@ -384,7 +384,7 @@ pub fn write_volume_concurrent_keyed(
                         d.repl_metrics.dirty_extents = d.dirty_peers.len()
                     }
                     d.repl_metrics.sync_writes = d.repl_metrics.sync_writes + 1u64
-                    d.write_hist.observe((monotonic_ns() - t0) / 1000u64)
+                    d.write_hist.observe(elapsed_ns(monotonic_ns(), t0) / 1000u64)
                     Option.None
                 } else {
                     let total_nodes = 1u64 + peers.len()
@@ -426,10 +426,10 @@ pub fn write_volume_concurrent_keyed(
                     }
                 }
                 d.repl_metrics.lag_extents = d.async_queue.len()
-                d.write_hist.observe((monotonic_ns() - t0) / 1000u64)
+                d.write_hist.observe(elapsed_ns(monotonic_ns(), t0) / 1000u64)
                 Option.None
             } else {
-                d.write_hist.observe((monotonic_ns() - t0) / 1000u64)
+                d.write_hist.observe(elapsed_ns(monotonic_ns(), t0) / 1000u64)
                 Option.None
             }
         }
@@ -477,7 +477,7 @@ pub fn write_volume_concurrent_keyed(
         }
         dm.with { mut d =>
             d.repl_metrics.sync_writes = d.repl_metrics.sync_writes + 1u64
-            d.write_hist.observe((monotonic_ns() - prep.t0_ns) / 1000u64)
+            d.write_hist.observe(elapsed_ns(monotonic_ns(), prep.t0_ns) / 1000u64)
         }
     }
 }
@@ -596,16 +596,16 @@ pub fn flush_async_queue_concurrent_keyed(
     let total_sent: u64 = 0u64
 
     while chunks_done < max_chunks {
-        let now = monotonic_ns()
         let next_batch: Option<(PreparedAsyncBatch, bool)> = dm.with { mut d =>
             if d.async_queue.is_empty() {
                 d.repl_metrics.lag_extents = 0u64
                 d.repl_metrics.lag_ms = 0u64
                 return Option.None
             }
-            if chunks_done == 0u64 && !force_flush_barrier && d.async_queue.len() < 16u64 && (now - d.last_async_flush_ns) < 50000000u64 {
+            let now = monotonic_ns()
+            if chunks_done == 0u64 && !force_flush_barrier && d.async_queue.len() < 16u64 && elapsed_ns(now, d.last_async_flush_ns) < 50000000u64 {
                 let oldest = d.async_queue[0u64].enqueued_ns
-                d.repl_metrics.lag_ms = (now - oldest) / 1000000u64
+                d.repl_metrics.lag_ms = elapsed_ns(now, oldest) / 1000000u64
                 return Option.None
             }
 
@@ -1044,7 +1044,7 @@ pub fn read_volume_concurrent_keyed(
             let t0 = monotonic_ns()
             let buf = make_zero_vec(len)
             d.store.read_range(vol_id, off, mut buf.view_of_mut())?
-            d.read_hist.observe((monotonic_ns() - t0) / 1000u64)
+            d.read_hist.observe(elapsed_ns(monotonic_ns(), t0) / 1000u64)
             buf
         }
     }
@@ -1077,7 +1077,7 @@ priv fn read_volume_to_ublk_locked(
             let t0 = monotonic_ns()
             let rslice = d.ublk_read_buf.view_of_mut()
             d.store.read_range(vol_id, off, mut rslice[0u64..len])?
-            d.read_hist.observe((monotonic_ns() - t0) / 1000u64)
+            d.read_hist.observe(elapsed_ns(monotonic_ns(), t0) / 1000u64)
             ublk_write_buf_raw(handle, tag, d.ublk_read_buf.view_of()[0u64..len])?
         }
     }
@@ -1825,7 +1825,7 @@ priv fn remote_read_concurrent(
                 match res {
                     .Ok(data) => {
                         return_peer_unlocked(dm, move c)
-                        dm.with { mut d => d.read_hist.observe((monotonic_ns() - t0) / 1000u64) }
+                        dm.with { mut d => d.read_hist.observe(elapsed_ns(monotonic_ns(), t0) / 1000u64) }
                         return data
                     }
                     .Err(e) => {
@@ -1867,7 +1867,7 @@ priv fn remote_write_concurrent(
                 match res {
                     .Ok(_) => {
                         return_peer_unlocked(dm, move c)
-                        dm.with { mut d => d.write_hist.observe((monotonic_ns() - t0) / 1000u64) }
+                        dm.with { mut d => d.write_hist.observe(elapsed_ns(monotonic_ns(), t0) / 1000u64) }
                         return
                     }
                     .Err(e) => {

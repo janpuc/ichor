@@ -138,7 +138,7 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
             while !stop_flag.load(std.sync.Ordering.Acquire) && !stop_requested() {
                 let _ = try std.tasks.sleep(std.time.millis(30))
                 let now = monotonic_ns()
-                if now - last_dirty_ns > 50000000u64 {
+                if elapsed_ns(now, last_dirty_ns) > 50000000u64 {
                     let need_flush = dm.with { mut d => d.store.dirty_count > 0u64 }
                     if need_flush {
                         let _ = dm.with { mut d => try d.store.flush_all_dirty() }
@@ -146,14 +146,14 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
                     }
                 }
                 let _ = try flush_async_queue_concurrent_keyed(dm, false, cluster_key.view_of())
-                if now - last_rebuild_ns > 3000000000u64 {
+                if elapsed_ns(now, last_rebuild_ns) > 3000000000u64 {
                     let has_dirty = dm.with { mut d => !d.dirty_peers.is_empty() }
                     if has_dirty {
                         let _ = reconcile_dirty_peers_concurrent_keyed(dm, cluster_key.view_of())
                     }
                     last_rebuild_ns = now
                 }
-                if now - last_gc_ns > gc_interval_ns {
+                if elapsed_ns(now, last_gc_ns) > gc_interval_ns {
                     let (cap_total, cap_avail) = dm.with { mut d => d.store.capacity_bytes() }
                     let min_dead: u64 = if cap_total > 0u64 {
                         let free_pct = (cap_avail * 100u64) / cap_total
@@ -172,18 +172,18 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
                     gc_interval_ns = if did_gc { 10000000000u64 } else { 60000000000u64 }
                     last_gc_ns = monotonic_ns()
                 }
-                if now - last_ckpt_ns > 60000000000u64 {
+                if elapsed_ns(now, last_ckpt_ns) > 60000000000u64 {
                     let _ = try checkpoint_dir_wal_concurrent(dm)
                     last_ckpt_ns = monotonic_ns()
                 }
-                if scrub_interval_ns > 0u64 && now - last_scrub_ns > scrub_interval_ns {
+                if scrub_interval_ns > 0u64 && elapsed_ns(now, last_scrub_ns) > scrub_interval_ns {
                     dm.with { mut d =>
                         let _ = d.store.scrub_all()
                         d.scrubs_total = d.scrubs_total + 1u64
                     }
                     last_scrub_ns = now
                 }
-                if now - last_idle_cache_ns > 30000000000u64 {
+                if elapsed_ns(now, last_idle_cache_ns) > 30000000000u64 {
                     dm.with { mut d =>
                         if d.ublk_devices.is_empty() {
                             d.store.trim_idle_caches()
@@ -191,7 +191,7 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
                     }
                     last_idle_cache_ns = now
                 }
-                if now - last_trim_ns > 5000000000u64 {
+                if elapsed_ns(now, last_trim_ns) > 5000000000u64 {
                     malloc_trim()
                     last_trim_ns = now
                 }
