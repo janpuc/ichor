@@ -350,3 +350,124 @@ test "chacha20-poly1305 encryption at rest roundtrip reopen and tamper rejection
         store_bad.close()
     }
 }
+
+test "off-lock dir WAL checkpoint splices concurrent delta writes cleanly" {
+    provide { std.sys.Host, IchorSys } {
+        let tmp = std.r#test.TempDir.with_prefix("ichor-wal-ckpt-")?
+        let root = tmp.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let store = PoolStore.open_dir(root, DEFAULT_EXTENT_SIZE, 262144u64)?
+        store.create_volume("db", 524288u64, REPL_LOCAL, true)?
+
+        // Churn LBA 0 many times so WAL grows far larger than live metadata
+        for iter in 0u64..800u64 {
+            let blk = make_pattern(65536u64, (iter % 251u64).to_u8())
+            store.write_range("db", 0u64, blk.view_of(), true)?
+        }
+        let wal_before = store.wal.write_pos
+        assert wal_before > 65536u64
+
+        // Step 1: snapshot metadata under short lock
+        let plan_opt = store.prepare_dir_wal_checkpoint(32768u64)
+        assert plan_opt is .Some(_)
+        let plan = match plan_opt {
+            .Some(p) => p,
+            .None => fail EngineError { code: "test", message: "missing checkpoint plan" },
+        }
+        let base_pos = plan.base_write_pos
+
+        // Step 2: write + sync checkpoint tmp file off-lock
+        let (tmp_path, tfd, out_pos) = write_dir_wal_checkpoint_tmp(plan)?
+
+        // Step 3: simulate concurrent live writes happening while checkpoint was writing
+        let concurrent_lba1 = make_pseudo_random(65536u64, 7777u64)
+        let concurrent_lba0 = make_pseudo_random(65536u64, 8888u64)
+        store.write_range("db", 65536u64, concurrent_lba1.view_of(), true)?
+        store.write_range("db", 0u64, concurrent_lba0.view_of(), true)?
+        assert store.wal.write_pos > base_pos
+
+        // Step 4: commit checkpoint (splices delta tail + atomic rename)
+        let swapped = store.commit_dir_wal_checkpoint(tmp_path, tfd, base_pos, out_pos)?
+        assert swapped
+        assert store.wal.write_pos < wal_before / 2u64
+        store.close()
+
+        // Step 5: reopen and verify BOTH pre-checkpoint and concurrent delta writes survived intact
+        let reopened = PoolStore.open_dir(root, DEFAULT_EXTENT_SIZE, 262144u64)?
+        assert reopened.wal_torn_recovered == 0u64
+        let out0 = make_zero_vec(65536u64)
+        let out1 = make_zero_vec(65536u64)
+        reopened.read_range("db", 0u64, mut out0.view_of_mut())?
+        reopened.read_range("db", 65536u64, mut out1.view_of_mut())?
+        assert data_xxh64(out0.view_of()) == data_xxh64(concurrent_lba0.view_of())
+        assert data_xxh64(out1.view_of()) == data_xxh64(concurrent_lba1.view_of())
+        let scrub = reopened.scrub_all()
+        assert scrub.errors_found == 0u64
+        reopened.close()
+    }
+}
+
+test "incremental micro-batched GC preserves encryption and skips concurrently overwritten extents" {
+    provide { std.sys.Host, IchorSys } {
+        let tmp = std.r#test.TempDir.with_prefix("ichor-inc-gc-")?
+        let root = tmp.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let store = PoolStore.open_dir(root, DEFAULT_EXTENT_SIZE, 262144u64)?
+        store.set_cluster_key("gc-encryption-test-key-2026")
+        store.create_volume_ext("enc", 524288u64, REPL_LOCAL, false, true)?
+
+        // Fill segment 1 with 4 incompressible encrypted extents, then overwrite 2 so it's 50% dead
+        let keep0 = make_pseudo_random(65536u64, 101u64)
+        let race1 = make_pseudo_random(65536u64, 102u64)
+        let churn2 = make_pseudo_random(65536u64, 103u64)
+        let churn3 = make_pseudo_random(65536u64, 104u64)
+        store.write_range("enc", 0u64, keep0.view_of(), false)?
+        store.write_range("enc", 65536u64, race1.view_of(), false)?
+        store.write_range("enc", 131072u64, churn2.view_of(), false)?
+        store.write_range("enc", 196608u64, churn3.view_of(), true)?
+
+        // Overwrite LBA 2 and LBA 3 into a rotated segment so seg 1 becomes eligible (>=50% dead)
+        let new2 = make_pseudo_random(65536u64, 203u64)
+        let new3 = make_pseudo_random(65536u64, 204u64)
+        store.write_range("enc", 131072u64, new2.view_of(), false)?
+        store.write_range("enc", 196608u64, new3.view_of(), true)?
+
+        let vopt = store.pick_gc_victim(40u64)?
+        assert vopt is .Some(_)
+        let vsid = match vopt {
+            .Some(id) => id,
+            .None => 0u64,
+        }
+        let (vol_items, snap_items) = store.collect_segment_relocations(vsid)
+        assert vol_items.len() == 8u64
+        assert snap_items.is_empty()
+
+        // Simulate a concurrent write overwriting LBA 4..7 (offset 65536) BEFORE GC relocates that batch
+        let fresh1 = make_pseudo_random(65536u64, 999u64)
+        store.write_range("enc", 65536u64, fresh1.view_of(), true)?
+
+        // Relocate collected batch: first 4 extents move, 4 concurrently overwritten extents are skipped
+        let moved = store.relocate_vol_extent_batch(vol_items.view_of())?
+        assert moved == 4u64
+        let (_, reclaimed) = store.finish_gc_victim(vsid, true)?
+        assert reclaimed > 0u64
+        assert store.gc_runs == 1u64
+        store.close()
+
+        // Reopen with key and verify LBA 0 (relocated encrypted) + LBA 1 (newer write) are intact
+        let reopened = PoolStore.open_dir(root, DEFAULT_EXTENT_SIZE, 262144u64)?
+        reopened.set_cluster_key("gc-encryption-test-key-2026")
+        let out = make_zero_vec(65536u64)
+        reopened.read_range("enc", 0u64, mut out.view_of_mut())?
+        assert data_xxh64(out.view_of()) == data_xxh64(keep0.view_of())
+        reopened.read_range("enc", 65536u64, mut out.view_of_mut())?
+        assert data_xxh64(out.view_of()) == data_xxh64(fresh1.view_of())
+        reopened.read_range("enc", 131072u64, mut out.view_of_mut())?
+        assert data_xxh64(out.view_of()) == data_xxh64(new2.view_of())
+        let scrub = reopened.scrub_all()
+        assert scrub.errors_found == 0u64
+        reopened.close()
+    }
+}

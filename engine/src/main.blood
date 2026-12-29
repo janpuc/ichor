@@ -67,9 +67,21 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
     let stop_flag = std.sync.Atomic.new(false)
     let ublk_req_ch = std.sync.Channel.new<str>(16u64)
     let ublk_resp_ch = std.sync.Channel.new<str>(16u64)
+    let metrics_req_ch = std.sync.Channel.new<i32>(8u64)
 
     scope {
-        // Lane 1: Dedicated /healthz (lock-free!) and /metrics HTTP listener
+        // Lane 1a: Dedicated /metrics worker so /healthz never queues behind a metrics scrape
+        let metrics_worker = fork {
+            let running = true
+            while running {
+                match (try metrics_req_ch.recv()) {
+                    .Ok(raw_fd) => serve_metrics_response_fd(dm, RawFd { raw: raw_fd }),
+                    .Err(_) => running = false,
+                }
+            }
+        }
+
+        // Lane 1b: Dedicated lock-free /healthz HTTP acceptor dispatching /metrics to worker
         let metrics_task = fork {
             let mfds: [i32; 1] = [metrics_fd.raw]
             let mready: [u8; 1] = [0u8]
@@ -79,7 +91,7 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
                 if mready[0u64] != 0u8 {
                     let mopt = tcp_accept(metrics_fd, 0) catch { _ => .None }
                     if mopt is .Some(mfd) {
-                        serve_http_metrics_concurrent(dm, mfd)
+                        dispatch_http_metrics_or_healthz(mfd, metrics_req_ch)
                     }
                 }
             }
@@ -116,6 +128,8 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
         let scrub_interval_ns = scrub_interval_secs * 1000000000u64
         let bg_task = fork {
             let last_gc_ns = monotonic_ns()
+            let gc_interval_ns: u64 = 60000000000u64
+            let last_ckpt_ns = monotonic_ns()
             let last_dirty_ns = monotonic_ns()
             let last_rebuild_ns = monotonic_ns()
             let last_trim_ns = monotonic_ns()
@@ -139,25 +153,28 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
                     }
                     last_rebuild_ns = now
                 }
-                if now - last_gc_ns > 60000000000u64 {
-                    let _ = dm.with { mut d =>
-                        let st = d.store.stats()
-                        let min_dead: u64 = if st.total_capacity_bytes > 0u64 {
-                            let free_pct = (st.available_bytes * 100u64) / st.total_capacity_bytes
-                            if free_pct < 10u64 {
-                                5u64
-                            } else if free_pct < 20u64 {
-                                20u64
-                            } else {
-                                50u64
-                            }
+                if now - last_gc_ns > gc_interval_ns {
+                    let (cap_total, cap_avail) = dm.with { mut d => d.store.capacity_bytes() }
+                    let min_dead: u64 = if cap_total > 0u64 {
+                        let free_pct = (cap_avail * 100u64) / cap_total
+                        if free_pct < 10u64 {
+                            5u64
+                        } else if free_pct < 20u64 {
+                            20u64
                         } else {
                             50u64
                         }
-                        try d.store.compact_gc(min_dead)
+                    } else {
+                        50u64
                     }
-                    let _ = dm.with { mut d => try d.store.maybe_checkpoint_dir_wal() }
-                    last_gc_ns = now
+                    let did_gc = compact_gc_incremental_concurrent(dm, min_dead) catch { _ => false }
+                    // Pace smoothly: 1 segment every 10s while backlog exists, 60s when clean
+                    gc_interval_ns = if did_gc { 10000000000u64 } else { 60000000000u64 }
+                    last_gc_ns = monotonic_ns()
+                }
+                if now - last_ckpt_ns > 60000000000u64 {
+                    let _ = try checkpoint_dir_wal_concurrent(dm)
+                    last_ckpt_ns = monotonic_ns()
                 }
                 if scrub_interval_ns > 0u64 && now - last_scrub_ns > scrub_interval_ns {
                     dm.with { mut d =>
@@ -245,7 +262,9 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
         dm.with { mut d => d.shutting_down = true }
         std.sync.Channel.close(ublk_req_ch)
         std.sync.Channel.close(ublk_resp_ch)
+        std.sync.Channel.close(metrics_req_ch)
         let _ = std.tasks.Task.join_ok(move metrics_task)
+        let _ = std.tasks.Task.join_ok(move metrics_worker)
         let _ = std.tasks.Task.join_ok(move ipc_task)
         let _ = std.tasks.Task.join_ok(move bg_task)
         let _ = std.tasks.Task.join_ok(move repl_task)
@@ -253,6 +272,7 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
 
     std.sync.Channel.release(move ublk_req_ch)
     std.sync.Channel.release(move ublk_resp_ch)
+    std.sync.Channel.release(move metrics_req_ch)
 
     print_out("ichor-engine shutting down gracefully (quiescing ublk devices for recovery)\n")
     let _ = try flush_async_queue_concurrent_keyed(dm, true, cluster_key.view_of())

@@ -300,11 +300,11 @@ pub fn WalLog.sync(mut w: WalLog) needs { IchorSys } fails { EngineError } {
 
 /// Resets the WAL after a durable checkpoint snapshot of all metadata.
 pub fn WalLog.reset_with_checkpoint(mut w: WalLog, checkpoint_records: Vec<WalEntry>) needs { IchorSys } fails { EngineError } {
-    let buf = std.bytes.Bytes.new()
+    let est_cap = checkpoint_records.len() * 128u64 + WAL_HEADER_LEN
+    let buf = std.bytes.Bytes.with_capacity(est_cap)
     let lsn = w.next_lsn
     for e in checkpoint_records {
-        let rec = encode_wal_record(e.op, e.flags, lsn, e.epoch, e.payload.view_of())
-        buf.push_bytes(rec.view_of())
+        encode_wal_record_into(mut buf, e.op, e.flags, lsn, e.epoch, e.payload.view_of())
         lsn = lsn + 1u64
     }
     if w.is_block {

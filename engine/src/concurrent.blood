@@ -1571,6 +1571,91 @@ pub fn run_repl_server_pool(
     run_repl_server_pool_keyed(dm, repl_fd, key.view_of())
 }
 
+/// Incremental, micro-batched background GC: compacts at most 1 victim segment
+/// per call, relocating extents in 32-extent batches and releasing `dm` with a
+/// 4 ms yield between batches so live ublk I/O never stalls.
+pub fn compact_gc_incremental_concurrent(
+    dm: view std.sync.Mutex<EngineDaemon>,
+    min_dead_pct: u64,
+) -> bool needs { IchorSys, std.tasks.Tasks } fails { EngineError } {
+    let pick_res: Result<Option<u64>, EngineError> = dm.with { mut d =>
+        try d.store.pick_gc_victim(min_dead_pct)
+    }
+    let vsid_opt = match pick_res { .Ok(v) => v, .Err(e) => fail e }
+    let vsid = match vsid_opt {
+        .Some(id) => id,
+        .None => return false,
+    }
+
+    let (vol_items, snap_items) = dm.with { mut d =>
+        d.store.collect_segment_relocations(vsid)
+    }
+
+    let i: u64 = 0u64
+    while i < vol_items.len() {
+        if is_stopping_locked(dm) || stop_requested() {
+            return false
+        }
+        let end = if i + GC_BATCH_EXTENTS < vol_items.len() { i + GC_BATCH_EXTENTS } else { vol_items.len() }
+        let bres: Result<u64, EngineError> = dm.with { mut d =>
+            try d.store.relocate_vol_extent_batch(vol_items.view_of()[i..end])
+        }
+        let _ = match move bres { .Ok(n) => n, .Err(e) => fail e }
+        i = end
+        if i < vol_items.len() {
+            let _ = try std.tasks.sleep(std.time.millis(4))
+        }
+    }
+
+    let j: u64 = 0u64
+    while j < snap_items.len() {
+        if is_stopping_locked(dm) || stop_requested() {
+            return false
+        }
+        let end = if j + GC_BATCH_EXTENTS < snap_items.len() { j + GC_BATCH_EXTENTS } else { snap_items.len() }
+        let bres: Result<u64, EngineError> = dm.with { mut d =>
+            try d.store.relocate_snap_extent_batch(snap_items.view_of()[j..end])
+        }
+        let _ = match move bres { .Ok(n) => n, .Err(e) => fail e }
+        j = end
+        if j < snap_items.len() {
+            let _ = try std.tasks.sleep(std.time.millis(4))
+        }
+    }
+
+    let fin_res: Result<(u64, u64), EngineError> = dm.with { mut d =>
+        try d.store.finish_gc_victim(vsid, true)
+    }
+    let _ = match move fin_res { .Ok(pair) => pair, .Err(e) => fail e }
+    true
+}
+
+/// Off-lock dir-pool WAL checkpoint: snapshots live metadata under a brief lock,
+/// streams and `fdatasync`s the new WAL file completely outside `dm`, then
+/// briefly re-locks to splice any concurrent delta tail and atomically swap.
+pub fn checkpoint_dir_wal_concurrent(
+    dm: view std.sync.Mutex<EngineDaemon>,
+) -> bool needs { IchorSys } fails { EngineError } {
+    let plan_opt = dm.with { mut d =>
+        d.store.prepare_dir_wal_checkpoint(DIR_WAL_CHECKPOINT_BYTES)
+    }
+    let plan = match plan_opt {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let root = plan.root_path.clone()
+    let base_pos = plan.base_write_pos
+    let (tmp_path, tfd, out_pos) = write_dir_wal_checkpoint_tmp(plan)?
+    let swap_res: Result<bool, EngineError> = dm.with { mut d =>
+        try d.store.commit_dir_wal_checkpoint(tmp_path, tfd, base_pos, out_pos)
+    }
+    let swapped = match move swap_res { .Ok(v) => v, .Err(e) => fail e }
+    if swapped {
+        let _ = try sync_dir(root)
+    }
+    swapped
+}
+
 /// Lock-free /healthz and short-lock /metrics HTTP handler.
 pub fn serve_http_metrics_concurrent(
     dm: view std.sync.Mutex<EngineDaemon>,
@@ -1586,6 +1671,48 @@ pub fn serve_http_metrics_concurrent(
         let body = dm.with { mut d => d.render_prometheus_metrics() }
         "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
     }
+    let _ = try stream_write_all(client_fd, resp)
+    fd_close(client_fd)
+}
+
+/// Responds to `/healthz` inline completely lock-free, and dispatches `/metrics`
+/// connections to a dedicated worker channel so health probes can never queue
+/// behind a `/metrics` scrape waiting on `dm`.
+pub fn dispatch_http_metrics_or_healthz(
+    client_fd: RawFd,
+    metrics_ch: view std.sync.Channel<i32>,
+) needs { IchorSys } {
+    let pfds: [i32; 1] = [client_fd.raw]
+    let pready: [u8; 1] = [0u8]
+    let pr = poll_fds(pfds, 200, mut pready)
+    if pr <= 0 || pready[0u64] == 0u8 {
+        fd_close(client_fd)
+        return
+    }
+    let req_buf: [u8; 1024] = [0; 1024]
+    let n = stream_read(client_fd, mut req_buf) catch { _ => 0u64 }
+    let req_str = std.text.from_utf8_slice(req_buf[0u64..n]) catch { _ => "" }
+    if req_str.starts_with("GET /healthz") {
+        let body = "ok\n"
+        let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+        let _ = try stream_write_all(client_fd, resp)
+        fd_close(client_fd)
+    } else {
+        if metrics_ch.try_send(client_fd.raw) is .Err(_) {
+            let busy = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy"
+            let _ = try stream_write_all(client_fd, busy)
+            fd_close(client_fd)
+        }
+    }
+}
+
+/// Renders and writes Prometheus metrics for one already-read `/metrics` socket.
+pub fn serve_metrics_response_fd(
+    dm: view std.sync.Mutex<EngineDaemon>,
+    client_fd: RawFd,
+) needs { IchorSys } {
+    let body = dm.with { mut d => d.render_prometheus_metrics() }
+    let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
     let _ = try stream_write_all(client_fd, resp)
     fd_close(client_fd)
 }
