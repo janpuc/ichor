@@ -615,18 +615,38 @@ func (d *Driver) promoteVolumePrimary(
 	dcancel()
 
 	// Clear reverse peers on alive standby replicas first to avoid ping-pong
+	allReplicasCleared := true
 	for _, rn := range newReplicas {
-		if rp, ok := peers[rn]; ok && rp.Client != nil && (alive == nil || alive[rn]) {
-			rctx, rcancel := context.WithTimeout(ctx, 3*time.Second)
-			_ = rp.PoolClient(poolName).SetPeers(rctx, volID, nil)
-			rcancel()
+		rp, ok := peers[rn]
+		if !ok || rp.Client == nil || (alive != nil && !alive[rn]) {
+			allReplicasCleared = false
+			continue
 		}
+		rctx, rcancel := context.WithTimeout(ctx, 3*time.Second)
+		if rerr := rp.PoolClient(poolName).SetPeers(rctx, volID, nil); rerr != nil {
+			allReplicasCleared = false
+		}
+		rcancel()
 	}
 
 	newPeerAddrs := peerReplAddrs(peers, poolName, newReplicas)
 	sctx, scancel := context.WithTimeout(ctx, 5*time.Second)
 	setPeersErr := pcli.SetPeers(sctx, volID, newPeerAddrs)
 	scancel()
+
+	// Retarget any third-node remote-attached ublk device to follow the new primary seamlessly
+	if newHost, newPort := newPrimPeer.PoolReplEndpoint(poolName); newHost != "" && newPort > 0 {
+		for nodeName, np := range peers {
+			if nodeName == newPrimary || np.Client == nil || (alive != nil && !alive[nodeName]) {
+				continue
+			}
+			rtCtx, rtCancel := context.WithTimeout(ctx, 3*time.Second)
+			if retargeted, rerr := np.PoolClient(poolName).RetargetRemote(rtCtx, volID, newHost, newPort); rerr == nil && retargeted {
+				log.Printf("ichor-witness: retargeted remote-attached %s on %s -> %s (%s:%d)", volID, nodeName, newPrimary, newHost, newPort)
+			}
+			rtCancel()
+		}
+	}
 
 	d.mu.Lock()
 	var recCopy volumeRecord
@@ -636,7 +656,7 @@ func (d *Driver) promoteVolumePrimary(
 		cur.Epoch = newEpoch
 		cur.Degraded = degraded
 		recCopy = *cur
-		if setPeersErr == nil && len(newPeerAddrs) > 0 {
+		if setPeersErr == nil && allReplicasCleared && len(newPeerAddrs) > 0 {
 			d.peersSynced[volID] = fmt.Sprintf("%s|%s", newPrimary, strings.Join(newPeerAddrs, ","))
 		} else {
 			delete(d.peersSynced, volID)
@@ -900,7 +920,7 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 			continue
 		}
 
-		// Case 1: Primary confirmed down (>= 3 strikes / ~45s) while a replica is alive
+		// Case 1: Primary confirmed down (>= 4 strikes / ~60s) while a replica is alive
 		if primConfirmedDown && len(healthyReps) > 0 && v.QuorumPolicy == "auto-failover" {
 			d.refreshVolumeFromCRD(ctx, v.ID)
 			_ = d.promoteVolumePrimary(
@@ -916,6 +936,47 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 				fmt.Sprintf("auto-failover promoted %s at epoch %d", healthyReps[0], v.Epoch+1),
 			)
 			continue
+		}
+
+		// Case 1b: Primary is alive, but standby replica(s) are confirmed down below sync
+		// quorum (e.g. planned node reboot on a 2-replica sync volume). Enable degraded
+		// single-node writes so ext4 stays RW, then Case 2 delta-resyncs when standby returns.
+		if primAlive && !v.Degraded && len(deadReps) > 0 && v.QuorumPolicy == "auto-failover" {
+			totalNodes := 1 + len(v.ReplicaNodes)
+			quorumNeeded := (totalNodes / 2) + 1
+			surviving := 1 + len(healthyReps)
+			allDeadConfirmed := true
+			for _, dn := range deadReps {
+				if !confirmedDown[dn] {
+					allDeadConfirmed = false
+					break
+				}
+			}
+			if surviving < quorumNeeded && allDeadConfirmed {
+				primPeer := peersCopy[v.PrimaryNode]
+				dctx, dcancel := context.WithTimeout(ctx, 5*time.Second)
+				err := primPeer.PoolClient(v.Pool).SetDegraded(dctx, v.ID, true)
+				dcancel()
+				if err == nil {
+					d.mu.Lock()
+					var recCopy volumeRecord
+					if cur, ok := d.volumes[v.ID]; ok {
+						cur.Degraded = true
+						recCopy = *cur
+					}
+					d.mu.Unlock()
+					healthy := append([]string{v.PrimaryNode}, healthyReps...)
+					msg := fmt.Sprintf("standby replica(s) %s down, degraded writes enabled on %s", strings.Join(deadReps, ","), v.PrimaryNode)
+					log.Printf("ichor-witness: %s for %s", msg, v.ID)
+					_ = d.crds.UpsertVolume(ctx, v.ID, recCopy.toCRDSpec(), v1alpha1.IchorVolumeStatus{
+						Phase:           "Degraded",
+						HealthyReplicas: healthy,
+						Degraded:        true,
+						Message:         msg,
+					})
+				}
+				continue
+			}
 		}
 
 		// Case 2: Primary is alive, previously degraded, and all replicas are back online -> delta resync!

@@ -977,7 +977,20 @@ func (d *Driver) ControllerExpandVolume(ctx context.Context, req *csipb.Controll
 
 	d.mu.Lock()
 	rec.SizeBytes = reqBytes
+	recCopy := *rec
 	d.mu.Unlock()
+
+	if d.crds != nil {
+		phase := "Ready"
+		if recCopy.Degraded {
+			phase = "Degraded"
+		}
+		_ = d.crds.UpsertVolume(ctx, volID, recCopy.toCRDSpec(), v1alpha1.IchorVolumeStatus{
+			Phase:           phase,
+			HealthyReplicas: recCopy.allNodes(),
+			Degraded:        recCopy.Degraded,
+		})
+	}
 
 	isBlock := req.GetVolumeCapability() != nil && req.GetVolumeCapability().GetBlock() != nil
 	return &csipb.ControllerExpandVolumeResponse{

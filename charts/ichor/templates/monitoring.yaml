@@ -129,4 +129,28 @@ spec:
           annotations:
             summary: "Ichor replication errors on {{ "{{" }} $labels.node {{ "}}" }}"
             description: "Peer replication RPC failures observed on {{ "{{" }} $labels.node {{ "}}" }}."
+        - alert: IchorReplicaDrift
+          expr: (max by (volume) (ichor_volume_logical_bytes) - min by (volume) (ichor_volume_logical_bytes)) > 0
+          for: 10m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Ichor replica logical size drift detected on {{ "{{" }} $labels.volume {{ "}}" }}"
+            description: "Primary and standby logical bytes diverged by {{ "{{" }} $value | humanize1024 {{ "}}" }}B on {{ "{{" }} $labels.volume {{ "}}" }}. Run delta resync and inspect engine logs."
+        - alert: IchorDirtyPeersStuck
+          expr: ichor_replication_dirty_peers > 0
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Ichor dirty peers not resyncing on {{ "{{" }} $labels.node {{ "}}" }}"
+            description: "{{ "{{" }} $value {{ "}}" }} replica peer(s) remain dirty on {{ "{{" }} $labels.node {{ "}}" }} for more than 15 minutes."
+        - alert: IchorEngineMemoryHigh
+          expr: (container_memory_rss{namespace="{{ .Release.Namespace }}",container=~"ichor-engine.*"} / clamp_min(kube_pod_container_resource_limits{namespace="{{ .Release.Namespace }}",container=~"ichor-engine.*",resource="memory"}, 1)) > 0.85
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Ichor engine memory above 85% limit on {{ "{{" }} $labels.pod {{ "}}" }}"
+            description: "Engine RSS is at {{ "{{" }} $value | humanizePercentage {{ "}}" }} of its container memory limit on {{ "{{" }} $labels.pod {{ "}}" }}."
 {{- end }}

@@ -140,7 +140,22 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
                     last_rebuild_ns = now
                 }
                 if now - last_gc_ns > 60000000000u64 {
-                    let _ = dm.with { mut d => try d.store.compact_gc(50u64) }
+                    let _ = dm.with { mut d =>
+                        let st = d.store.stats()
+                        let min_dead: u64 = if st.total_capacity_bytes > 0u64 {
+                            let free_pct = (st.available_bytes * 100u64) / st.total_capacity_bytes
+                            if free_pct < 10u64 {
+                                5u64
+                            } else if free_pct < 20u64 {
+                                20u64
+                            } else {
+                                50u64
+                            }
+                        } else {
+                            50u64
+                        }
+                        try d.store.compact_gc(min_dead)
+                    }
                     let _ = dm.with { mut d => try d.store.maybe_checkpoint_dir_wal() }
                     last_gc_ns = now
                 }
@@ -334,7 +349,7 @@ pub fn main() {
             return
         }
         if args[0u64] == "--version" || args[0u64] == "version" {
-            print_out("ichor-engine 0.3.2\n")
+            print_out("ichor-engine 0.4.0\n")
             return
         }
         if args[0u64] == "daemon" {

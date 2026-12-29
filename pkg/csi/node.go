@@ -321,7 +321,7 @@ func (d *Driver) NodeUnpublishVolume(_ context.Context, req *csipb.NodeUnpublish
 	return &csipb.NodeUnpublishVolumeResponse{}, nil
 }
 
-func (d *Driver) NodeExpandVolume(_ context.Context, req *csipb.NodeExpandVolumeRequest) (resp *csipb.NodeExpandVolumeResponse, retErr error) {
+func (d *Driver) NodeExpandVolume(ctx context.Context, req *csipb.NodeExpandVolumeRequest) (resp *csipb.NodeExpandVolumeResponse, retErr error) {
 	defer func() { d.metrics.Observe("NodeExpandVolume", retErr) }()
 
 	volID := strings.TrimSpace(req.GetVolumeId())
@@ -347,6 +347,18 @@ func (d *Driver) NodeExpandVolume(_ context.Context, req *csipb.NodeExpandVolume
 	d.mu.RUnlock()
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "volume %q not staged on node", volID)
+	}
+	if reqBytes > 0 && !st.IsRWX {
+		const align = 65536
+		aligned := reqBytes
+		if rem := aligned % align; rem != 0 {
+			aligned += align - rem
+		}
+		if eng := d.localPoolClient(st.Pool); eng != nil {
+			if err := eng.ResizeVolume(ctx, volID, uint64(aligned)); err != nil {
+				return nil, status.Errorf(codes.Internal, "resize local ublk device %s: %v", volID, err)
+			}
+		}
 	}
 	if !st.IsBlock {
 		switch st.FSType {

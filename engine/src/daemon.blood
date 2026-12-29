@@ -208,6 +208,10 @@ pub fn EngineDaemon.recover_saved_ublk_devices(mut d: EngineDaemon) needs { Icho
             }
         }
     }
+    // Rewrite ublk-state.tsv after recovery so stale pre-reboot bindings are purged
+    if !bindings.is_empty() {
+        d.persist_ublk_state()
+    }
 }
 
 priv fn EngineDaemon.persist_ublk_state(d: EngineDaemon) needs { IchorSys } {
@@ -282,6 +286,34 @@ priv fn EngineDaemon.mark_peer_dirty(mut d: EngineDaemon, vol_id: str, host: str
     let k = dirty_peer_key(vol_id, host, port)
     d.dirty_peers.insert(k, true)
     d.repl_metrics.dirty_extents = d.dirty_peers.len()
+}
+
+/// Removes cached `ensured_vols` and `dirty_peers` entries for a volume so
+/// deleted volumes and superseded epochs never accumulate unbounded map keys.
+priv fn EngineDaemon.prune_volume_caches(mut d: EngineDaemon, vol_id: str, drop_dirty: bool) {
+    let needle = "/${vol_id}@"
+    let drop_ensured: Vec<str> = []
+    for k in d.ensured_vols.keys_view() {
+        if k.contains(needle) {
+            drop_ensured.push(k.clone())
+        }
+    }
+    for k in drop_ensured {
+        let _ = d.ensured_vols.remove(k)
+    }
+    if drop_dirty {
+        let prefix = "${vol_id}\t"
+        let drop_d: Vec<str> = []
+        for k in d.dirty_peers.keys_view() {
+            if k.starts_with(prefix) {
+                drop_d.push(k.clone())
+            }
+        }
+        for k in drop_d {
+            let _ = d.dirty_peers.remove(k)
+        }
+        d.repl_metrics.dirty_extents = d.dirty_peers.len()
+    }
 }
 
 priv fn EngineDaemon.take_or_connect_peer(mut d: EngineDaemon, host: str, port: u16) -> ReplClient needs { IchorSys } fails { EngineError } {
@@ -1051,7 +1083,11 @@ pub fn EngineDaemon.handle_ipc_request(mut d: EngineDaemon, line: str) -> str ne
             ublk_close_raw(dev.handle, true)
             d.persist_ublk_state()
         }
-        let _ = d.vol_peers.remove(vol_id)
+        if d.vol_peers.remove(vol_id).is_some() {
+            d.persist_peers_state()
+        }
+        let _ = d.degraded_vols.remove(vol_id)
+        d.prune_volume_caches(vol_id, true)
         let res = try d.store.delete_volume(vol_id)
         return match res {
             .Ok(_) => ok_json("{\"deleted\":true}"),
@@ -1062,10 +1098,28 @@ pub fn EngineDaemon.handle_ipc_request(mut d: EngineDaemon, line: str) -> str ne
     if op == "resize_volume" {
         let vol_id = json_str_field(cur, "volume_id", "")
         let new_sz = json_u64_field(cur, "size_bytes", 0u64)
+        let has_local = d.store.volumes.contains(vol_id)
+        let has_ublk = d.ublk_devices.contains(vol_id)
+        if !has_local && !has_ublk {
+            return err_json("not_found", "volume ${vol_id} not found")
+        }
         let res = try {
-            d.store.resize_volume(vol_id, new_sz)?
-            if d.ublk_devices.get_view(vol_id) is .Some(dev) {
-                ublk_resize_raw(dev.handle, new_sz)?
+            if has_local {
+                d.store.resize_volume(vol_id, new_sz)?
+            }
+            if d.ublk_devices.remove(vol_id) is .Some(dev) {
+                let r_res = try ublk_resize_raw(dev.handle, new_sz)
+                match r_res {
+                    .Ok(_) => {
+                        let updated = UblkDevice { size_bytes: new_sz, ..dev }
+                        d.ublk_devices.insert(vol_id.clone(), move updated)
+                        d.persist_ublk_state()
+                    }
+                    .Err(e) => {
+                        d.ublk_devices.insert(vol_id.clone(), move dev)
+                        fail e
+                    }
+                }
             }
         }
         return match res {
@@ -1074,12 +1128,40 @@ pub fn EngineDaemon.handle_ipc_request(mut d: EngineDaemon, line: str) -> str ne
         }
     }
 
+    if op == "retarget_remote" {
+        let vol_id = json_str_field(cur, "volume_id", "")
+        let remote_host = json_str_field(cur, "remote_host", "")
+        let remote_port = json_u64_field(cur, "remote_port", 7420u64).to_u16()
+        if remote_host.is_empty() || remote_port == 0u16 {
+            return err_json("invalid", "remote_host and remote_port are required")
+        }
+        let retargeted = false
+        if d.ublk_devices.remove(vol_id) is .Some(dev) {
+            if !dev.remote_host.is_empty() {
+                let updated = UblkDevice {
+                    remote_host: remote_host.clone(),
+                    remote_port: remote_port,
+                    ..dev
+                }
+                d.ublk_devices.insert(vol_id.clone(), move updated)
+                d.persist_ublk_state()
+                retargeted = true
+            } else {
+                d.ublk_devices.insert(vol_id.clone(), move dev)
+            }
+        }
+        return ok_json("{\"volume_id\":\"${json_escape(vol_id)}\",\"retargeted\":${retargeted}}")
+    }
+
     if op == "set_epoch" {
         let vol_id = json_str_field(cur, "volume_id", "")
         let epoch = json_u64_field(cur, "epoch", 1u64)
         let res = try d.store.set_volume_epoch(vol_id, epoch)
         return match res {
-            .Ok(_) => ok_json("{\"volume_id\":\"${json_escape(vol_id)}\",\"epoch\":${epoch}}"),
+            .Ok(_) => {
+                d.prune_volume_caches(vol_id, false)
+                ok_json("{\"volume_id\":\"${json_escape(vol_id)}\",\"epoch\":${epoch}}")
+            }
             .Err(err) => err_json(err.code, err.message),
         }
     }

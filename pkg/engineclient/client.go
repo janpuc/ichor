@@ -409,6 +409,19 @@ func (c *Client) DetachVolume(ctx context.Context, volID string) error {
 	}, nil)
 }
 
+func (c *Client) RetargetRemote(ctx context.Context, volID, remoteHost string, remotePort uint16) (bool, error) {
+	var res struct {
+		Retargeted bool `json:"retargeted"`
+	}
+	err := c.Call(ctx, map[string]any{
+		"op":          "retarget_remote",
+		"volume_id":   volID,
+		"remote_host": remoteHost,
+		"remote_port": remotePort,
+	}, &res)
+	return res.Retargeted, err
+}
+
 func (c *Client) GC(ctx context.Context, minDeadPct uint64) (GcResult, error) {
 	var res GcResult
 	err := c.Call(ctx, map[string]any{

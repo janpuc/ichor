@@ -1537,6 +1537,8 @@ pub fn serve_ipc_routed(
                 let need_ublk_thread = trimmed.contains("\"attach_volume\"")
                     || trimmed.contains("\"detach_volume\"")
                     || trimmed.contains("\"delete_volume\"")
+                    || trimmed.contains("\"resize_volume\"")
+                    || trimmed.contains("\"retarget_remote\"")
                 let resp = if need_ublk_thread {
                     let sres = ublk_req_ch.send(trimmed.clone())
                     if sres.is_ok() {

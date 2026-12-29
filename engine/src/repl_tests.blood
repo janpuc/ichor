@@ -894,3 +894,38 @@ test "replica flush NO_FWD never loops under bidirectional stale peers" {
         match res { .Ok(_) => {}, .Err(e) => fail e }
     }
 }
+
+test "retarget_remote, delete_volume cache cleanup, and stale ublk-state purge" {
+    provide { std.sys.Host, IchorSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("ichor-v040-")?
+        let root = tmp.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let d = EngineDaemon.open("node-x", root, "dir", DEFAULT_EXTENT_SIZE, 4194304u64)?
+        let r1 = d.handle_ipc_request("{\"op\":\"create_volume\",\"volume_id\":\"vol-a\",\"size_bytes\":1048576,\"repl_mode\":\"sync\",\"compression\":true}")
+        assert r1.contains("\"ok\":true")
+        d.set_peers("vol-a", move [PeerEndpoint { host: "127.0.0.1", port: 7420u16 }])
+        d.ensured_vols.insert("127.0.0.1:7420/vol-a@1", true)
+        d.dirty_peers.insert("vol-a\t127.0.0.1:7420", true)
+        d.degraded_vols.insert("vol-a", true)
+
+        // set_epoch must prune stale ensured_vols entries for vol-a
+        let r_ep = d.handle_ipc_request("{\"op\":\"set_epoch\",\"volume_id\":\"vol-a\",\"epoch\":2}")
+        assert r_ep.contains("\"ok\":true")
+        assert !d.ensured_vols.contains("127.0.0.1:7420/vol-a@1")
+
+        // retarget_remote on non-mounted volume returns retargeted=false cleanly
+        let r_rt = d.handle_ipc_request("{\"op\":\"retarget_remote\",\"volume_id\":\"vol-a\",\"remote_host\":\"10.0.0.2\",\"remote_port\":7420}")
+        assert r_rt.contains("\"retargeted\":false")
+
+        // delete_volume must clear peers, degraded_vols, dirty_peers, and ensured_vols
+        d.ensured_vols.insert("127.0.0.1:7420/vol-a@2", true)
+        let r_del = d.handle_ipc_request("{\"op\":\"delete_volume\",\"volume_id\":\"vol-a\"}")
+        assert r_del.contains("\"deleted\":true")
+        assert !d.vol_peers.contains("vol-a")
+        assert !d.degraded_vols.contains("vol-a")
+        assert !d.dirty_peers.contains("vol-a\t127.0.0.1:7420")
+        assert !d.ensured_vols.contains("127.0.0.1:7420/vol-a@2")
+        d.store.close()
+    }
+}

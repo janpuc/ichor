@@ -16,14 +16,17 @@ import (
 )
 
 type mockNodeAgent struct {
-	mu          sync.Mutex
-	vols        []engineclient.VolumeInfo
-	peersSet    []string
-	peersSetCnt int
-	epochSet    uint64
-	drainCnt    int
-	resyncPeers []string
-	failResync  bool
+	mu           sync.Mutex
+	vols         []engineclient.VolumeInfo
+	peersSet     []string
+	peersSetCnt  int
+	epochSet     uint64
+	degradedSet  *bool
+	retargetHost string
+	retargetPort uint16
+	drainCnt     int
+	resyncPeers  []string
+	failResync   bool
 }
 
 func (m *mockNodeAgent) handler() http.Handler {
@@ -45,7 +48,19 @@ func (m *mockNodeAgent) handler() http.Handler {
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "data": map[string]any{"epoch": m.epochSet}})
 		case "set_degraded":
+			if deg, ok := req["degraded"].(bool); ok {
+				b := deg
+				m.degradedSet = &b
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "data": map[string]any{"degraded": req["degraded"]}})
+		case "retarget_remote":
+			if h, ok := req["remote_host"].(string); ok {
+				m.retargetHost = h
+			}
+			if p, ok := req["remote_port"].(float64); ok {
+				m.retargetPort = uint16(p)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "data": map[string]any{"retargeted": true}})
 		case "set_peers":
 			pstr, _ := req["peers"].(string)
 			m.peersSetCnt++
@@ -363,5 +378,113 @@ func TestWitnessClearsStandbyPeersAfterOfflineRecovery(t *testing.T) {
 	}
 	if _, cached := drv.peersSynced["vol-atuin"]; !cached {
 		t.Fatalf("expected peersSynced cached once all replicas cleared")
+	}
+}
+
+func TestWitnessDegradesPrimaryWhenStandbyConfirmedDownAndRetargetsRemote(t *testing.T) {
+	// 1. Primary k8s-0 is alive, standby k8s-1 goes down for 4 strikes -> Case 1b degrades k8s-0.
+	//    When k8s-1 returns -> Case 2 delta-resyncs and restores degraded=false.
+	agent0 := &mockNodeAgent{
+		vols: []engineclient.VolumeInfo{
+			{ID: "vol-sync", SizeBytes: 1 << 30, Epoch: 2, ReplMode: "sync", DevicePath: "/dev/ublkb1"},
+		},
+	}
+	agent1 := &mockNodeAgent{
+		vols: []engineclient.VolumeInfo{
+			{ID: "vol-sync", SizeBytes: 1 << 30, Epoch: 2, ReplMode: "sync"},
+		},
+	}
+	agent2 := &mockNodeAgent{vols: []engineclient.VolumeInfo{}}
+
+	var downMu sync.Mutex
+	k8s1Down := true
+	k8s0Down := false
+
+	srv0 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		downMu.Lock()
+		d := k8s0Down
+		downMu.Unlock()
+		if d {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
+		agent0.handler().ServeHTTP(w, r)
+	}))
+	defer srv0.Close()
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		downMu.Lock()
+		d := k8s1Down
+		downMu.Unlock()
+		if d {
+			http.Error(w, "rebooting", http.StatusServiceUnavailable)
+			return
+		}
+		agent1.handler().ServeHTTP(w, r)
+	}))
+	defer srv1.Close()
+	srv2 := httptest.NewServer(agent2.handler())
+	defer srv2.Close()
+
+	drv := NewDriver(Config{
+		Mode: "controller",
+		StaticPeers: []NodePeer{
+			{NodeName: "k8s-0", AgentAddress: srv0.URL, ReplHost: "192.168.69.20", ReplPort: 7420, Client: engineclient.NewHTTP(srv0.URL)},
+			{NodeName: "k8s-1", AgentAddress: srv1.URL, ReplHost: "192.168.69.21", ReplPort: 7420, Client: engineclient.NewHTTP(srv1.URL)},
+			{NodeName: "k8s-2", AgentAddress: srv2.URL, ReplHost: "192.168.69.22", ReplPort: 7420, Client: engineclient.NewHTTP(srv2.URL)},
+		},
+	})
+	drv.volumes["vol-sync"] = &volumeRecord{
+		ID:           "vol-sync",
+		Name:         "vol-sync",
+		Pool:         DefaultPoolName,
+		SizeBytes:    1 << 30,
+		ReplMode:     "sync",
+		Replicas:     2,
+		Compression:  true,
+		AccessMode:   "RWO",
+		QuorumPolicy: "auto-failover",
+		PrimaryNode:  "k8s-0",
+		ReplicaNodes: []string{"k8s-1"},
+		Epoch:        2,
+		PublishedTo:  map[string]bool{"k8s-2": true},
+	}
+
+	// 3 ticks: not confirmed down yet (< 4 strikes)
+	for i := 0; i < 3; i++ {
+		drv.reconcileWitnessOnce(context.Background())
+	}
+	if drv.volumes["vol-sync"].Degraded {
+		t.Fatalf("expected volume not degraded before 4 strikes")
+	}
+
+	// 4th tick: standby k8s-1 confirmed down -> Case 1b must enable degraded writes on k8s-0
+	drv.reconcileWitnessOnce(context.Background())
+	if !drv.volumes["vol-sync"].Degraded || agent0.degradedSet == nil || !*agent0.degradedSet {
+		t.Fatalf("expected Case 1b to enable degraded mode on k8s-0")
+	}
+
+	// Standby k8s-1 returns -> Case 2 must delta-resync and clear degraded mode
+	downMu.Lock()
+	k8s1Down = false
+	downMu.Unlock()
+	drv.reconcileWitnessOnce(context.Background())
+	if drv.volumes["vol-sync"].Degraded || agent0.degradedSet == nil || *agent0.degradedSet || len(agent0.resyncPeers) == 0 {
+		t.Fatalf("expected Case 2 to resync k8s-1 and clear degraded mode, degraded=%v resync=%v",
+			drv.volumes["vol-sync"].Degraded, agent0.resyncPeers)
+	}
+
+	// 2. Now primary k8s-0 goes down for 4 strikes -> Case 1 promotes k8s-1 AND retargets remote node k8s-2!
+	downMu.Lock()
+	k8s0Down = true
+	downMu.Unlock()
+	for i := 0; i < 4; i++ {
+		drv.reconcileWitnessOnce(context.Background())
+	}
+	if drv.volumes["vol-sync"].PrimaryNode != "k8s-1" {
+		t.Fatalf("expected failover to k8s-1, got %s", drv.volumes["vol-sync"].PrimaryNode)
+	}
+	if agent2.retargetHost != "192.168.69.21" || agent2.retargetPort != 7420 {
+		t.Fatalf("expected remote node k8s-2 retargeted to 192.168.69.21:7420, got %s:%d",
+			agent2.retargetHost, agent2.retargetPort)
 	}
 }
