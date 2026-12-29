@@ -317,7 +317,7 @@ pub fn PoolStore.open_block(device_path: str, extent_size: u32, segment_size: u6
     }
     let (dev_size, _) = fd_size(bfd)?
     let wal_off: u64 = 65536u64
-    let wal_len: u64 = if dev_size >= 134217728u64 { 16777216u64 } else { 1048576u64 }
+    let wal_len = compute_block_wal_len(dev_size, extent_size)
     let data_off: u64 = wal_off + wal_len
     if dev_size < data_off + segment_size {
         fd_close(bfd)
@@ -357,7 +357,39 @@ pub fn PoolStore.open_block(device_path: str, extent_size: u32, segment_size: u6
     let wal = WalLog.open_region(bfd, sb.wal_region_offset, sb.wal_region_len)
     let store = PoolStore.new_initialized(device_path, POOL_MODE_BLOCK, sb, bfd, bfd, move wal)
     store.recover_from_wal()?
+
+    // Auto-upgrade undersized block WAL regions on empty pools (0 volumes, 0 snapshots)
+    // so existing empty disks seamlessly pick up the larger scaled WAL layout.
+    if store.volumes.is_empty() && store.snapshots.is_empty() && store.superblock.wal_region_len < wal_len {
+        let zeros: [u8; 64] = [0; 64]
+        fd_pwrite_all(bfd, wal_off, zeros)?
+        fd_fdatasync(bfd)?
+        store.superblock.wal_region_offset = wal_off
+        store.superblock.wal_region_len = wal_len
+        store.superblock.data_region_offset = data_off
+        store.superblock.generation = store.superblock.generation + 1u64
+        store.superblock.next_seg_id = 1u64
+        write_superblock_durable(POOL_MODE_BLOCK, device_path, bfd, store.superblock)?
+        store.wal = WalLog.open_region(bfd, wal_off, wal_len)
+        store.segments = Map.new<u64, SegmentInfo>()
+        store.active_seg_id = 0u64
+    }
     store
+}
+
+/// Computes the raw block-device WAL region size so a full drive with 2x
+/// compression headroom can always checkpoint every live extent without overflow.
+pub fn compute_block_wal_len(dev_size: u64, extent_size: u32) -> u64 {
+    if dev_size < 134217728u64 {
+        return 1048576u64
+    }
+    let esz: u64 = if extent_size > 0u32 { extent_size.to_u64() } else { 65536u64 }
+    let est: u64 = (dev_size / esz) * 256u64
+    let max_by_disk: u64 = dev_size / 8u64
+    let capped: u64 = if est > max_by_disk { max_by_disk } else { est }
+    let bounded: u64 = if capped > 2147483648u64 { 2147483648u64 } else { capped }
+    let aligned: u64 = ((bounded + 1048575u64) / 1048576u64) * 1048576u64
+    if aligned < 16777216u64 { 16777216u64 } else { aligned }
 }
 
 /// Closes all open file descriptors cleanly after flushing dirty state.
@@ -910,8 +942,106 @@ priv fn PoolStore.compact_block_victims_into_active(mut s: PoolStore, reserve_by
 
 /// Compacts WAL into a minimal checkpoint containing all current live volumes,
 /// extents, and snapshots so fixed-size block WAL regions never overflow.
+/// Streams block-mode checkpoints in 4 MiB chunks with zero per-record heap
+/// allocations and validates capacity before overwriting offset 0.
 pub fn PoolStore.checkpoint_wal(mut s: PoolStore) needs { IchorSys } fails { EngineError } {
     s.flush()?
+    if s.wal.is_block {
+        let needed: u64 = WAL_HEADER_LEN
+        for vn in s.volumes.keys_view() {
+            if s.volumes.get_view(vn) is .Some(v) {
+                needed = needed + WAL_HEADER_LEN + 24u64 + v.id.len()
+                needed = needed + v.extents.len() * (WAL_HEADER_LEN + 44u64 + v.id.len())
+            }
+        }
+        for sn_id in s.snapshots.keys_view() {
+            if s.snapshots.get_view(sn_id) is .Some(sn) {
+                needed = needed + WAL_HEADER_LEN + 24u64 + sn.id.len() + sn.source_vol.len()
+                needed = needed + sn.extents.len() * (WAL_HEADER_LEN + 44u64 + sn.id.len())
+            }
+        }
+        if needed > s.wal.region_len {
+            fail EngineError { code: "wal_full", message: "checkpoint (${needed}B) exceeds block wal region (${s.wal.region_len}B)" }
+        }
+        let flush_threshold: u64 = 4194304u64
+        let chunk_buf = std.bytes.Bytes.with_capacity(flush_threshold + 65536u64)
+        let payload_buf = std.bytes.Bytes.with_capacity(256u64)
+        let lsn = s.wal.next_lsn
+        let out_pos: u64 = 0u64
+
+        for vn in s.volumes.keys_view() {
+            if s.volumes.get_view(vn) is .Some(v) {
+                let vp = encode_wal_create_vol_ext(v.id, v.size_bytes, v.repl_mode, v.compression, v.encrypted)
+                encode_wal_record_into(mut chunk_buf, WAL_OP_CREATE_VOL, 0u16, lsn, v.epoch, vp.view_of())
+                lsn = lsn + 1u64
+                for lba in v.extents.keys_view() {
+                    if v.extents.lookup(lba) is .Some(er) {
+                        payload_buf.clear()
+                        encode_wal_put_extent_into(
+                            mut payload_buf,
+                            v.id,
+                            lba,
+                            er.seg_id,
+                            er.offset,
+                            er.stored_len,
+                            er.plain_len,
+                            er.codec,
+                            er.data_xxh64,
+                        )
+                        encode_wal_record_into(mut chunk_buf, WAL_OP_PUT_EXTENT, 0u16, lsn, v.epoch, payload_buf.view_of())
+                        lsn = lsn + 1u64
+                        if chunk_buf.len() >= flush_threshold {
+                            fd_pwrite_all(s.wal.fd, s.wal.base_offset + out_pos, chunk_buf.view_of())?
+                            out_pos = out_pos + chunk_buf.len()
+                            chunk_buf.clear()
+                        }
+                    }
+                }
+            }
+        }
+        for sn_id in s.snapshots.keys_view() {
+            if s.snapshots.get_view(sn_id) is .Some(sn) {
+                let sp = encode_wal_create_snap(sn.id, sn.source_vol, sn.created_at)
+                encode_wal_record_into(mut chunk_buf, WAL_OP_CREATE_SNAP, 0u16, lsn, 0u64, sp.view_of())
+                lsn = lsn + 1u64
+                for lba in sn.extents.keys_view() {
+                    if sn.extents.lookup(lba) is .Some(er) {
+                        payload_buf.clear()
+                        encode_wal_put_extent_into(
+                            mut payload_buf,
+                            sn.id,
+                            lba,
+                            er.seg_id,
+                            er.offset,
+                            er.stored_len,
+                            er.plain_len,
+                            er.codec,
+                            er.data_xxh64,
+                        )
+                        encode_wal_record_into(mut chunk_buf, WAL_OP_GC_RELOCATE_SNAP, 0u16, lsn, 0u64, payload_buf.view_of())
+                        lsn = lsn + 1u64
+                        if chunk_buf.len() >= flush_threshold {
+                            fd_pwrite_all(s.wal.fd, s.wal.base_offset + out_pos, chunk_buf.view_of())?
+                            out_pos = out_pos + chunk_buf.len()
+                            chunk_buf.clear()
+                        }
+                    }
+                }
+            }
+        }
+        let sentinel: [u8; 32] = [0; 32]
+        chunk_buf.push_bytes(sentinel)
+        fd_pwrite_all(s.wal.fd, s.wal.base_offset + out_pos, chunk_buf.view_of())?
+        let final_pos = out_pos + chunk_buf.len() - WAL_HEADER_LEN
+        fd_fdatasync(s.wal.fd)?
+        s.wal.write_pos = final_pos
+        s.wal.next_lsn = lsn
+        s.wal.dirty = false
+        s.wal.syncs = s.wal.syncs + 1u64
+        malloc_trim()
+        return
+    }
+
     let recs: Vec<WalEntry> = []
     let vol_names: Vec<str> = []
     for vn in s.volumes.keys_view() {

@@ -471,3 +471,42 @@ test "incremental micro-batched GC preserves encryption and skips concurrently o
         reopened.close()
     }
 }
+
+test "block WAL sizing scales with drive capacity and streams checkpoint cleanly" {
+    // 124.5 GiB drive with 64 KiB extents gets ~500 MiB WAL (not 16 MiB)
+    let slow_wal = compute_block_wal_len(133680857088u64, 65536u32)
+    assert slow_wal >= 500000000u64 && slow_wal <= 600000000u64
+    // 236.5 GiB NVMe with 64 KiB extents gets ~950 MiB WAL
+    let fast_wal = compute_block_wal_len(253940000000u64, 65536u32)
+    assert fast_wal >= 950000000u64 && fast_wal <= 1050000000u64
+    // Small 64 MiB test image stays 1 MiB
+    assert compute_block_wal_len(67108864u64, 16384u32) == 1048576u64
+
+    provide { std.sys.Host, IchorSys } {
+        let tmp = std.r#test.TempDir.with_prefix("ichor-bwal-")?
+        let dev = "${tmp.path()}/pool.img"
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let fd = fd_open(dev, OPEN_RDWR | OPEN_CREAT | OPEN_TRUNC)?
+        fd_truncate(fd, 8388608u64)?
+        fd_close(fd)
+
+        let store = PoolStore.open_block(dev, 16384u32, 1048576u64)?
+        store.create_volume("bv", 2097152u64, REPL_LOCAL, true)?
+        let p1 = make_pseudo_random(16384u64, 11u64)
+        let p2 = make_pseudo_random(16384u64, 22u64)
+        store.write_range("bv", 0u64, p1.view_of(), true)?
+        store.write_range("bv", 16384u64, p2.view_of(), true)?
+        // Streaming block checkpoint must compact and survive reopen intact
+        store.checkpoint_wal()?
+        store.close()
+
+        let reopened = PoolStore.open_block(dev, 16384u32, 1048576u64)?
+        let out = make_zero_vec(16384u64)
+        reopened.read_range("bv", 0u64, mut out.view_of_mut())?
+        assert data_xxh64(out.view_of()) == data_xxh64(p1.view_of())
+        reopened.read_range("bv", 16384u64, mut out.view_of_mut())?
+        assert data_xxh64(out.view_of()) == data_xxh64(p2.view_of())
+        reopened.close()
+    }
+}
