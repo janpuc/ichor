@@ -13,6 +13,7 @@ pub struct WalEntry {
 
 pub struct WalLog {
     pub fd: RawFd
+    pub path: str
     pub is_block: bool
     pub base_offset: u64
     pub region_len: u64
@@ -29,6 +30,7 @@ pub fn WalLog.open_file(path: str) -> WalLog needs { IchorSys } fails { EngineEr
     let (sz, _) = fd_size(fd)?
     WalLog {
         fd: fd,
+        path: path.clone(),
         is_block: false,
         base_offset: 0u64,
         region_len: 0u64,
@@ -44,6 +46,7 @@ pub fn WalLog.open_file(path: str) -> WalLog needs { IchorSys } fails { EngineEr
 pub fn WalLog.open_region(fd: RawFd, base_offset: u64, region_len: u64) -> WalLog {
     WalLog {
         fd: fd,
+        path: "",
         is_block: true,
         base_offset: base_offset,
         region_len: region_len,
@@ -226,6 +229,29 @@ pub fn WalLog.reset_with_checkpoint(mut w: WalLog, checkpoint_records: Vec<WalEn
         fd_pwrite_all(w.fd, w.base_offset, buf.view_of())?
         fd_fdatasync(w.fd)?
         w.write_pos = buf.len() - WAL_HEADER_LEN
+    } else if !w.path.is_empty() {
+        // Crash-safe atomic WAL replacement in dir mode: write + fdatasync tmp file,
+        // atomically rename over metadata.wal, then swap the open fd.
+        let tmp_path = "${w.path}.ckpt.tmp"
+        let tfd = fd_open(tmp_path, OPEN_RDWR | OPEN_CREAT | OPEN_TRUNC)?
+        let wres = try {
+            if buf.len() > 0u64 {
+                fd_pwrite_all(tfd, 0u64, buf.view_of())?
+            }
+            fd_fdatasync(tfd)?
+        }
+        if wres is .Err(e) {
+            fd_close(tfd)
+            let _ = try unlink_path(tmp_path)
+            fail e
+        }
+        fd_close(tfd)
+        fs_rename(tmp_path, w.path)?
+        let new_fd = fd_open(w.path, OPEN_RDWR | OPEN_CREAT)?
+        let old_fd = w.fd
+        w.fd = new_fd
+        fd_close(old_fd)
+        w.write_pos = buf.len()
     } else {
         fd_truncate(w.fd, 0u64)?
         if buf.len() > 0u64 {

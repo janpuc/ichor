@@ -141,6 +141,7 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
                 }
                 if now - last_gc_ns > 60000000000u64 {
                     let _ = dm.with { mut d => try d.store.compact_gc(50u64) }
+                    let _ = dm.with { mut d => try d.store.maybe_checkpoint_dir_wal() }
                     last_gc_ns = now
                 }
                 if scrub_interval_ns > 0u64 && now - last_scrub_ns > scrub_interval_ns {
@@ -333,7 +334,7 @@ pub fn main() {
             return
         }
         if args[0u64] == "--version" || args[0u64] == "version" {
-            print_out("ichor-engine 0.2.14\n")
+            print_out("ichor-engine 0.3.1\n")
             return
         }
         if args[0u64] == "daemon" {

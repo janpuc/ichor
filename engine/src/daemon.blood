@@ -59,6 +59,7 @@ pub struct EngineDaemon {
     pub bitrot_heals: u64
     pub scrubs_total: u64
     pub last_async_flush_ns: u64
+    pub last_err_log_ns: u64
     pub shutting_down: bool
 }
 
@@ -115,6 +116,7 @@ pub fn EngineDaemon.open(
         bitrot_heals: 0u64,
         scrubs_total: 0u64,
         last_async_flush_ns: monotonic_ns(),
+        last_err_log_ns: 0u64,
         shutting_down: false,
     }
 
@@ -498,14 +500,14 @@ pub fn EngineDaemon.flush_volume(mut d: EngineDaemon, vol_id: str) needs { Ichor
             match c_res {
                 .Ok(conn) => {
                     let client = conn
-                    let fr = try client.flush_volume(vol_id, epoch)
+                    let fr = try client.flush_replica(vol_id, epoch)
                     match fr {
                         .Ok(_) => d.return_peer(move client),
                         .Err(e) => {
                             client.close()
                             // One reconnect retry on stale socket
                             let c2 = ReplClient.connect_keyed(peer.host, peer.port, 5000, d.cluster_key.view_of())?
-                            let fr2 = try c2.flush_volume(vol_id, epoch)
+                            let fr2 = try c2.flush_replica(vol_id, epoch)
                             match fr2 {
                                 .Ok(_) => d.return_peer(move c2),
                                 .Err(e2) => {
@@ -534,16 +536,27 @@ pub fn EngineDaemon.discard_volume(mut d: EngineDaemon, vol_id: str, offset: u64
         let now = monotonic_ns()
         let first_lba = offset / esz
         let last_lba = (offset + len - 1u64) / esz
-        let lba = first_lba
-        while lba <= last_lba {
-            d.async_queue.push(AsyncPendingExtent {
-                vol_id: vol_id.clone(),
-                lba: lba,
-                epoch: epoch,
-                enqueued_ns: now,
-                is_discard: true,
-            })
-            lba = lba + 1u64
+        if d.async_queue.len() >= ASYNC_QUEUE_MAX_EXTENTS {
+            if d.vol_peers.lookup(vol_id) is .Some(ps) {
+                for p in ps {
+                    d.mark_peer_dirty(vol_id, p.host, p.port)
+                }
+            }
+        } else {
+            // Queue with `is_discard: false` so batch packing inspects live extent state:
+            // partial-extent discards ship the updated zero-patched extent (`kind=0`)
+            // while fully unmapped extents automatically ship as `kind=1` discards.
+            let lba = first_lba
+            while lba <= last_lba {
+                d.async_queue.push(AsyncPendingExtent {
+                    vol_id: vol_id.clone(),
+                    lba: lba,
+                    epoch: epoch,
+                    enqueued_ns: now,
+                    is_discard: false,
+                })
+                lba = lba + 1u64
+            }
         }
         d.repl_metrics.lag_extents = d.async_queue.len()
     }
@@ -739,8 +752,9 @@ pub fn EngineDaemon.handle_inbound_repl(
     }
 
     if req.op == REPL_OP_FLUSH {
+        let no_fwd = (req.flags & REPL_FLAG_NO_FWD) != 0u16
         let res = try {
-            if req.body.len() > 0u64 {
+            if !no_fwd && req.body.len() > 0u64 {
                 let r = std.bytes.Reader.new(req.body.view_of())
                 let vol_id = read_len_str(mut r)?
                 if d.store.volumes.contains(vol_id) {

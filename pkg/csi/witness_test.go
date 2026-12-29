@@ -292,3 +292,76 @@ func TestControllerPublishAndWitnessHealFencedPrimaryEpoch(t *testing.T) {
 			agent2.epochSet, drv.volumes["vol-qui"].Epoch)
 	}
 }
+
+func TestWitnessClearsStandbyPeersAfterOfflineRecovery(t *testing.T) {
+	// Primary k8s-1 is online while standby k8s-2 is temporarily offline (returns 500).
+	// Witness must NOT cache peersSynced until k8s-2 comes back and receives SetPeers(nil).
+	agent1 := &mockNodeAgent{
+		vols: []engineclient.VolumeInfo{
+			{ID: "vol-atuin", SizeBytes: 1 << 30, Epoch: 4, ReplMode: "sync"},
+		},
+	}
+	agent2 := &mockNodeAgent{
+		vols: []engineclient.VolumeInfo{
+			{ID: "vol-atuin", SizeBytes: 1 << 30, Epoch: 4, ReplMode: "sync"},
+		},
+		peersSet: []string{"192.168.69.21:7420"},
+	}
+	k8s2Down := true
+	var downMu sync.Mutex
+	srv1 := httptest.NewServer(agent1.handler())
+	defer srv1.Close()
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		downMu.Lock()
+		down := k8s2Down
+		downMu.Unlock()
+		if down {
+			http.Error(w, "replaying wal", http.StatusServiceUnavailable)
+			return
+		}
+		agent2.handler().ServeHTTP(w, r)
+	}))
+	defer srv2.Close()
+
+	drv := NewDriver(Config{
+		Mode: "controller",
+		StaticPeers: []NodePeer{
+			{NodeName: "k8s-1", AgentAddress: srv1.URL, ReplHost: "192.168.69.21", ReplPort: 7420, Client: engineclient.NewHTTP(srv1.URL)},
+			{NodeName: "k8s-2", AgentAddress: srv2.URL, ReplHost: "192.168.69.22", ReplPort: 7420, Client: engineclient.NewHTTP(srv2.URL)},
+		},
+	})
+	drv.volumes["vol-atuin"] = &volumeRecord{
+		ID:           "vol-atuin",
+		Name:         "vol-atuin",
+		Pool:         DefaultPoolName,
+		SizeBytes:    1 << 30,
+		ReplMode:     "sync",
+		Replicas:     2,
+		Compression:  true,
+		AccessMode:   "RWO",
+		QuorumPolicy: "auto-failover",
+		PrimaryNode:  "k8s-1",
+		ReplicaNodes: []string{"k8s-2"},
+		Epoch:        4,
+		PublishedTo:  map[string]bool{},
+	}
+
+	// Tick 1: k8s-2 is down -> k8s-1 gets SetPeers, but peersSynced must NOT be cached yet
+	drv.reconcileWitnessOnce(context.Background())
+	if _, cached := drv.peersSynced["vol-atuin"]; cached {
+		t.Fatalf("peersSynced must not be cached while replica k8s-2 is offline")
+	}
+
+	// Tick 2: k8s-2 recovers -> witness must clear k8s-2's stale peers and then cache peersSynced
+	downMu.Lock()
+	k8s2Down = false
+	downMu.Unlock()
+	drv.reconcileWitnessOnce(context.Background())
+	if agent2.peersSetCnt == 0 || len(agent2.peersSet) != 0 {
+		t.Fatalf("expected stale standby k8s-2 peers cleared on recovery, got cnt=%d peers=%v",
+			agent2.peersSetCnt, agent2.peersSet)
+	}
+	if _, cached := drv.peersSynced["vol-atuin"]; !cached {
+		t.Fatalf("expected peersSynced cached once all replicas cleared")
+	}
+}

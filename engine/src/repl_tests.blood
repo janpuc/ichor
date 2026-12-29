@@ -726,3 +726,171 @@ test "bitrot on local segment transparently self-heals from encrypted replica" {
         match res { .Ok(_) => {}, .Err(e) => fail e }
     }
 }
+
+priv fn mapped_extent_count_for_test(dm: view std.sync.Mutex<EngineDaemon>, vol_id: str) -> u64 {
+    dm.with { mut d =>
+        match d.store.volumes.get_view(vol_id) {
+            .Some(v) => v.extents.len(),
+            .None => 99u64,
+        }
+    }
+}
+
+priv fn checkpoint_wal_for_test(dm: view std.sync.Mutex<EngineDaemon>) needs { IchorSys } fails { EngineError } {
+    let r = dm.with { mut d => try d.store.checkpoint_wal() }
+    match r { .Ok(_) => {}, .Err(e) => fail e }
+}
+
+priv fn repl_err_count_for_test(dm: view std.sync.Mutex<EngineDaemon>) -> u64 {
+    dm.with { mut d => d.repl_metrics.errors }
+}
+
+test "partial-extent discard preserves neighbors on async and sync replicas plus dir wal checkpoint" {
+    provide { std.sys.Host, IchorSys, std.tasks.PoolTasks } {
+        let tmp_p = std.r#test.TempDir.with_prefix("ichor-pdisc-p-")?
+        let root_p = tmp_p.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move tmp_p) }
+
+        let tmp_s = std.r#test.TempDir.with_prefix("ichor-pdisc-s-")?
+        let root_s = tmp_s.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move tmp_s) }
+
+        let key_str = "discard-safety-test-key-v031"
+        let key32 = crypto_sha256(key_str)
+
+        let dp = EngineDaemon.open("node-p", root_p, "dir", DEFAULT_EXTENT_SIZE, 4194304u64)?
+        dp.set_cluster_key(key_str)
+        let ds = EngineDaemon.open("node-s", root_s, "dir", DEFAULT_EXTENT_SIZE, 4194304u64)?
+        ds.set_cluster_key(key_str)
+
+        let (lfd_s, port_s) = tcp_listen("127.0.0.1", 0u16)?
+        let esz = DEFAULT_EXTENT_SIZE.to_u64()
+        dp.store.create_volume("async-disc", 4u64 * esz, REPL_ASYNC, true)?
+        dp.store.create_volume("sync-disc", 4u64 * esz, REPL_SYNC, true)?
+        dp.set_peers("async-disc", move [PeerEndpoint { host: "127.0.0.1", port: port_s }])
+        dp.set_peers("sync-disc", move [PeerEndpoint { host: "127.0.0.1", port: port_s }])
+
+        let mp = std.sync.Mutex.new(move dp)
+        let ms = std.sync.Mutex.new(move ds)
+        let orig0 = make_pseudo_random(esz, 1001u64)
+        let orig1 = make_pseudo_random(esz, 2002u64)
+
+        let res = scope {
+            let srv = fork {
+                run_repl_server_pool_keyed(ms, lfd_s, key32.view_of())
+            }
+            let runner = fork {
+                // Write two full extents on both async and sync volumes
+                write_volume_concurrent_keyed(mp, "async-disc", 0u64, orig0.view_of(), false, key32.view_of())?
+                write_volume_concurrent_keyed(mp, "async-disc", esz, orig1.view_of(), false, key32.view_of())?
+                let _ = flush_async_queue_concurrent_keyed(mp, true, key32.view_of())?
+
+                write_volume_concurrent_keyed(mp, "sync-disc", 0u64, orig0.view_of(), true, key32.view_of())?
+                write_volume_concurrent_keyed(mp, "sync-disc", esz, orig1.view_of(), true, key32.view_of())?
+
+                // Partial 4 KiB discard in the middle of extent 0 + full discard of extent 1
+                discard_volume_concurrent_keyed(mp, "async-disc", 4096u64, 4096u64, key32.view_of())?
+                discard_volume_concurrent_keyed(mp, "async-disc", esz, esz, key32.view_of())?
+                let _ = flush_async_queue_concurrent_keyed(mp, true, key32.view_of())?
+
+                discard_volume_concurrent_keyed(mp, "sync-disc", 4096u64, 4096u64, key32.view_of())?
+                discard_volume_concurrent_keyed(mp, "sync-disc", esz, esz, key32.view_of())?
+
+                // Verify replica extent 0 preserved bytes [0..4096) and [8192..esz) while [4096..8192) is zero,
+                // and extent 1 is completely unmapped on BOTH async and sync replicas.
+                for vid in ["async-disc", "sync-disc"] {
+                    let rep_ext0 = read_volume_concurrent_keyed(ms, vid, 0u64, esz, key32.view_of())?
+                    let pri_ext0 = read_volume_concurrent_keyed(mp, vid, 0u64, esz, key32.view_of())?
+                    assert data_xxh64(rep_ext0.view_of()) == data_xxh64(pri_ext0.view_of())
+                    assert data_xxh64(rep_ext0.view_of()[0u64..4096u64]) == data_xxh64(orig0.view_of()[0u64..4096u64])
+                    assert is_all_zero(rep_ext0.view_of()[4096u64..8192u64])
+                    assert data_xxh64(rep_ext0.view_of()[8192u64..esz]) == data_xxh64(orig0.view_of()[8192u64..esz])
+
+                    let rep_ext1 = read_volume_concurrent_keyed(ms, vid, esz, esz, key32.view_of())?
+                    assert is_all_zero(rep_ext1.view_of())
+                    assert mapped_extent_count_for_test(ms, vid) == 1u64
+                }
+
+                // Verify crash-safe atomic dir-mode WAL checkpoint preserves volumes and data
+                checkpoint_wal_for_test(mp)?
+            }
+            let rr = std.tasks.Task.join(move runner)
+            ms.with { mut d => d.shutting_down = true }
+            let _ = std.tasks.Task.join_ok(move srv)
+            rr
+        }
+
+        let dp_end = std.sync.Mutex.into_inner(move mp)
+        let ds_end = std.sync.Mutex.into_inner(move ms)
+        dp_end.store.close()
+        ds_end.store.close()
+        match res { .Ok(_) => {}, .Err(e) => fail e }
+
+        // Reopen primary after atomic dir WAL checkpoint and verify extent 0 bytes survived
+        let reopened = PoolStore.open_dir(root_p, DEFAULT_EXTENT_SIZE, 4194304u64)?
+        defer { reopened.close() }
+        let check_buf = make_zero_vec(esz)
+        reopened.read_range("sync-disc", 0u64, mut check_buf.view_of_mut())?
+        assert data_xxh64(check_buf.view_of()[0u64..4096u64]) == data_xxh64(orig0.view_of()[0u64..4096u64])
+        assert is_all_zero(check_buf.view_of()[4096u64..8192u64])
+        assert data_xxh64(check_buf.view_of()[8192u64..esz]) == data_xxh64(orig0.view_of()[8192u64..esz])
+    }
+}
+
+test "replica flush NO_FWD never loops under bidirectional stale peers" {
+    provide { std.sys.Host, IchorSys, std.tasks.PoolTasks } {
+        let tmp_a = std.r#test.TempDir.with_prefix("ichor-nofwd-a-")?
+        let root_a = tmp_a.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move tmp_a) }
+
+        let tmp_b = std.r#test.TempDir.with_prefix("ichor-nofwd-b-")?
+        let root_b = tmp_b.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move tmp_b) }
+
+        let key_str = "nofwd-test-key-v031"
+        let key32 = crypto_sha256(key_str)
+
+        let da = EngineDaemon.open("node-a", root_a, "dir", DEFAULT_EXTENT_SIZE, 4194304u64)?
+        da.set_cluster_key(key_str)
+        let db = EngineDaemon.open("node-b", root_b, "dir", DEFAULT_EXTENT_SIZE, 4194304u64)?
+        db.set_cluster_key(key_str)
+
+        let (lfd_a, port_a) = tcp_listen("127.0.0.1", 0u16)?
+        let (lfd_b, port_b) = tcp_listen("127.0.0.1", 0u16)?
+        let esz = DEFAULT_EXTENT_SIZE.to_u64()
+        da.store.create_volume("sync-loop", 2u64 * esz, REPL_SYNC, true)?
+        db.store.create_volume("sync-loop", 2u64 * esz, REPL_SYNC, true)?
+        // Deliberately configure bidirectional stale peers (A -> B AND B -> A)
+        da.set_peers("sync-loop", move [PeerEndpoint { host: "127.0.0.1", port: port_b }])
+        db.set_peers("sync-loop", move [PeerEndpoint { host: "127.0.0.1", port: port_a }])
+
+        let ma = std.sync.Mutex.new(move da)
+        let mb = std.sync.Mutex.new(move db)
+
+        let res = scope {
+            let srv_a = fork { run_repl_server_pool_keyed(ma, lfd_a, key32.view_of()) }
+            let srv_b = fork { run_repl_server_pool_keyed(mb, lfd_b, key32.view_of()) }
+            let runner = fork {
+                // Flush from A -> B with bidirectional stale peers must complete cleanly with zero errors
+                flush_volume_concurrent_keyed(ma, "sync-loop", key32.view_of())?
+                flush_volume_concurrent_keyed(mb, "sync-loop", key32.view_of())?
+                assert repl_err_count_for_test(ma) == 0u64
+                assert repl_err_count_for_test(mb) == 0u64
+            }
+            let rr = std.tasks.Task.join(move runner)
+            ma.with { mut d => d.shutting_down = true }
+            mb.with { mut d => d.shutting_down = true }
+            let _ = std.tasks.Task.join_ok(move srv_a)
+            let _ = std.tasks.Task.join_ok(move srv_b)
+            rr
+        }
+
+        let da_end = std.sync.Mutex.into_inner(move ma)
+        let db_end = std.sync.Mutex.into_inner(move mb)
+        defer {
+            da_end.store.close()
+            db_end.store.close()
+        }
+        match res { .Ok(_) => {}, .Err(e) => fail e }
+    }
+}

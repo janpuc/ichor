@@ -13,6 +13,7 @@ spec:
     matchLabels:
       {{- include "ichor.selectorLabels" . | nindent 6 }}
       app.kubernetes.io/component: engine
+  minReadySeconds: 5
   updateStrategy:
     type: RollingUpdate
     rollingUpdate:
@@ -85,6 +86,14 @@ spec:
               protocol: TCP
           securityContext:
             privileged: true
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: {{ $p.metricsPort }}
+            initialDelaySeconds: 2
+            periodSeconds: 3
+            timeoutSeconds: 5
+            failureThreshold: 3
           livenessProbe:
             httpGet:
               path: /healthz
@@ -153,6 +162,14 @@ spec:
               protocol: TCP
           securityContext:
             privileged: true
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: engine-metrics
+            initialDelaySeconds: 2
+            periodSeconds: 3
+            timeoutSeconds: 5
+            failureThreshold: 3
           livenessProbe:
             httpGet:
               path: /healthz

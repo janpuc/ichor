@@ -190,18 +190,38 @@ priv fn record_repl_sent_locked(
     }
 }
 
+priv fn log_repl_err_throttled(
+    dm: view std.sync.Mutex<EngineDaemon>,
+    detail: str,
+) needs { IchorSys } {
+    let now = monotonic_ns()
+    let should_log = dm.with { mut d =>
+        if now - d.last_err_log_ns >= 2000000000u64 {
+            d.last_err_log_ns = now
+            true
+        } else {
+            false
+        }
+    }
+    if should_log {
+        log_err("ichor-engine repl error: ${detail}\n")
+    }
+}
+
 priv fn mark_peer_dirty_locked(
     dm: view std.sync.Mutex<EngineDaemon>,
     vol_id: str,
     host: str,
     port: u16,
-) {
+    reason: str,
+) needs { IchorSys } {
     dm.with { mut d =>
         d.repl_metrics.errors = d.repl_metrics.errors + 1u64
         let dk = "${vol_id}\t${host}:${port}"
         d.dirty_peers.insert(dk, true)
         d.repl_metrics.dirty_extents = d.dirty_peers.len()
     }
+    log_repl_err_throttled(dm, "vol=${vol_id} peer=${host}:${port} err=${reason}")
 }
 
 priv fn retry_backoff(attempt: u64) needs { IchorSys } {
@@ -366,7 +386,7 @@ pub fn write_volume_concurrent_keyed(
                 }
                 .Err(e) => {
                     last_err = e
-                    mark_peer_dirty_locked(dm, prep.vol_id, peer.host, peer.port)
+                    mark_peer_dirty_locked(dm, prep.vol_id, peer.host, peer.port, last_err.message)
                 }
             }
         }
@@ -434,7 +454,7 @@ pub fn flush_volume_concurrent_keyed(
                         attempt = attempt + 1u64
                     }
                     .Ok(c) => {
-                        let fr = try c.flush_volume(vol_id, epoch)
+                        let fr = try c.flush_replica(vol_id, epoch)
                         match fr {
                             .Ok(_) => {
                                 return_peer_unlocked(dm, move c)
@@ -450,6 +470,7 @@ pub fn flush_volume_concurrent_keyed(
                 }
             }
             if !ok {
+                log_repl_err_throttled(dm, "sync_flush vol=${vol_id} peer=${peer.host}:${peer.port} err=${last_err.message}")
                 fail last_err
             }
         }
@@ -607,8 +628,8 @@ pub fn flush_async_queue_concurrent_keyed(
                             total_sent = total_sent + batch.extent_count
                             record_repl_sent_locked(dm, batch.extent_count, batch.payload_bytes)
                         }
-                        .Err(_) => {
-                            mark_peer_dirty_locked(dm, batch.vol_id, peer.host, peer.port)
+                        .Err(e) => {
+                            mark_peer_dirty_locked(dm, batch.vol_id, peer.host, peer.port, e.message)
                         }
                     }
                 }
@@ -829,10 +850,11 @@ pub fn reconcile_dirty_peers_concurrent_keyed(
     total_rebuilt
 }
 
-priv fn record_repl_err(dm: view std.sync.Mutex<EngineDaemon>) {
+priv fn record_repl_err(dm: view std.sync.Mutex<EngineDaemon>, detail: str) needs { IchorSys } {
     dm.with { mut d =>
         d.repl_metrics.errors = d.repl_metrics.errors + 1u64
     }
+    log_repl_err_throttled(dm, detail)
 }
 
 priv fn flush_store_locked(dm: view std.sync.Mutex<EngineDaemon>) needs { IchorSys } fails { EngineError } {
@@ -1040,20 +1062,139 @@ priv fn handle_secondary_repl_locked(
             }
         }
     }
+    let err_before = dm.with { mut d => d.repl_metrics.errors }
     let hr = dm.with { mut d =>
         try handle_repl_frame_keyed(mut d.store, mut d.repl_metrics, cfd, req, key)
+    }
+    let err_after = dm.with { mut d => d.repl_metrics.errors }
+    if err_after > err_before {
+        log_repl_err_throttled(dm, "secondary op=${req.op} epoch=${req.epoch} req_id=${req.req_id}")
     }
     hr.is_ok()
 }
 
-priv fn discard_volume_locked(
+/// Discards a byte range locally and replicates touched extents safely.
+/// Both async and sync modes inspect live extent state (`is_discard: false`)
+/// so partial-extent discards ship the zero-patched extent (`kind=0`) while
+/// fully unmapped extents ship as `kind=1` discards without corrupting neighbors.
+pub fn discard_volume_concurrent_keyed(
     dm: view std.sync.Mutex<EngineDaemon>,
     vol_id: str,
     off: u64,
     len: u64,
+    key: [u8],
 ) needs { IchorSys } fails { EngineError } {
-    let dres = dm.with { mut d => try d.discard_volume(vol_id, off, len) }
-    match dres { .Ok(_) => {}, .Err(e) => fail e }
+    let sync_prep_res: Result<Option<(u64, u64, bool, u64, Vec<PeerEndpoint>, u64, u64)>, EngineError> = dm.with { mut d =>
+        try {
+            let (repl_mode, epoch, vol_size, comp) = match d.store.volumes.get_view(vol_id) {
+                .Some(v) => (v.repl_mode, v.epoch, v.size_bytes, v.compression),
+                .None => fail EngineError { code: "not_found", message: "volume ${vol_id} not found" },
+            }
+            d.store.discard_range(vol_id, off, len)?
+            if len == 0u64 {
+                Option.None
+            } else {
+                let esz = d.store.extent_size
+                let first_lba = off / esz
+                let last_lba = (off + len - 1u64) / esz
+                if repl_mode == REPL_SYNC {
+                    let peers = match d.vol_peers.lookup(vol_id) {
+                        .Some(ps) => ps,
+                        .None => [],
+                    }
+                    if peers.is_empty() {
+                        Option.None
+                    } else {
+                        let total_nodes = 1u64 + peers.len()
+                        let quorum_needed: u64 = if d.degraded_vols.contains(vol_id) {
+                            1u64
+                        } else {
+                            (total_nodes / 2u64) + 1u64
+                        }
+                        Option.Some((vol_size, epoch, comp, quorum_needed, move peers, first_lba, last_lba))
+                    }
+                } else if repl_mode == REPL_ASYNC {
+                    let now = monotonic_ns()
+                    if d.async_queue.len() >= ASYNC_QUEUE_MAX_EXTENTS {
+                        if d.vol_peers.lookup(vol_id) is .Some(ps) {
+                            for p in ps {
+                                d.dirty_peers.insert("${vol_id}\t${p.host}:${p.port}", true)
+                            }
+                        }
+                    } else {
+                        let lba = first_lba
+                        while lba <= last_lba {
+                            d.async_queue.push(AsyncPendingExtent {
+                                vol_id: vol_id.clone(),
+                                lba: lba,
+                                epoch: epoch,
+                                enqueued_ns: now,
+                                is_discard: false,
+                            })
+                            lba = lba + 1u64
+                        }
+                    }
+                    d.repl_metrics.lag_extents = d.async_queue.len()
+                    Option.None
+                } else {
+                    Option.None
+                }
+            }
+        }
+    }
+    let sync_opt = match sync_prep_res { .Ok(v) => v, .Err(e) => fail e }
+
+    if sync_opt is .Some(sp) {
+        let vol_size = sp.0
+        let epoch = sp.1
+        let comp = sp.2
+        let quorum_needed = sp.3
+        let peers = sp.4
+        let cur = sp.5
+        let last_lba = sp.6
+        while cur <= last_lba {
+            let chunk_end = if cur + ASYNC_BATCH_MAX_EXTENTS - 1u64 < last_lba {
+                cur + ASYNC_BATCH_MAX_EXTENTS - 1u64
+            } else {
+                last_lba
+            }
+            let packed_res = dm.with { mut d =>
+                try pack_lba_range_into_batch(mut d.store, vol_id, cur, chunk_end, epoch)
+            }
+            let packed = match packed_res { .Ok(v) => v, .Err(e) => fail e }
+            let acks: u64 = 1u64
+            let last_err = EngineError { code: "repl", message: "sync discard quorum not met" }
+            for peer in peers {
+                let sres = send_batch_to_peer_unlocked(
+                    dm,
+                    peer.host,
+                    peer.port,
+                    vol_id,
+                    vol_size,
+                    epoch,
+                    comp,
+                    packed.0.view_of(),
+                    false,
+                    key,
+                    8u64,
+                )
+                match sres {
+                    .Ok(_) => {
+                        acks = acks + 1u64
+                        record_repl_sent_locked(dm, packed.1, packed.2)
+                    }
+                    .Err(e) => {
+                        last_err = e
+                        mark_peer_dirty_locked(dm, vol_id, peer.host, peer.port, last_err.message)
+                    }
+                }
+            }
+            if acks < quorum_needed {
+                fail last_err
+            }
+            cur = chunk_end + 1u64
+        }
+    }
 }
 
 priv fn dispatch_repl_frame_concurrent(
@@ -1063,6 +1204,7 @@ priv fn dispatch_repl_frame_concurrent(
     key: [u8],
 ) -> bool needs { IchorSys } {
     let fua = (req.flags & REPL_FLAG_FUA) != 0u16
+    let no_fwd = (req.flags & REPL_FLAG_NO_FWD) != 0u16
 
     if req.op == REPL_OP_WRITE_RANGE {
         let r = std.bytes.Reader.new(req.body.view_of())
@@ -1079,7 +1221,7 @@ priv fn dispatch_repl_frame_concurrent(
         return match op_res {
             .Ok(_) => (try write_repl_frame_keyed(cfd, req.op, REPL_STATUS_OK, req.req_id, req.epoch, [], key)).is_ok(),
             .Err(err) => {
-                record_repl_err(dm)
+                record_repl_err(dm, "write_range err=${err.message}")
                 (try write_repl_frame_keyed(cfd, req.op, REPL_STATUS_ERR, req.req_id, req.epoch, err.message, key)).is_ok()
             }
         }
@@ -1087,7 +1229,7 @@ priv fn dispatch_repl_frame_concurrent(
 
     if req.op == REPL_OP_FLUSH {
         let op_res = try {
-            if req.body.len() > 0u64 {
+            if !no_fwd && req.body.len() > 0u64 {
                 let r = std.bytes.Reader.new(req.body.view_of())
                 let vol_id = read_len_str(mut r)?
                 if has_volume_locked(dm, vol_id) {
@@ -1102,7 +1244,7 @@ priv fn dispatch_repl_frame_concurrent(
         return match op_res {
             .Ok(_) => (try write_repl_frame_keyed(cfd, req.op, REPL_STATUS_OK, req.req_id, req.epoch, [], key)).is_ok(),
             .Err(err) => {
-                record_repl_err(dm)
+                record_repl_err(dm, "flush no_fwd=${no_fwd} err=${err.message}")
                 (try write_repl_frame_keyed(cfd, req.op, REPL_STATUS_ERR, req.req_id, req.epoch, err.message, key)).is_ok()
             }
         }
@@ -1119,7 +1261,7 @@ priv fn dispatch_repl_frame_concurrent(
         return match op_res {
             .Ok(buf) => (try write_repl_frame_keyed(cfd, req.op, REPL_STATUS_OK, req.req_id, req.epoch, buf.view_of(), key)).is_ok(),
             .Err(err) => {
-                record_repl_err(dm)
+                record_repl_err(dm, "read_range err=${err.message}")
                 (try write_repl_frame_keyed(cfd, req.op, REPL_STATUS_ERR, req.req_id, req.epoch, err.message, key)).is_ok()
             }
         }
@@ -1137,6 +1279,9 @@ priv fn repl_frame_needs_sync_fwd(
     req: ReplFrame,
 ) -> bool {
     if req.op != REPL_OP_WRITE_RANGE && req.op != REPL_OP_FLUSH {
+        return false
+    }
+    if req.op == REPL_OP_FLUSH && (req.flags & REPL_FLAG_NO_FWD) != 0u16 {
         return false
     }
     if req.body.len() == 0u64 {
@@ -1613,7 +1758,7 @@ priv fn service_ublk_io_concurrent(
                 let zeros = make_zero_vec(len_u64)
                 remote_write_concurrent(dm, remote_host, remote_port, vol_id, req.offset, zeros.view_of(), false, key)?
             } else {
-                discard_volume_locked(dm, vol_id, req.offset, len_u64)?
+                discard_volume_concurrent_keyed(dm, vol_id, req.offset, len_u64, key)?
             }
         }
         return match res {

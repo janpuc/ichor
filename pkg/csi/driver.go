@@ -775,7 +775,7 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 			d.downStrikes[pr.name]++
 			// Invalidate cached peer IPs immediately if a node pod restarted with a new IP
 			d.lastPeersRefresh = time.Time{}
-			if d.downStrikes[pr.name] >= 2 {
+			if d.downStrikes[pr.name] >= 4 {
 				confirmedDown[pr.name] = true
 			}
 		}
@@ -873,16 +873,24 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 					err := primPeer.PoolClient(v.Pool).SetPeers(pctx, v.ID, peerAddrs)
 					cancel()
 					if err == nil {
+						allReplicasCleared := true
 						for _, rn := range v.ReplicaNodes {
-							if rp, ok := peersCopy[rn]; ok && alive[rn] {
-								rctx, rcancel := context.WithTimeout(ctx, 3*time.Second)
-								_ = rp.PoolClient(v.Pool).SetPeers(rctx, v.ID, nil)
-								rcancel()
+							rp, ok := peersCopy[rn]
+							if !ok || !alive[rn] {
+								allReplicasCleared = false
+								continue
 							}
+							rctx, rcancel := context.WithTimeout(ctx, 3*time.Second)
+							if rerr := rp.PoolClient(v.Pool).SetPeers(rctx, v.ID, nil); rerr != nil {
+								allReplicasCleared = false
+							}
+							rcancel()
 						}
-						d.mu.Lock()
-						d.peersSynced[v.ID] = fp
-						d.mu.Unlock()
+						if allReplicasCleared {
+							d.mu.Lock()
+							d.peersSynced[v.ID] = fp
+							d.mu.Unlock()
+						}
 					}
 				}
 			}

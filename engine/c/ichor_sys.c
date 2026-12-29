@@ -300,6 +300,32 @@ int32_t ichor_unlink(const uint8_t *path, size_t path_len) {
     return 0;
 }
 
+int32_t ichor_rename(const uint8_t *old_path, size_t old_len, const uint8_t *new_path, size_t new_len) {
+    char op[4096];
+    char np[4096];
+    if (copy_path(old_path, old_len, op, sizeof(op)) != 0) return -1;
+    if (copy_path(new_path, new_len, np, sizeof(np)) != 0) return -1;
+    if (rename(op, np) != 0) {
+        set_err("rename failed", errno);
+        return -1;
+    }
+    return 0;
+}
+
+void ichor_stderr_log(const uint8_t *msg, size_t len) {
+    if (!msg || len == 0) return;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = write(STDERR_FILENO, msg + done, len - done);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        done += (size_t)n;
+    }
+}
+
 // Unix domain socket server and client for local CSI and ichorctl IPC
 
 int32_t ichor_unix_listen(const uint8_t *path, size_t path_len, int32_t *out_fd) {

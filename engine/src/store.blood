@@ -903,6 +903,36 @@ pub fn PoolStore.checkpoint_wal(mut s: PoolStore) needs { IchorSys } fails { Eng
         }
     }
     s.wal.reset_with_checkpoint(recs)?
+    if !s.wal.is_block {
+        let _ = try sync_dir(s.root_path)
+    }
+}
+
+pub const DIR_WAL_CHECKPOINT_BYTES: u64 = 16777216u64
+
+/// Compacts a directory-backed pool WAL atomically when it exceeds 16 MiB and
+/// holds at least 2x the estimated live metadata size, keeping restarts fast.
+pub fn PoolStore.maybe_checkpoint_dir_wal(mut s: PoolStore) -> bool needs { IchorSys } fails { EngineError } {
+    if s.wal.is_block || s.wal.write_pos < DIR_WAL_CHECKPOINT_BYTES {
+        return false
+    }
+    let live_recs: u64 = s.volumes.len() + s.snapshots.len()
+    for vn in s.volumes.keys_view() {
+        if s.volumes.get_view(vn) is .Some(v) {
+            live_recs = live_recs + v.extents.len()
+        }
+    }
+    for sn in s.snapshots.keys_view() {
+        if s.snapshots.get_view(sn) is .Some(snap) {
+            live_recs = live_recs + snap.extents.len()
+        }
+    }
+    let est_live_bytes = live_recs * 128u64 + 65536u64
+    if s.wal.write_pos < est_live_bytes * 2u64 {
+        return false
+    }
+    s.checkpoint_wal()?
+    true
 }
 
 priv fn PoolStore.wal_append(
