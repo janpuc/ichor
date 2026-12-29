@@ -68,8 +68,16 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
     let ublk_req_ch = std.sync.Channel.new<str>(16u64)
     let ublk_resp_ch = std.sync.Channel.new<str>(16u64)
     let metrics_req_ch = std.sync.Channel.new<i32>(8u64)
+    let read_req_ch = std.sync.Channel.new<ReadMissJob>(64u64)
+    let read_resp_ch = std.sync.Channel.new<ReadMissResult>(64u64)
 
     scope {
+        // Lock-free parallel read workers (pread + CRC32C + AEAD + zstd + xxHash64)
+        // Parked cooperatively on Channel.recv when idle (0% CPU, ~200 KiB RAM each).
+        let read_w0 = fork { run_read_worker(read_req_ch, read_resp_ch, cluster_key.view_of()) }
+        let read_w1 = fork { run_read_worker(read_req_ch, read_resp_ch, cluster_key.view_of()) }
+        let read_w2 = fork { run_read_worker(read_req_ch, read_resp_ch, cluster_key.view_of()) }
+        let read_w3 = fork { run_read_worker(read_req_ch, read_resp_ch, cluster_key.view_of()) }
         // Lane 1a: Dedicated /metrics worker so /healthz never queues behind a metrics scrape
         let metrics_worker = fork {
             let running = true
@@ -177,11 +185,9 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
                     last_ckpt_ns = monotonic_ns()
                 }
                 if scrub_interval_ns > 0u64 && elapsed_ns(now, last_scrub_ns) > scrub_interval_ns {
-                    dm.with { mut d =>
-                        let _ = d.store.scrub_all()
-                        d.scrubs_total = d.scrubs_total + 1u64
-                    }
-                    last_scrub_ns = now
+                    let _ = scrub_all_concurrent(dm, cluster_key.view_of())
+                    dm.with { mut d => d.scrubs_total = d.scrubs_total + 1u64 }
+                    last_scrub_ns = monotonic_ns()
                 }
                 if elapsed_ns(now, last_idle_cache_ns) > 30000000000u64 {
                     dm.with { mut d =>
@@ -203,6 +209,8 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
         // Caches active ublk poll descriptors locally (refreshed only on attach/detach/delete)
         // for zero mutex locks and zero heap allocations per poll cycle.
         let io_buf = make_zero_vec(262144u64)
+        let ublk_raw_io_buf = make_zero_vec(70000u64)
+        let ublk_scratch = CodecScratch.new()
         let (entries, poll_list, ready) = snapshot_ublk_entries_locked(dm)
 
         while !stop_requested() {
@@ -241,6 +249,10 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
                             dm,
                             entries[idx],
                             mut io_buf.view_of_mut(),
+                            mut ublk_raw_io_buf,
+                            mut ublk_scratch,
+                            read_req_ch,
+                            read_resp_ch,
                             cluster_key.view_of(),
                         )
                     }
@@ -251,6 +263,10 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
                             dm,
                             entries[idx],
                             mut io_buf.view_of_mut(),
+                            mut ublk_raw_io_buf,
+                            mut ublk_scratch,
+                            read_req_ch,
+                            read_resp_ch,
                             cluster_key.view_of(),
                         )
                     }
@@ -263,6 +279,12 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
         std.sync.Channel.close(ublk_req_ch)
         std.sync.Channel.close(ublk_resp_ch)
         std.sync.Channel.close(metrics_req_ch)
+        std.sync.Channel.close(read_req_ch)
+        std.sync.Channel.close(read_resp_ch)
+        let _ = std.tasks.Task.join_ok(move read_w0)
+        let _ = std.tasks.Task.join_ok(move read_w1)
+        let _ = std.tasks.Task.join_ok(move read_w2)
+        let _ = std.tasks.Task.join_ok(move read_w3)
         let _ = std.tasks.Task.join_ok(move metrics_task)
         let _ = std.tasks.Task.join_ok(move metrics_worker)
         let _ = std.tasks.Task.join_ok(move ipc_task)
@@ -273,6 +295,8 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
     std.sync.Channel.release(move ublk_req_ch)
     std.sync.Channel.release(move ublk_resp_ch)
     std.sync.Channel.release(move metrics_req_ch)
+    std.sync.Channel.release(move read_req_ch)
+    std.sync.Channel.release(move read_resp_ch)
 
     print_out("ichor-engine shutting down gracefully (quiescing ublk devices for recovery)\n")
     let _ = try flush_async_queue_concurrent_keyed(dm, true, cluster_key.view_of())

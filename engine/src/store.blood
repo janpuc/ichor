@@ -104,6 +104,7 @@ pub struct PoolStore {
     pub snapshots: Map<str, SnapshotData>
     pub dirty_by_vol: Map<str, Map<u64, Vec<u8>>>
     pub dirty_count: u64
+    pub active_readers: u64
     pub extent_cache: Map<u64, Vec<u8>>
     pub cache_ring: Vec<u64>
     pub cache_ring_pos: u64
@@ -121,6 +122,20 @@ pub struct PoolStore {
     pub gc_runs: u64
     pub gc_reclaimed_bytes: u64
     pub wal_torn_recovered: u64
+}
+
+/// Self-contained disk read descriptor captured under the pool mutex so the
+/// actual `pread` + CRC32C + AEAD + zstd + xxHash64 can run lock-free in parallel.
+@derive(Copy, Eq)
+pub struct ExtentReadMiss {
+    pub req_idx: u64
+    pub dst_off: u64
+    pub in_ext: u64
+    pub chunk: u64
+    pub seg_fd: RawFd
+    pub seg_slot_off: u64
+    pub eref: ExtentRef
+    pub cache_key: u64
 }
 
 priv fn vol_id_hash(id: str) -> u64 {
@@ -223,6 +238,7 @@ priv fn PoolStore.new_initialized(
         snapshots: Map.new<str, SnapshotData>(),
         dirty_by_vol: Map.new<str, Map<u64, Vec<u8>>>(),
         dirty_count: 0u64,
+        active_readers: 0u64,
         extent_cache: Map.new<u64, Vec<u8>>(),
         cache_ring: Vec.with_capacity<u64>(EXTENT_CACHE_MAX),
         cache_ring_pos: 0u64,
@@ -1677,82 +1693,110 @@ priv fn PoolStore.segment_fd_offset(mut s: PoolStore, seg_id: u64) -> (RawFd, u6
     }
 }
 
-/// Reads and verifies one logical extent directly from storage without using cache (used by scrub).
-priv fn PoolStore.read_extent_from_disk(mut s: PoolStore, eref: ExtentRef) -> Vec<u8> needs { IchorSys } fails { EngineError } {
+/// Pure, lock-free extent read + CRC32C + optional AEAD + zstd decompress + xxHash64.
+/// Safe to execute concurrently across multiple worker threads outside the pool mutex
+/// because `pread` is atomic on the fd, CRC32C/xxHash64 are stateless, and `libzstd`
+/// uses thread-local DCtx.
+pub fn read_and_verify_extent_unlocked(
+    seg_fd: RawFd,
+    seg_slot_off: u64,
+    eref: ExtentRef,
+    cluster_key: [u8],
+    mut raw_io_buf: Vec<u8>,
+    mut scratch: CodecScratch,
+) -> Vec<u8> needs { IchorSys } fails { EngineError } {
     if eref.codec == CODEC_ZERO {
-        return make_zero_vec(s.extent_size)
+        return make_zero_vec(eref.plain_len.to_u64())
     }
-    let (seg_fd, seg_slot_off) = s.segment_fd_offset(eref.seg_id)?
     let total_len = EXTENT_HEADER_LEN + eref.stored_len.to_u64()
-    if total_len > s.raw_io_buf.len() {
-        s.raw_io_buf = make_zero_vec(total_len)
+    if total_len > raw_io_buf.len() {
+        raw_io_buf = make_zero_vec(total_len)
     }
-    let got = fd_pread_n(seg_fd, seg_slot_off + eref.offset, mut s.raw_io_buf.view_of_mut(), total_len)?
+    let got = fd_pread_n(seg_fd, seg_slot_off + eref.offset, mut raw_io_buf.view_of_mut(), total_len)?
     if got < total_len {
-        s.checksum_errors = s.checksum_errors + 1u64
         fail EngineError { code: "bitrot", message: "short read on extent seg=${eref.seg_id} off=${eref.offset}" }
     }
-    let hdr_res = try verify_extent_frame(
-        s.raw_io_buf.view_of()[0u64..EXTENT_HEADER_LEN],
-        s.raw_io_buf.view_of()[EXTENT_HEADER_LEN..total_len],
-    )
-    let hdr = match hdr_res {
-        .Ok(h) => h,
-        .Err(err) => {
-            s.checksum_errors = s.checksum_errors + 1u64
-            fail err
-        }
-    }
+    let hdr = verify_extent_frame(
+        raw_io_buf.view_of()[0u64..EXTENT_HEADER_LEN],
+        raw_io_buf.view_of()[EXTENT_HEADER_LEN..total_len],
+    )?
     let plain: Vec<u8> = if (hdr.flags & EXTENT_FLAG_ENCRYPTED) != 0u8 {
-        if s.cluster_key.len() != 32u64 {
-            s.checksum_errors = s.checksum_errors + 1u64
+        if cluster_key.len() != 32u64 {
             fail EngineError { code: "auth", message: "encrypted extent cannot be read without cluster key" }
         }
-        let enc_slice = s.raw_io_buf.view_of()[EXTENT_HEADER_LEN..total_len]
+        let enc_slice = raw_io_buf.view_of()[EXTENT_HEADER_LEN..total_len]
         if enc_slice.len() < 28u64 {
-            s.checksum_errors = s.checksum_errors + 1u64
             fail EngineError { code: "auth", message: "encrypted extent payload truncated" }
         }
         let aad = build_extent_aad(hdr.vol_hash, hdr.lba, hdr.codec, hdr.plain_len)
         let decrypted = crypto_aead_open(
-            s.cluster_key.view_of(),
+            cluster_key,
             enc_slice[0u64..12u64],
             aad.view_of(),
             enc_slice[12u64..enc_slice.len()],
-        ) catch {
-            EngineError { code, message } => {
-                s.checksum_errors = s.checksum_errors + 1u64
-                fail EngineError { code: code, message: message }
-            }
-        }
-        decompress_extent(hdr.codec, decrypted.view_of(), hdr.plain_len.to_u64(), mut s.scratch) catch {
-            EngineError { code, message } => {
-                s.checksum_errors = s.checksum_errors + 1u64
-                fail EngineError { code: code, message: message }
-            }
-        }
+        )?
+        decompress_extent(hdr.codec, decrypted.view_of(), hdr.plain_len.to_u64(), mut scratch)?
     } else {
         decompress_extent(
             hdr.codec,
-            s.raw_io_buf.view_of()[EXTENT_HEADER_LEN..total_len],
+            raw_io_buf.view_of()[EXTENT_HEADER_LEN..total_len],
             hdr.plain_len.to_u64(),
-            mut s.scratch,
-        ) catch {
-            EngineError { code, message } => {
-                s.checksum_errors = s.checksum_errors + 1u64
-                fail EngineError { code: code, message: message }
-            }
-        }
+            mut scratch,
+        )?
     }
     let got_hash = data_xxh64(plain.view_of())
     if got_hash != hdr.data_xxh64 || got_hash != eref.data_xxh64 {
-        s.checksum_errors = s.checksum_errors + 1u64
         fail EngineError {
             code: "bitrot",
             message: "xxh64 mismatch on seg=${eref.seg_id} off=${eref.offset}: got ${got_hash}, want ${eref.data_xxh64}",
         }
     }
     plain
+}
+
+/// Reads and verifies one logical extent directly from storage without using cache (used by scrub).
+priv fn PoolStore.read_extent_from_disk(mut s: PoolStore, eref: ExtentRef) -> Vec<u8> needs { IchorSys } fails { EngineError } {
+    if eref.codec == CODEC_ZERO {
+        return make_zero_vec(s.extent_size)
+    }
+    let (seg_fd, seg_slot_off) = s.segment_fd_offset(eref.seg_id)?
+    let res = try read_and_verify_extent_unlocked(
+        seg_fd,
+        seg_slot_off,
+        eref,
+        s.cluster_key.view_of(),
+        mut s.raw_io_buf,
+        mut s.scratch,
+    )
+    match res {
+        .Ok(plain) => plain,
+        .Err(err) => {
+            s.checksum_errors = s.checksum_errors + 1u64
+            fail err
+        }
+    }
+}
+
+/// Tracks active lock-free disk readers so background GC never closes or reuses
+/// a segment slot while a reader is executing `pread` outside the pool mutex.
+pub fn PoolStore.begin_unlocked_read(mut s: PoolStore) {
+    s.active_readers = s.active_readers + 1u64
+}
+
+pub fn PoolStore.end_unlocked_read(mut s: PoolStore) {
+    if s.active_readers > 0u64 {
+        s.active_readers = s.active_readers - 1u64
+    }
+}
+
+/// Warms the bounded verified extent cache with an extent read outside the mutex.
+pub fn PoolStore.cache_insert_verified(mut s: PoolStore, cache_key: u64, move plain: Vec<u8>) {
+    s.cache_insert(cache_key, move plain)
+}
+
+/// Resolves segment fd + slot offset for an arbitrary ExtentRef (used by lock-free scrub).
+pub fn PoolStore.resolve_extent_io(mut s: PoolStore, eref: ExtentRef) -> (RawFd, u64) needs { IchorSys } fails { EngineError } {
+    s.segment_fd_offset(eref.seg_id)?
 }
 
 /// Persists all dirty cached extents for `vol_id` into segments and WAL
@@ -2308,12 +2352,16 @@ pub fn PoolStore.apply_replicated_extent(
     }
 }
 
-/// Reads an arbitrary byte range from a volume into `dst`, verifying checksums.
-pub fn PoolStore.read_range(
+/// Resolves all in-memory portions (dirty cache, zeroes, clean extent cache) of a
+/// read range directly into `dst`, and appends self-contained `ExtentReadMiss` items
+/// for any extents that must be read + verified from disk outside the pool mutex.
+pub fn PoolStore.plan_read_range(
     mut s: PoolStore,
     vol_id: str,
     offset: u64,
     mut dst: [u8],
+    req_idx: u64,
+    mut misses: Vec<ExtentReadMiss>,
 ) needs { IchorSys } fails { EngineError } {
     let vol_size = match s.volumes.get_view(vol_id) {
         .Some(v) => v.size_bytes,
@@ -2363,15 +2411,39 @@ pub fn PoolStore.read_range(
                             hit_clean = true
                         }
                         if !hit_clean {
-                            let plain = s.read_extent_from_disk(eref)?
-                            fast_memcpy(mut dst, cursor, plain.view_of(), in_ext, chunk)
-                            s.cache_insert(cache_key, move plain)
+                            let (seg_fd, seg_slot_off) = s.segment_fd_offset(eref.seg_id)?
+                            misses.push(ExtentReadMiss {
+                                req_idx: req_idx,
+                                dst_off: cursor,
+                                in_ext: in_ext,
+                                chunk: chunk,
+                                seg_fd: seg_fd,
+                                seg_slot_off: seg_slot_off,
+                                eref: eref,
+                                cache_key: cache_key,
+                            })
                         }
                     }
                 }
             }
         }
         cursor = cursor + chunk
+    }
+}
+
+/// Reads an arbitrary byte range from a volume into `dst`, verifying checksums.
+pub fn PoolStore.read_range(
+    mut s: PoolStore,
+    vol_id: str,
+    offset: u64,
+    mut dst: [u8],
+) needs { IchorSys } fails { EngineError } {
+    let misses: Vec<ExtentReadMiss> = []
+    s.plan_read_range(vol_id, offset, mut dst, 0u64, mut misses)?
+    for m in misses {
+        let plain = s.read_extent_from_disk(m.eref)?
+        fast_memcpy(mut dst, m.dst_off, plain.view_of(), m.in_ext, m.chunk)
+        s.cache_insert(m.cache_key, move plain)
     }
     s.reads_total = s.reads_total + 1u64
 }
@@ -2850,6 +2922,9 @@ pub fn PoolStore.finish_gc_victim(
     }
     // Flush relocated data + WAL before unlinking or releasing old segment slot
     s.flush()?
+    if s.active_readers > 0u64 {
+        return (extra, 0u64)
+    }
     let reclaimed: u64 = 0u64
     if s.segments.remove(vsid) is .Some(old_seg) {
         reclaimed = old_seg.total_bytes

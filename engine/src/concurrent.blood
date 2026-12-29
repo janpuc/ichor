@@ -1056,7 +1056,138 @@ priv fn try_self_heal_range_from_peers(
     fail last_err
 }
 
-/// Concurrent local read with automatic replica bitrot self-healing.
+/// One lock-free extent read task dispatched to the parallel read worker pool.
+@derive(Copy, Eq)
+pub struct ReadMissJob {
+    pub miss_idx: u64
+    pub seg_fd: RawFd
+    pub seg_slot_off: u64
+    pub eref: ExtentRef
+    pub cache_key: u64
+}
+
+/// Completed extent read returned by a parallel read worker.
+pub struct ReadMissResult {
+    pub miss_idx: u64
+    pub cache_key: u64
+    pub data: Result<Vec<u8>, EngineError>
+}
+
+/// Persistent lock-free disk read + CRC32C + AEAD + zstd + xxHash64 worker.
+/// Each worker owns its own `raw_io_buf` and `CodecScratch` (zero per-I/O heap
+/// allocation) and executes completely outside `dm`.
+pub fn run_read_worker(
+    req_ch: view std.sync.Channel<ReadMissJob>,
+    resp_ch: view std.sync.Channel<ReadMissResult>,
+    key: [u8],
+) needs { IchorSys } {
+    let raw_io_buf = make_zero_vec(70000u64)
+    let scratch = CodecScratch.new()
+    let running = true
+    while running {
+        match (try req_ch.recv()) {
+            .Ok(job) => {
+                let res = try read_and_verify_extent_unlocked(
+                    job.seg_fd,
+                    job.seg_slot_off,
+                    job.eref,
+                    key,
+                    mut raw_io_buf,
+                    mut scratch,
+                )
+                let _ = resp_ch.send(ReadMissResult {
+                    miss_idx: job.miss_idx,
+                    cache_key: job.cache_key,
+                    data: move res,
+                })
+            }
+            .Err(_) => running = false,
+        }
+    }
+}
+
+/// Core lock-free read: resolves dirty/zero/cache hits under a brief `dm` lock,
+/// executes all disk `pread` + CRC32C + AEAD + zstd + xxHash64 completely outside
+/// `dm`, then warms the cache and updates stats under a brief `dm` lock.
+priv fn read_range_unlocked(
+    dm: view std.sync.Mutex<EngineDaemon>,
+    vol_id: str,
+    off: u64,
+    len: u64,
+    key: [u8],
+    mut raw_io_buf: Vec<u8>,
+    mut scratch: CodecScratch,
+) -> Vec<u8> needs { IchorSys } fails { EngineError } {
+    let t0 = monotonic_ns()
+    let plan_res: Result<(Vec<u8>, Vec<ExtentReadMiss>), EngineError> = dm.with { mut d =>
+        try {
+            let buf = make_zero_vec(len)
+            let misses: Vec<ExtentReadMiss> = []
+            d.store.plan_read_range(vol_id, off, mut buf.view_of_mut(), 0u64, mut misses)?
+            if misses.is_empty() {
+                d.store.reads_total = d.store.reads_total + 1u64
+                d.read_hist.observe(elapsed_ns(monotonic_ns(), t0) / 1000u64)
+            } else {
+                d.store.begin_unlocked_read()
+            }
+            (move buf, move misses)
+        }
+    }
+    let planned = match plan_res { .Ok(v) => v, .Err(e) => fail e }
+    let buf = planned.0
+    let misses = planned.1
+    if misses.is_empty() {
+        return buf
+    }
+
+    let warmed_keys: Vec<u64> = Vec.with_capacity<u64>(misses.len())
+    let warmed_vals: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(misses.len())
+    let read_err: Option<EngineError> = .None
+    for m in misses {
+        let r = try read_and_verify_extent_unlocked(
+            m.seg_fd,
+            m.seg_slot_off,
+            m.eref,
+            key,
+            mut raw_io_buf,
+            mut scratch,
+        )
+        match r {
+            .Ok(plain) => {
+                fast_memcpy(mut buf.view_of_mut(), m.dst_off, plain.view_of(), m.in_ext, m.chunk)
+                warmed_keys.push(m.cache_key)
+                warmed_vals.push(move plain)
+            }
+            .Err(err) => {
+                read_err = .Some(err)
+                break
+            }
+        }
+    }
+
+    let ok_flag = read_err.is_none()
+    let dt_us = elapsed_ns(monotonic_ns(), t0) / 1000u64
+    let wcnt = warmed_keys.len()
+    dm.with { mut d =>
+        d.store.end_unlocked_read()
+        for wi in 0u64..wcnt {
+            d.store.cache_insert_verified(warmed_keys[wi], copy_slice_vec(warmed_vals[wi].view_of()))
+        }
+        if ok_flag {
+            d.store.reads_total = d.store.reads_total + 1u64
+            d.read_hist.observe(dt_us)
+        } else {
+            d.store.checksum_errors = d.store.checksum_errors + 1u64
+        }
+    }
+
+    if read_err is .Some(err) {
+        fail err
+    }
+    buf
+}
+
+/// Concurrent local read with lock-free disk/zstd execution and automatic replica bitrot self-healing.
 pub fn read_volume_concurrent_keyed(
     dm: view std.sync.Mutex<EngineDaemon>,
     vol_id: str,
@@ -1064,17 +1195,11 @@ pub fn read_volume_concurrent_keyed(
     len: u64,
     key: [u8],
 ) -> Vec<u8> needs { IchorSys } fails { EngineError } {
-    let rres = dm.with { mut d =>
-        try {
-            let t0 = monotonic_ns()
-            let buf = make_zero_vec(len)
-            d.store.read_range(vol_id, off, mut buf.view_of_mut())?
-            d.read_hist.observe(elapsed_ns(monotonic_ns(), t0) / 1000u64)
-            buf
-        }
-    }
+    let raw_io_buf = make_zero_vec(70000u64)
+    let scratch = CodecScratch.new()
+    let rres = try read_range_unlocked(dm, vol_id, off, len, key, mut raw_io_buf, mut scratch)
     match rres {
-        .Ok(b) => b,
+        .Ok(buf) => buf,
         .Err(err) => {
             if err.code == "bitrot" || err.code == "corrupt" {
                 try_self_heal_range_from_peers(dm, vol_id, off, len, key)?
@@ -1085,29 +1210,22 @@ pub fn read_volume_concurrent_keyed(
     }
 }
 
-priv fn read_volume_to_ublk_locked(
+priv fn read_volume_to_ublk_unlocked(
     dm: view std.sync.Mutex<EngineDaemon>,
     vol_id: str,
     off: u64,
     len: u64,
     handle: u64,
     tag: u16,
+    mut raw_io_buf: Vec<u8>,
+    mut scratch: CodecScratch,
     key: [u8],
 ) needs { IchorSys } fails { EngineError } {
-    let rres = dm.with { mut d =>
-        try {
-            if len > d.ublk_read_buf.len() {
-                d.ublk_read_buf = make_zero_vec(len)
-            }
-            let t0 = monotonic_ns()
-            let rslice = d.ublk_read_buf.view_of_mut()
-            d.store.read_range(vol_id, off, mut rslice[0u64..len])?
-            d.read_hist.observe(elapsed_ns(monotonic_ns(), t0) / 1000u64)
-            ublk_write_buf_raw(handle, tag, d.ublk_read_buf.view_of()[0u64..len])?
-        }
-    }
+    let rres = try read_range_unlocked(dm, vol_id, off, len, key, mut raw_io_buf, mut scratch)
     match rres {
-        .Ok(_) => {},
+        .Ok(buf) => {
+            ublk_write_buf_raw(handle, tag, buf.view_of())?
+        }
         .Err(err) => {
             if err.code == "bitrot" || err.code == "corrupt" {
                 let healed = try_self_heal_range_from_peers(dm, vol_id, off, len, key)?
@@ -1119,20 +1237,16 @@ priv fn read_volume_to_ublk_locked(
     }
 }
 
-priv fn read_volume_locked(
+priv fn read_volume_unlocked(
     dm: view std.sync.Mutex<EngineDaemon>,
     vol_id: str,
     off: u64,
     len: u64,
+    key: [u8],
 ) -> Vec<u8> needs { IchorSys } fails { EngineError } {
-    let rres = dm.with { mut d =>
-        try {
-            let buf = make_zero_vec(len)
-            d.read_volume(vol_id, off, mut buf.view_of_mut())?
-            buf
-        }
-    }
-    match rres { .Ok(b) => b, .Err(e) => fail e }
+    let raw_io_buf = make_zero_vec(70000u64)
+    let scratch = CodecScratch.new()
+    read_range_unlocked(dm, vol_id, off, len, key, mut raw_io_buf, mut scratch)?
 }
 
 priv fn has_volume_locked(dm: view std.sync.Mutex<EngineDaemon>, vol_id: str) -> bool {
@@ -1386,7 +1500,7 @@ priv fn dispatch_repl_frame_concurrent(
             let vol_id = read_len_str(mut r)?
             let off = r.u64_le() ?? 0u64
             let len = (r.u32_le() ?? 0u32).to_u64()
-            read_volume_locked(dm, vol_id, off, len)?
+            read_volume_unlocked(dm, vol_id, off, len, key)?
         }
         return match op_res {
             .Ok(buf) => (try write_repl_frame_keyed(cfd, req.op, REPL_STATUS_OK, req.req_id, req.epoch, buf.view_of(), key)).is_ok(),
@@ -1648,11 +1762,126 @@ pub fn compact_gc_incremental_concurrent(
         }
     }
 
+    // Wait briefly for any in-flight lock-free disk readers to finish before
+    // unlinking a dir segment or recycling a block segment slot.
+    let wait_tries: u64 = 0u64
+    while wait_tries < 50u64 {
+        let busy = dm.with { mut d => d.store.active_readers > 0u64 }
+        if !busy {
+            break
+        }
+        let _ = try std.tasks.sleep(std.time.millis(2))
+        wait_tries = wait_tries + 1u64
+    }
     let fin_res: Result<(u64, u64), EngineError> = dm.with { mut d =>
-        try d.store.finish_gc_victim(vsid, true)
+        if d.store.active_readers > 0u64 {
+            Result.Ok((0u64, 0u64))
+        } else {
+            try d.store.finish_gc_victim(vsid, true)
+        }
     }
     let _ = match move fin_res { .Ok(pair) => pair, .Err(e) => fail e }
     true
+}
+
+/// Lock-free online bitrot scrub: snapshots live extents in micro-batches of 64
+/// under `dm`, verifies `pread` + CRC32C + AEAD + zstd + xxHash64 completely
+/// outside `dm`, and yields 2 ms between batches so live ublk I/O never stalls.
+pub fn scrub_all_concurrent(
+    dm: view std.sync.Mutex<EngineDaemon>,
+    key: [u8],
+) -> ScrubReport needs { IchorSys, std.tasks.Tasks } {
+    let vol_names: Vec<str> = dm.with { mut d =>
+        let _ = try d.store.flush_all_dirty()
+        let names: Vec<str> = []
+        for vn in d.store.volumes.keys_view() {
+            names.push(vn.clone())
+        }
+        names
+    }
+    let checked: u64 = 0u64
+    let bytes: u64 = 0u64
+    let errs: u64 = 0u64
+    let raw_io_buf = make_zero_vec(70000u64)
+    let scratch = CodecScratch.new()
+
+    for vn in vol_names {
+        if is_stopping_locked(dm) || stop_requested() {
+            break
+        }
+        let refs: Vec<ExtentRef> = dm.with { mut d =>
+            let out: Vec<ExtentRef> = []
+            if d.store.volumes.get_view(vn) is .Some(v) {
+                for lba in v.extents.keys_view() {
+                    if v.extents.lookup(lba) is .Some(er) {
+                        out.push(er)
+                    }
+                }
+            }
+            out
+        }
+        let idx: u64 = 0u64
+        while idx < refs.len() {
+            if is_stopping_locked(dm) || stop_requested() {
+                break
+            }
+            let end = if idx + 64u64 < refs.len() { idx + 64u64 } else { refs.len() }
+            let batch: Vec<(RawFd, u64, ExtentRef)> = dm.with { mut d =>
+                let items: Vec<(RawFd, u64, ExtentRef)> = Vec.with_capacity<(RawFd, u64, ExtentRef)>(end - idx)
+                let k = idx
+                while k < end {
+                    let er = refs[k]
+                    if er.codec != CODEC_ZERO {
+                        if (try d.store.resolve_extent_io(er)) is .Ok(io) {
+                            items.push((io.0, io.1, er))
+                        }
+                    } else {
+                        items.push((RawFd { raw: -1 }, 0u64, er))
+                    }
+                    k = k + 1u64
+                }
+                if !items.is_empty() {
+                    d.store.begin_unlocked_read()
+                }
+                items
+            }
+            let batch_errs: u64 = 0u64
+            for item in batch {
+                let er = item.2
+                checked = checked + 1u64
+                bytes = bytes + er.plain_len.to_u64()
+                if er.codec != CODEC_ZERO {
+                    let r = try read_and_verify_extent_unlocked(
+                        item.0,
+                        item.1,
+                        er,
+                        key,
+                        mut raw_io_buf,
+                        mut scratch,
+                    )
+                    if r.is_err() {
+                        batch_errs = batch_errs + 1u64
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                dm.with { mut d =>
+                    d.store.end_unlocked_read()
+                    d.store.checksum_errors = d.store.checksum_errors + batch_errs
+                }
+            }
+            errs = errs + batch_errs
+            idx = end
+            if idx < refs.len() {
+                let _ = try std.tasks.sleep(std.time.millis(2))
+            }
+        }
+    }
+    ScrubReport {
+        extents_checked: checked,
+        bytes_checked: bytes,
+        errors_found: errs,
+    }
 }
 
 /// Off-lock dir-pool WAL checkpoint: snapshots live metadata under a brief lock,
@@ -1776,7 +2005,7 @@ pub fn serve_ipc_routed(
     ublk_req_ch: view std.sync.Channel<str>,
     ublk_resp_ch: view std.sync.Channel<str>,
     key: [u8],
-) needs { IchorSys } {
+) needs { IchorSys, std.tasks.Tasks } {
     let buf = std.bytes.Bytes.new()
     let chunk: [u8; 4096] = [0; 4096]
     let handled = false
@@ -1813,6 +2042,10 @@ pub fn serve_ipc_routed(
                     }
                 } else if trimmed.contains("\"resync_peer\"") {
                     handle_resync_ipc_concurrent(dm, trimmed, key)
+                } else if trimmed.contains("\"scrub\"") {
+                    let rep = scrub_all_concurrent(dm, key)
+                    dm.with { mut d => d.scrubs_total = d.scrubs_total + 1u64 }
+                    ok_json("{\"extents_checked\":${rep.extents_checked},\"bytes_checked\":${rep.bytes_checked},\"errors_found\":${rep.errors_found}}")
                 } else {
                     dm.with { mut d => d.handle_ipc_request(trimmed) }
                 }
@@ -1956,6 +2189,8 @@ priv fn service_ublk_io_concurrent(
     remote_port: u16,
     req: UblkRequest,
     mut io_buf: [u8],
+    mut raw_io_buf: Vec<u8>,
+    mut scratch: CodecScratch,
     key: [u8],
 ) -> i32 needs { IchorSys } {
     let is_remote = !remote_host.is_empty() && remote_port > 0u16
@@ -1967,7 +2202,17 @@ priv fn service_ublk_io_concurrent(
                 let data = remote_read_concurrent(dm, remote_host, remote_port, vol_id, req.offset, req.len, key)?
                 ublk_write_buf_raw(handle, req.tag, data.view_of())?
             } else {
-                read_volume_to_ublk_locked(dm, vol_id, req.offset, len_u64, handle, req.tag, key)?
+                read_volume_to_ublk_unlocked(
+                    dm,
+                    vol_id,
+                    req.offset,
+                    len_u64,
+                    handle,
+                    req.tag,
+                    mut raw_io_buf,
+                    mut scratch,
+                    key,
+                )?
             }
         }
         return match res {
@@ -2033,10 +2278,231 @@ priv fn service_ublk_io_concurrent(
     -95
 }
 
+/// Executes a contiguous batch of `>= 2` local `UBLK_OP_READ` requests using ONE
+/// brief `dm` lock to plan all reads, then dispatches all cache misses in parallel
+/// across the lock-free read worker pool (with Lane 5 also stealing from the queue
+/// so it can never deadlock even on 1-core hosts), then writes all tag buffers and
+/// queues commits in one pass.
+priv fn service_local_ublk_read_batch(
+    dm: view std.sync.Mutex<EngineDaemon>,
+    entry: UblkPollEntry,
+    reqs: [UblkRequest],
+    read_req_ch: view std.sync.Channel<ReadMissJob>,
+    read_resp_ch: view std.sync.Channel<ReadMissResult>,
+    mut raw_io_buf: Vec<u8>,
+    mut scratch: CodecScratch,
+    key: [u8],
+) -> u32 needs { IchorSys } {
+    let n = reqs.len()
+    let t0 = monotonic_ns()
+    let planned = dm.with { mut d =>
+        let obufs: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(n)
+        let rerrs: Vec<Option<EngineError>> = Vec.with_capacity<Option<EngineError>>(n)
+        let mlist: Vec<ExtentReadMiss> = []
+        let ok_cnt: u64 = 0u64
+        for i in 0u64..n {
+            let r = reqs[i]
+            let b = make_zero_vec(r.len.to_u64())
+            let pr = try d.store.plan_read_range(
+                entry.vol_id,
+                r.offset,
+                mut b.view_of_mut(),
+                i,
+                mut mlist,
+            )
+            obufs.push(move b)
+            match pr {
+                .Ok(_) => {
+                    rerrs.push(.None)
+                    ok_cnt = ok_cnt + 1u64
+                }
+                .Err(e) => rerrs.push(.Some(e)),
+            }
+        }
+        let has_m = if mlist.is_empty() {
+            d.store.reads_total = d.store.reads_total + ok_cnt
+            let dt_us = elapsed_ns(monotonic_ns(), t0) / 1000u64
+            for _ in 0u64..ok_cnt {
+                d.read_hist.observe(dt_us)
+            }
+            false
+        } else {
+            d.store.begin_unlocked_read()
+            true
+        }
+        (move obufs, move rerrs, move mlist, has_m)
+    }
+    let out_bufs = planned.0
+    let req_errs = planned.1
+    let misses = planned.2
+    let has_misses = planned.3
+
+    if has_misses {
+        let mtotal = misses.len()
+        let warmed_keys: Vec<u64> = Vec.with_capacity<u64>(mtotal)
+        let warmed_vals: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(mtotal)
+        let csum_errs: u64 = 0u64
+        // Process in chunks of <= 32 so bounded channel (cap 64) send never blocks.
+        let base: u64 = 0u64
+        while base < mtotal {
+            let end = if base + 32u64 < mtotal { base + 32u64 } else { mtotal }
+            let dispatched: u64 = 0u64
+            let k = base
+            while k < end {
+                let m = misses[k]
+                let sres = read_req_ch.send(ReadMissJob {
+                    miss_idx: k,
+                    seg_fd: m.seg_fd,
+                    seg_slot_off: m.seg_slot_off,
+                    eref: m.eref,
+                    cache_key: m.cache_key,
+                })
+                if sres.is_ok() {
+                    dispatched = dispatched + 1u64
+                } else {
+                    let r = try read_and_verify_extent_unlocked(
+                        m.seg_fd,
+                        m.seg_slot_off,
+                        m.eref,
+                        key,
+                        mut raw_io_buf,
+                        mut scratch,
+                    )
+                    match r {
+                        .Ok(plain) => {
+                            fast_memcpy(mut out_bufs[m.req_idx].view_of_mut(), m.dst_off, plain.view_of(), m.in_ext, m.chunk)
+                            warmed_keys.push(m.cache_key)
+                            warmed_vals.push(move plain)
+                        }
+                        .Err(e) => {
+                            csum_errs = csum_errs + 1u64
+                            if req_errs[m.req_idx].is_none() {
+                                req_errs[m.req_idx] = .Some(e)
+                            }
+                        }
+                    }
+                }
+                k = k + 1u64
+            }
+
+            let done: u64 = 0u64
+            while done < dispatched {
+                // Work-stealing: Lane 5 helps execute queued misses inline so even
+                // with 0 idle worker threads this loop makes guaranteed progress.
+                match read_req_ch.try_recv() {
+                    .Ok(job) => {
+                        let m = misses[job.miss_idx]
+                        let r = try read_and_verify_extent_unlocked(
+                            job.seg_fd,
+                            job.seg_slot_off,
+                            job.eref,
+                            key,
+                            mut raw_io_buf,
+                            mut scratch,
+                        )
+                        match r {
+                            .Ok(plain) => {
+                                fast_memcpy(mut out_bufs[m.req_idx].view_of_mut(), m.dst_off, plain.view_of(), m.in_ext, m.chunk)
+                                warmed_keys.push(m.cache_key)
+                                warmed_vals.push(move plain)
+                            }
+                            .Err(e) => {
+                                csum_errs = csum_errs + 1u64
+                                if req_errs[m.req_idx].is_none() {
+                                    req_errs[m.req_idx] = .Some(e)
+                                }
+                            }
+                        }
+                        done = done + 1u64
+                    }
+                    .Err(_) => {
+                        match (try read_resp_ch.recv()) {
+                            .Ok(res) => {
+                                let m = misses[res.miss_idx]
+                                match res.data {
+                                    .Ok(plain) => {
+                                        fast_memcpy(mut out_bufs[m.req_idx].view_of_mut(), m.dst_off, plain.view_of(), m.in_ext, m.chunk)
+                                        warmed_keys.push(res.cache_key)
+                                        warmed_vals.push(move plain)
+                                    }
+                                    .Err(e) => {
+                                        csum_errs = csum_errs + 1u64
+                                        if req_errs[m.req_idx].is_none() {
+                                            req_errs[m.req_idx] = .Some(e)
+                                        }
+                                    }
+                                }
+                                done = done + 1u64
+                            }
+                            .Err(_) => break,
+                        }
+                    }
+                }
+            }
+            base = end
+        }
+
+        let dt_us = elapsed_ns(monotonic_ns(), t0) / 1000u64
+        let ok_reads: u64 = 0u64
+        for i in 0u64..n {
+            if req_errs[i].is_none() {
+                ok_reads = ok_reads + 1u64
+            }
+        }
+        let wcnt = warmed_keys.len()
+        dm.with { mut d =>
+            d.store.end_unlocked_read()
+            for wi in 0u64..wcnt {
+                d.store.cache_insert_verified(warmed_keys[wi], copy_slice_vec(warmed_vals[wi].view_of()))
+            }
+            d.store.checksum_errors = d.store.checksum_errors + csum_errs
+            d.store.reads_total = d.store.reads_total + ok_reads
+            for _ in 0u64..ok_reads {
+                d.read_hist.observe(dt_us)
+            }
+        }
+    }
+
+    let queued: u32 = 0u32
+    for i in 0u64..n {
+        let r = reqs[i]
+        let res_code: i32 = match req_errs[i] {
+            .None => {
+                match (try ublk_write_buf_raw(entry.handle, r.tag, out_bufs[i].view_of())) {
+                    .Ok(_) => r.len.to_i32(),
+                    .Err(_) => -5,
+                }
+            }
+            .Some(err) => {
+                if err.code == "bitrot" || err.code == "corrupt" {
+                    let hres = try {
+                        let healed = try_self_heal_range_from_peers(dm, entry.vol_id, r.offset, r.len.to_u64(), key)?
+                        ublk_write_buf_raw(entry.handle, r.tag, healed.view_of())?
+                    }
+                    match hres {
+                        .Ok(_) => r.len.to_i32(),
+                        .Err(_) => -5,
+                    }
+                } else {
+                    -5
+                }
+            }
+        }
+        if (try ublk_commit_queue_raw(entry.handle, r.tag, res_code)).is_ok() {
+            queued = queued + 1u32
+        }
+    }
+    queued
+}
+
 pub fn drain_ublk_entry_concurrent(
     dm: view std.sync.Mutex<EngineDaemon>,
     entry: UblkPollEntry,
     mut io_buf: [u8],
+    mut raw_io_buf: Vec<u8>,
+    mut scratch: CodecScratch,
+    read_req_ch: view std.sync.Channel<ReadMissJob>,
+    read_resp_ch: view std.sync.Channel<ReadMissResult>,
     key: [u8],
 ) -> u64 needs { IchorSys } {
     let is_remote = !entry.remote_host.is_empty() && entry.remote_port > 0u16
@@ -2044,9 +2510,8 @@ pub fn drain_ublk_entry_concurrent(
     // head-of-line block local ublk devices sharing Lane 5, and commit slow,
     // remote, FLUSH, or FUA ops immediately instead of delaying completions.
     let max_ops: u64 = if is_remote { 4u64 } else { 32u64 }
-    let handled: u64 = 0u64
-    let queued: u32 = 0u32
-    while handled < max_ops {
+    let polled: Vec<UblkRequest> = Vec.with_capacity<UblkRequest>(max_ops)
+    while polled.len() < max_ops {
         let tag: u16 = 0u16
         let op: u32 = 0u32
         let flags: u32 = 0u32
@@ -2056,7 +2521,42 @@ pub fn drain_ublk_entry_concurrent(
         if rc != 1 {
             break
         }
-        let req = UblkRequest { tag: tag, op: op, flags: flags, offset: off, len: len }
+        polled.push(UblkRequest { tag: tag, op: op, flags: flags, offset: off, len: len })
+    }
+    if polled.is_empty() {
+        return 0u64
+    }
+
+    let queued: u32 = 0u32
+    let idx: u64 = 0u64
+    while idx < polled.len() {
+        if !is_remote && polled[idx].op == UBLK_OP_READ {
+            let run_end = idx + 1u64
+            while run_end < polled.len() && polled[run_end].op == UBLK_OP_READ {
+                run_end = run_end + 1u64
+            }
+            if run_end - idx >= 2u64 {
+                let added = service_local_ublk_read_batch(
+                    dm,
+                    entry,
+                    polled.view_of()[idx..run_end],
+                    read_req_ch,
+                    read_resp_ch,
+                    mut raw_io_buf,
+                    mut scratch,
+                    key,
+                )
+                queued = queued + added
+                if queued >= 8u32 {
+                    let _ = try ublk_submit_commits_raw(entry.handle, queued)
+                    queued = 0u32
+                }
+                idx = run_end
+                continue
+            }
+        }
+
+        let req = polled[idx]
         let res_code = service_ublk_io_concurrent(
             dm,
             entry.vol_id,
@@ -2065,9 +2565,11 @@ pub fn drain_ublk_entry_concurrent(
             entry.remote_port,
             req,
             mut io_buf,
+            mut raw_io_buf,
+            mut scratch,
             key,
         )
-        let qres = try ublk_commit_queue_raw(entry.handle, tag, res_code)
+        let qres = try ublk_commit_queue_raw(entry.handle, req.tag, res_code)
         if qres.is_ok() {
             queued = queued + 1u32
             if is_remote || req.op == UBLK_OP_FLUSH || req.is_fua() || queued >= 8u32 {
@@ -2075,12 +2577,12 @@ pub fn drain_ublk_entry_concurrent(
                 queued = 0u32
             }
         }
-        handled = handled + 1u64
+        idx = idx + 1u64
     }
     if queued > 0u32 {
         let _ = try ublk_submit_commits_raw(entry.handle, queued)
     }
-    handled
+    polled.len()
 }
 
 /// Snapshots the active ublk poll table (called on startup and after attach/detach/delete).

@@ -1012,3 +1012,118 @@ test "strict sync write rolls back local extents on fenced failure and degraded 
         match res { .Ok(_) => {}, .Err(e) => fail e }
     }
 }
+
+priv fn plan_batch_for_test(
+    dm: view std.sync.Mutex<EngineDaemon>,
+    vol_id: str,
+    esz: u64,
+    count: u64,
+) -> Vec<ExtentReadMiss> needs { IchorSys } {
+    dm.with { mut d =>
+        d.store.trim_idle_caches()
+        let m: Vec<ExtentReadMiss> = []
+        let tmp_buf = make_zero_vec(esz)
+        for i in 0u64..count {
+            let _ = try d.store.plan_read_range(vol_id, i * esz, mut tmp_buf.view_of_mut(), i, mut m)
+        }
+        d.store.begin_unlocked_read()
+        m
+    }
+}
+
+priv fn end_read_for_test(dm: view std.sync.Mutex<EngineDaemon>) {
+    dm.with { mut d => d.store.end_unlocked_read() }
+}
+
+test "lock-free parallel read workers and lock-free scrub preserve integrity and release active_readers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, IchorSys } {
+        let tmp = std.r#test.TempDir.with_prefix("ichor-lockfree-read-")?
+        defer { let _ = try tmp.close() }
+        let d = EngineDaemon.open("p", "${tmp.path()}/pool", "dir", DEFAULT_EXTENT_SIZE, 4194304u64)?
+        let key_hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+        d.set_cluster_key(key_hex)
+        let key32 = copy_slice_vec(d.cluster_key.view_of())
+
+        let esz = DEFAULT_EXTENT_SIZE.to_u64()
+        let num_ext: u64 = 16u64
+        d.store.create_volume("lf-vol", num_ext * esz, REPL_LOCAL, true)?
+
+        let expected_hashes: Vec<u64> = []
+        for i in 0u64..num_ext {
+            let blk = make_pseudo_random(esz, 7000u64 + i)
+            expected_hashes.push(data_xxh64(blk.view_of()))
+            d.store.write_range("lf-vol", i * esz, blk.view_of(), false)?
+        }
+        d.store.flush()?
+        // Evict cache so reads must execute full disk pread + CRC32C + zstd + xxHash64
+        d.store.trim_idle_caches()
+
+        let dm = std.sync.Mutex.new(move d)
+        let req_ch = std.sync.Channel.new<ReadMissJob>(64u64)
+        let resp_ch = std.sync.Channel.new<ReadMissResult>(64u64)
+
+        let res = scope {
+            let w0 = fork { run_read_worker(req_ch, resp_ch, key32.view_of()) }
+            let w1 = fork { run_read_worker(req_ch, resp_ch, key32.view_of()) }
+            let r1 = fork {
+                for i in 0u64..num_ext {
+                    let got = read_volume_concurrent_keyed(dm, "lf-vol", i * esz, esz, key32.view_of())?
+                    assert data_xxh64(got.view_of()) == expected_hashes[i]
+                }
+            }
+            let r2 = fork {
+                // Concurrent lock-free scrub while r1 is reading
+                let rep = scrub_all_concurrent(dm, key32.view_of())
+                assert rep.extents_checked >= num_ext
+                assert rep.errors_found == 0u64
+            }
+            let r3 = fork {
+                // Direct parallel worker pool dispatch verification
+                let misses = plan_batch_for_test(dm, "lf-vol", esz, 8u64)
+                assert misses.len() == 8u64
+                for i in 0u64..misses.len() {
+                    let m = misses[i]
+                    let _ = req_ch.send(ReadMissJob {
+                        miss_idx: i,
+                        seg_fd: m.seg_fd,
+                        seg_slot_off: m.seg_slot_off,
+                        eref: m.eref,
+                        cache_key: m.cache_key,
+                    })
+                }
+                let got_cnt: u64 = 0u64
+                while got_cnt < misses.len() {
+                    match (try resp_ch.recv()) {
+                        .Ok(rr) => {
+                            let plain = match rr.data { .Ok(v) => v, .Err(e) => fail e }
+                            let idx = misses[rr.miss_idx].req_idx
+                            assert data_xxh64(plain.view_of()) == expected_hashes[idx]
+                            got_cnt = got_cnt + 1u64
+                        }
+                        .Err(_) => fail EngineError { code: "closed", message: "worker channel closed" },
+                    }
+                }
+                end_read_for_test(dm)
+            }
+
+            let j1 = std.tasks.Task.join(move r1)
+            let j2 = std.tasks.Task.join(move r2)
+            let j3 = std.tasks.Task.join(move r3)
+            std.sync.Channel.close(req_ch)
+            std.sync.Channel.close(resp_ch)
+            let _ = std.tasks.Task.join_ok(move w0)
+            let _ = std.tasks.Task.join_ok(move w1)
+            (j1, j2, j3)
+        }
+
+        std.sync.Channel.release(move req_ch)
+        std.sync.Channel.release(move resp_ch)
+
+        let d_end = std.sync.Mutex.into_inner(move dm)
+        assert d_end.store.active_readers == 0u64
+        defer { d_end.store.close() }
+        match res.0 { .Ok(_) => {}, .Err(e) => fail e }
+        match res.1 { .Ok(_) => {}, .Err(e) => fail e }
+        match res.2 { .Ok(_) => {}, .Err(e) => fail e }
+    }
+}
