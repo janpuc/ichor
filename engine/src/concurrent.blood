@@ -224,13 +224,46 @@ priv fn mark_peer_dirty_locked(
     log_repl_err_throttled(dm, "vol=${vol_id} peer=${host}:${port} err=${reason}")
 }
 
-priv fn retry_backoff(attempt: u64) needs { IchorSys } {
-    if attempt > 1u64 {
-        sleep_ms(250u64)
+pub const SYNC_RETRY_BUDGET_NS: u64 = 20000000000u64
+pub const ASYNC_RETRY_BUDGET_NS: u64 = 500000000u64
+
+/// Sleeps with capped backoff for transient network/connect errors up to
+/// `max_wait_ns`, returning false immediately on permanent/fenced errors or
+/// once the retry budget is exhausted. Lets 2-replica sync volumes and remote
+/// mounts ride cleanly through 10-15s peer engine restarts with zero -EIO.
+priv fn wait_transient_retry(
+    attempt: u64,
+    started_ns: u64,
+    max_wait_ns: u64,
+    err_code: str,
+) -> bool needs { IchorSys } {
+    if err_code == "fenced" || err_code == "not_found" || err_code == "invalid" || err_code == "auth" || err_code == "corrupt" {
+        return false
     }
+    let elapsed = monotonic_ns() - started_ns
+    if elapsed >= max_wait_ns {
+        return false
+    }
+    let step_ms: u64 = if attempt == 0u64 {
+        50u64
+    } else if attempt == 1u64 {
+        100u64
+    } else if attempt == 2u64 {
+        250u64
+    } else {
+        500u64
+    }
+    let rem_ms = (max_wait_ns - elapsed) / 1000000u64
+    if rem_ms == 0u64 {
+        return false
+    }
+    let wait_ms = if step_ms > rem_ms { rem_ms } else { step_ms }
+    sleep_ms(wait_ms)
+    true
 }
 
-/// Sends a prepared extent batch to one peer with pooled connection reuse and retry backoff.
+/// Sends a prepared extent batch to one peer with pooled connection reuse and
+/// bounded transient-network retry budget.
 priv fn send_batch_to_peer_unlocked(
     dm: view std.sync.Mutex<EngineDaemon>,
     host: str,
@@ -242,17 +275,16 @@ priv fn send_batch_to_peer_unlocked(
     batch_bytes: [u8],
     fua: bool,
     key: [u8],
-    max_attempts: u64,
+    max_wait_ns: u64,
 ) -> Result<bool, EngineError> needs { IchorSys } {
+    let t0 = monotonic_ns()
     let attempt: u64 = 0u64
     let last_err = EngineError { code: "repl", message: "peer replication send failed" }
-    while attempt < max_attempts {
-        retry_backoff(attempt)
+    while true {
         let c_res = try take_or_connect_peer_unlocked(dm, host, port, key)
         match c_res {
             .Err(e) => {
                 last_err = e
-                attempt = attempt + 1u64
             }
             .Ok(conn) => {
                 let client = conn
@@ -268,11 +300,14 @@ priv fn send_batch_to_peer_unlocked(
                     .Err(e) => {
                         client.close()
                         last_err = e
-                        attempt = attempt + 1u64
                     }
                 }
             }
         }
+        if !wait_transient_retry(attempt, t0, max_wait_ns, last_err.code) {
+            break
+        }
+        attempt = attempt + 1u64
     }
     .Err(last_err)
 }
@@ -377,7 +412,7 @@ pub fn write_volume_concurrent_keyed(
                 prep.batch_bytes.view_of(),
                 prep.fua,
                 key,
-                8u64,
+                SYNC_RETRY_BUDGET_NS,
             )
             match sres {
                 .Ok(_) => {
@@ -442,16 +477,15 @@ pub fn flush_volume_concurrent_keyed(
     let peers = info.2
     if repl_mode == REPL_SYNC {
         for peer in peers {
+            let t0 = monotonic_ns()
             let ok = false
             let attempt: u64 = 0u64
             let last_err = EngineError { code: "repl", message: "sync peer flush failed" }
-            while !ok && attempt < 8u64 {
-                retry_backoff(attempt)
+            while !ok {
                 let cres = try take_or_connect_peer_unlocked(dm, peer.host, peer.port, key)
                 match cres {
                     .Err(e) => {
                         last_err = e
-                        attempt = attempt + 1u64
                     }
                     .Ok(c) => {
                         let fr = try c.flush_replica(vol_id, epoch)
@@ -463,10 +497,15 @@ pub fn flush_volume_concurrent_keyed(
                             .Err(e) => {
                                 c.close()
                                 last_err = e
-                                attempt = attempt + 1u64
                             }
                         }
                     }
+                }
+                if !ok {
+                    if !wait_transient_retry(attempt, t0, SYNC_RETRY_BUDGET_NS, last_err.code) {
+                        break
+                    }
+                    attempt = attempt + 1u64
                 }
             }
             if !ok {
@@ -621,7 +660,7 @@ pub fn flush_async_queue_concurrent_keyed(
                         batch.batch_bytes.view_of(),
                         send_flush,
                         key,
-                        2u64,
+                        ASYNC_RETRY_BUDGET_NS,
                     )
                     match sres {
                         .Ok(_) => {
@@ -683,15 +722,14 @@ pub fn delta_resync_peer_concurrent(
     let client_opt: Option<ReplClient> = Option.None
     let remote_hashes = Map.new<u64, u64>()
     let connected = false
+    let resync_t0 = monotonic_ns()
     let attempt: u64 = 0u64
     let last_err = EngineError { code: "net", message: "resync connect failed" }
-    while !connected && attempt < 3u64 {
-        retry_backoff(attempt)
+    while !connected {
         let c_res = try take_or_connect_peer_unlocked(dm, host, port, key)
         match c_res {
             .Err(err) => {
                 last_err = err
-                attempt = attempt + 1u64
             }
             .Ok(c) => {
                 let remote_res = try {
@@ -707,10 +745,15 @@ pub fn delta_resync_peer_concurrent(
                     .Err(err) => {
                         c.close()
                         last_err = err
-                        attempt = attempt + 1u64
                     }
                 }
             }
+        }
+        if !connected {
+            if !wait_transient_retry(attempt, resync_t0, ASYNC_RETRY_BUDGET_NS, last_err.code) {
+                break
+            }
+            attempt = attempt + 1u64
         }
     }
     let client = match client_opt {
@@ -1176,7 +1219,7 @@ pub fn discard_volume_concurrent_keyed(
                     packed.0.view_of(),
                     false,
                     key,
-                    8u64,
+                    SYNC_RETRY_BUDGET_NS,
                 )
                 match sres {
                     .Ok(_) => {
@@ -1582,13 +1625,11 @@ priv fn remote_read_concurrent(
     let t0 = monotonic_ns()
     let attempt: u64 = 0u64
     let last_err = EngineError { code: "net", message: "remote read failed" }
-    while attempt < 10u64 {
-        retry_backoff(attempt)
+    while true {
         let cres = try take_or_connect_peer_unlocked(dm, host, port, key)
         match cres {
             .Err(e) => {
                 last_err = e
-                attempt = attempt + 1u64
             }
             .Ok(c) => {
                 let res = try c.remote_read(vol_id, offset, len)
@@ -1601,11 +1642,14 @@ priv fn remote_read_concurrent(
                     .Err(e) => {
                         c.close()
                         last_err = e
-                        attempt = attempt + 1u64
                     }
                 }
             }
         }
+        if !wait_transient_retry(attempt, t0, SYNC_RETRY_BUDGET_NS, last_err.code) {
+            break
+        }
+        attempt = attempt + 1u64
     }
     fail last_err
 }
@@ -1623,13 +1667,11 @@ priv fn remote_write_concurrent(
     let t0 = monotonic_ns()
     let attempt: u64 = 0u64
     let last_err = EngineError { code: "net", message: "remote write failed" }
-    while attempt < 10u64 {
-        retry_backoff(attempt)
+    while true {
         let cres = try take_or_connect_peer_unlocked(dm, host, port, key)
         match cres {
             .Err(e) => {
                 last_err = e
-                attempt = attempt + 1u64
             }
             .Ok(c) => {
                 let res = try c.remote_write(vol_id, offset, 0u64, data, fua)
@@ -1642,11 +1684,14 @@ priv fn remote_write_concurrent(
                     .Err(e) => {
                         c.close()
                         last_err = e
-                        attempt = attempt + 1u64
                     }
                 }
             }
         }
+        if !wait_transient_retry(attempt, t0, SYNC_RETRY_BUDGET_NS, last_err.code) {
+            break
+        }
+        attempt = attempt + 1u64
     }
     fail last_err
 }
@@ -1658,15 +1703,14 @@ priv fn remote_flush_concurrent(
     vol_id: str,
     key: [u8],
 ) needs { IchorSys } fails { EngineError } {
+    let t0 = monotonic_ns()
     let attempt: u64 = 0u64
     let last_err = EngineError { code: "net", message: "remote flush failed" }
-    while attempt < 10u64 {
-        retry_backoff(attempt)
+    while true {
         let cres = try take_or_connect_peer_unlocked(dm, host, port, key)
         match cres {
             .Err(e) => {
                 last_err = e
-                attempt = attempt + 1u64
             }
             .Ok(c) => {
                 let res = try c.flush_volume(vol_id, 0u64)
@@ -1678,11 +1722,14 @@ priv fn remote_flush_concurrent(
                     .Err(e) => {
                         c.close()
                         last_err = e
-                        attempt = attempt + 1u64
                     }
                 }
             }
         }
+        if !wait_transient_retry(attempt, t0, SYNC_RETRY_BUDGET_NS, last_err.code) {
+            break
+        }
+        attempt = attempt + 1u64
     }
     fail last_err
 }

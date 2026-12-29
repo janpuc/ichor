@@ -150,6 +150,13 @@ storageClasses:
       compression: "true"
       reclaimPolicy: Delete
       volumeBindingMode: WaitForFirstConsumer
+    - name: ichor-sync-3
+      replication: sync
+      replicas: "3"
+      quorumPolicy: auto-failover
+      compression: "true"
+      reclaimPolicy: Delete
+      volumeBindingMode: WaitForFirstConsumer
     - name: ichor-encrypted
       replication: sync
       replicas: "2"
