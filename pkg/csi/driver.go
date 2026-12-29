@@ -211,7 +211,7 @@ func NewDriver(cfg Config) *Driver {
 		if sock != "" {
 			c := engineclient.NewUnix(sock)
 			localPools[name] = c
-			if eng == nil {
+			if eng == nil || name == DefaultPoolName {
 				eng = c
 			}
 		}

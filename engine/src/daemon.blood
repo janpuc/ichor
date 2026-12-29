@@ -84,13 +84,14 @@ pub fn EngineDaemon.open(
         PoolStore.open_dir(pool_path, extent_size, segment_size)?
     }
 
+    let block_tag = "${data_xxh64(std.bytes.of_str(pool_path).view_of())}"
     let st_path = if use_block {
-        "/var/run/ichor/ublk-state.tsv"
+        "/var/run/ichor/ublk-state-${block_tag}.tsv"
     } else {
         "${pool_path}/ublk-state.tsv"
     }
     let pr_path = if use_block {
-        "/var/run/ichor/peers-state.tsv"
+        "/var/run/ichor/peers-state-${block_tag}.tsv"
     } else {
         "${pool_path}/peers-state.tsv"
     }

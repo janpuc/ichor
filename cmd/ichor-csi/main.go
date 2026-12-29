@@ -122,6 +122,9 @@ func main() {
 	}
 
 	engSock := *engineSock
+	if len(poolSpecs) > 0 && poolSpecs[0].SockPath != "" {
+		engSock = poolSpecs[0].SockPath
+	}
 	if *mode == "controller" {
 		engSock = ""
 		poolSockets = nil
