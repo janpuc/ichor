@@ -528,64 +528,83 @@ func (d *Driver) ControllerPublishVolume(ctx context.Context, req *csipb.Control
 	if isRWX {
 		rec.AccessMode = "RWX"
 	}
-	if !isRWX && len(rec.PublishedTo) > 0 && !rec.PublishedTo[nodeID] {
-		otherNodes := make([]string, 0, len(rec.PublishedTo))
+	if !isRWX {
+		publishedOther := make(map[string]bool)
+		otherSet := make(map[string]bool)
 		for on := range rec.PublishedTo {
 			if on != nodeID {
-				otherNodes = append(otherNodes, on)
+				publishedOther[on] = true
+				otherSet[on] = true
 			}
 		}
-		poolForCheck := rec.Pool
-		d.mu.Unlock()
+		for _, rn := range rec.allNodes() {
+			if rn != "" && rn != nodeID {
+				otherSet[rn] = true
+			}
+		}
+		if len(otherSet) > 0 {
+			poolForCheck := rec.Pool
+			d.mu.Unlock()
 
-		// Before rejecting with FailedPrecondition, verify whether each previously
-		// published node still holds an active ublk mount. After a node reboot or
-		// control-plane timeout, ControllerUnpublishVolume may have been missed
-		// even though the old node no longer mounts the volume.
-		staleNodes := make([]string, 0, len(otherNodes))
-		stillActive := make([]string, 0, len(otherNodes))
-		for _, on := range otherNodes {
-			op, hasPeer := peersCopy[on]
-			if !hasPeer || op.Client == nil {
-				stillActive = append(stillActive, on)
-				continue
-			}
-			checkCtx, checkCancel := context.WithTimeout(ctx, 3*time.Second)
-			vols, lerr := op.PoolClient(poolForCheck).ListVolumes(checkCtx)
-			checkCancel()
-			if lerr != nil {
-				stillActive = append(stillActive, on)
-				continue
-			}
-			mounted := false
-			for _, lv := range vols {
-				if lv.ID == volID && lv.DevicePath != "" {
-					mounted = true
-					break
+			// Check both previously published nodes and all other replica nodes for an
+			// active ublk mount. For nodes in PublishedTo, any probe error fails closed
+			// (stillActive) while a confirmed unmount auto-clears stale PublishedTo.
+			// For non-PublishedTo replicas, a positively confirmed live mount also blocks
+			// publishing so ControllerPublishVolume never promotes a new primary while
+			// the old node is still actively mounted (preventing witness ping-pong).
+			staleNodes := make([]string, 0, len(publishedOther))
+			stillActive := make([]string, 0, len(otherSet))
+			for on := range otherSet {
+				op, hasPeer := peersCopy[on]
+				if !hasPeer || op.Client == nil {
+					if publishedOther[on] {
+						stillActive = append(stillActive, on)
+					}
+					continue
+				}
+				timeout := 2 * time.Second
+				if publishedOther[on] {
+					timeout = 3 * time.Second
+				}
+				checkCtx, checkCancel := context.WithTimeout(ctx, timeout)
+				vols, lerr := op.PoolClient(poolForCheck).ListVolumes(checkCtx)
+				checkCancel()
+				if lerr != nil {
+					if publishedOther[on] {
+						stillActive = append(stillActive, on)
+					}
+					continue
+				}
+				mounted := false
+				for _, lv := range vols {
+					if lv.ID == volID && lv.DevicePath != "" {
+						mounted = true
+						break
+					}
+				}
+				if mounted {
+					stillActive = append(stillActive, on)
+				} else if publishedOther[on] {
+					staleNodes = append(staleNodes, on)
 				}
 			}
-			if mounted {
-				stillActive = append(stillActive, on)
-			} else {
-				staleNodes = append(staleNodes, on)
-			}
-		}
 
-		d.mu.Lock()
-		rec, ok = d.volumes[volID]
-		if !ok {
-			d.mu.Unlock()
-			return nil, status.Errorf(codes.NotFound, "volume %q not found", volID)
-		}
-		for _, sn := range staleNodes {
-			delete(rec.PublishedTo, sn)
-		}
-		if len(staleNodes) > 0 {
-			log.Printf("ichor-csi: cleared stale PublishedTo %v for %s before publishing to %s", staleNodes, volID, nodeID)
-		}
-		if len(stillActive) > 0 || (len(rec.PublishedTo) > 0 && !rec.PublishedTo[nodeID]) {
-			d.mu.Unlock()
-			return nil, status.Errorf(codes.FailedPrecondition, "volume %q already published to another node", volID)
+			d.mu.Lock()
+			rec, ok = d.volumes[volID]
+			if !ok {
+				d.mu.Unlock()
+				return nil, status.Errorf(codes.NotFound, "volume %q not found", volID)
+			}
+			for _, sn := range staleNodes {
+				delete(rec.PublishedTo, sn)
+			}
+			if len(staleNodes) > 0 {
+				log.Printf("ichor-csi: cleared stale PublishedTo %v for %s before publishing to %s", staleNodes, volID, nodeID)
+			}
+			if len(stillActive) > 0 || (len(rec.PublishedTo) > 0 && !rec.PublishedTo[nodeID]) {
+				d.mu.Unlock()
+				return nil, status.Errorf(codes.FailedPrecondition, "volume %q still active on another node %v", volID, stillActive)
+			}
 		}
 	}
 	rec.PublishedTo[nodeID] = true

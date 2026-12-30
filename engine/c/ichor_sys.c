@@ -328,6 +328,28 @@ void ichor_stderr_log(const uint8_t *msg, size_t len) {
 
 // Unix domain socket server and client for local CSI and ichorctl IPC
 
+int32_t ichor_path_exists(const uint8_t *path, size_t path_len) {
+    char p[4096];
+    if (copy_path(path, path_len, p, sizeof(p)) != 0) return 0;
+    struct stat st;
+    return stat(p, &st) == 0 ? 1 : 0;
+}
+
+// Returns 1 if block device is currently mounted/held exclusively by the kernel
+// (O_EXCL returns EBUSY), 0 if unused or missing, -1 on unexpected error.
+int32_t ichor_block_dev_in_use(const uint8_t *path, size_t path_len) {
+    char p[4096];
+    if (copy_path(path, path_len, p, sizeof(p)) != 0) return -1;
+    int fd = open(p, O_RDONLY | O_EXCL | O_NONBLOCK | O_CLOEXEC);
+    if (fd >= 0) {
+        close(fd);
+        return 0;
+    }
+    if (errno == EBUSY) return 1;
+    if (errno == ENOENT) return 0;
+    return -1;
+}
+
 int32_t ichor_unix_listen(const uint8_t *path, size_t path_len, int32_t *out_fd) {
     char p[108];
     if (copy_path(path, path_len, p, sizeof(p)) != 0) return -1;
@@ -348,7 +370,7 @@ int32_t ichor_unix_listen(const uint8_t *path, size_t path_len, int32_t *out_fd)
         return -1;
     }
     chmod(p, 0660);
-    if (listen(fd, 64) != 0) {
+    if (listen(fd, 256) != 0) {
         int saved = errno;
         close(fd);
         set_err("unix listen failed", saved);
@@ -536,7 +558,7 @@ int32_t ichor_tcp_connect(const uint8_t *host, size_t host_len, uint16_t port, i
         return -1;
     }
 
-    int fd = socket(res->ai_family, res->ai_socktype | SOCK_CLOEXEC, res->ai_protocol);
+    int fd = socket(res->ai_family, res->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, res->ai_protocol);
     if (fd < 0) {
         int saved = errno;
         freeaddrinfo(res);
@@ -545,20 +567,79 @@ int32_t ichor_tcp_connect(const uint8_t *host, size_t host_len, uint16_t port, i
     }
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    if (timeout_ms > 0) {
-        struct timeval tv;
-        tv.tv_sec = timeout_ms / 1000;
-        tv.tv_usec = (timeout_ms % 1000) * 1000;
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    }
-    if (connect(fd, res->ai_addr, res->ai_addrlen) != 0) {
+
+    int connect_ms = timeout_ms > 0 ? timeout_ms : 5000;
+    int rc = connect(fd, res->ai_addr, res->ai_addrlen);
+    if (rc != 0) {
         int saved = errno;
-        close(fd);
-        freeaddrinfo(res);
-        set_err("tcp connect failed", saved);
-        return -1;
+        if (saved != EINPROGRESS && saved != EINTR) {
+            close(fd);
+            freeaddrinfo(res);
+            set_err("tcp connect failed", saved);
+            return -1;
+        }
+        uint64_t deadline_ns = ichor_monotonic_ns() + (uint64_t)connect_ms * 1000000ULL;
+        for (;;) {
+            if (ichor_stop_requested()) {
+                close(fd);
+                freeaddrinfo(res);
+                set_err("tcp connect aborted on shutdown", ECANCELED);
+                return -1;
+            }
+            uint64_t now_ns = ichor_monotonic_ns();
+            if (now_ns >= deadline_ns) {
+                close(fd);
+                freeaddrinfo(res);
+                set_err("tcp connect timed out", ETIMEDOUT);
+                return -1;
+            }
+            int rem_ms = (int)((deadline_ns - now_ns + 999999ULL) / 1000000ULL);
+            if (rem_ms > 200) rem_ms = 200;
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = POLLOUT;
+            pfd.revents = 0;
+            int prc = poll(&pfd, 1, rem_ms);
+            if (prc < 0) {
+                if (errno == EINTR) continue;
+                int psaved = errno;
+                close(fd);
+                freeaddrinfo(res);
+                set_err("tcp connect poll failed", psaved);
+                return -1;
+            }
+            if (prc > 0) {
+                int so_err = 0;
+                socklen_t slen = sizeof(so_err);
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0) {
+                    int gsaved = errno;
+                    close(fd);
+                    freeaddrinfo(res);
+                    set_err("tcp connect getsockopt failed", gsaved);
+                    return -1;
+                }
+                if (so_err != 0) {
+                    close(fd);
+                    freeaddrinfo(res);
+                    set_err("tcp connect failed", so_err);
+                    return -1;
+                }
+                break;
+            }
+        }
     }
+
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) {
+        (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    }
+    int io_ms = timeout_ms >= 5000 ? timeout_ms : 5000;
+    struct timeval tv;
+    tv.tv_sec = io_ms / 1000;
+    tv.tv_usec = (io_ms % 1000) * 1000;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
     freeaddrinfo(res);
     *out_fd = fd;
     return 0;

@@ -40,7 +40,7 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      terminationGracePeriodSeconds: 15
+      terminationGracePeriodSeconds: 30
       containers:
         {{- if gt (len .Values.node.pools) 0 }}
         {{- range $p := .Values.node.pools }}

@@ -25,6 +25,27 @@ priv fn arg_value(args: [str], flag: str, fallback: str) -> str {
     fallback.clone()
 }
 
+priv fn drain_ublk_ipc_ch(
+    dm: view std.sync.Mutex<EngineDaemon>,
+    ublk_req_ch: view std.sync.Channel<(i32, str)>,
+) -> bool needs { IchorSys } {
+    let draining = true
+    let mutated = false
+    while draining {
+        match ublk_req_ch.try_recv() {
+            .Ok(item) => {
+                let cfd = RawFd { raw: item.0 }
+                let resp = dm.with { mut d => d.handle_ipc_request(item.1) }
+                let _ = try stream_write_all(cfd, resp)
+                fd_close(cfd)
+                mutated = true
+            }
+            .Err(_) => draining = false,
+        }
+    }
+    mutated
+}
+
 priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { EngineError } {
     let pool_path = arg_value(args, "--pool", "/var/lib/ichor/pool")
     let pool_mode = arg_value(args, "--pool-mode", "auto")
@@ -65,8 +86,7 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
 
     let dm = std.sync.Mutex.new(move daemon)
     let stop_flag = std.sync.Atomic.new(false)
-    let ublk_req_ch = std.sync.Channel.new<str>(16u64)
-    let ublk_resp_ch = std.sync.Channel.new<str>(16u64)
+    let ublk_req_ch = std.sync.Channel.new<(i32, str)>(32u64)
     let metrics_req_ch = std.sync.Channel.new<i32>(8u64)
     let slow_ipc_ch = std.sync.Channel.new<(i32, str)>(32u64)
     let read_req_ch = std.sync.Channel.new<ReadMissJob>(64u64)
@@ -131,7 +151,7 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
                 if iready[0u64] != 0u8 {
                     let iopt = unix_accept(ipc_fd, 0) catch { _ => .None }
                     if iopt is .Some(cfd) {
-                        serve_ipc_routed(dm, cfd, ublk_req_ch, ublk_resp_ch, slow_ipc_ch, cluster_key.view_of())
+                        serve_ipc_routed(dm, cfd, ublk_req_ch, slow_ipc_ch, cluster_key.view_of())
                     }
                 }
             }
@@ -221,19 +241,7 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
 
         while !stop_requested() {
             // Drain any pending attach_volume / detach_volume / delete_volume commands
-            let draining = true
-            let mutated = false
-            while draining {
-                match ublk_req_ch.try_recv() {
-                    .Ok(req_line) => {
-                        let resp = dm.with { mut d => d.handle_ipc_request(req_line) }
-                        let _ = ublk_resp_ch.send(resp)
-                        mutated = true
-                    }
-                    .Err(_) => draining = false,
-                }
-            }
-            if mutated {
+            if drain_ublk_ipc_ch(dm, ublk_req_ch) {
                 let fresh = snapshot_ublk_entries_locked(dm)
                 entries = move fresh.0
                 poll_list = move fresh.1
@@ -249,7 +257,11 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
                 let _ = poll_fds(poll_list.view_of(), 5, mut ready.view_of_mut())
                 // Drain local ublk devices FIRST so local reads/writes never wait
                 // behind remote-attach network round-trips in the same poll cycle.
+                let mutated_mid = false
                 for idx in 0u64..entries.len() {
+                    if stop_requested() {
+                        break
+                    }
                     if ready[idx] != 0u8 && entries[idx].remote_host.is_empty() {
                         let _ = drain_ublk_entry_concurrent(
                             dm,
@@ -261,21 +273,40 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
                             read_resp_ch,
                             cluster_key.view_of(),
                         )
+                        if drain_ublk_ipc_ch(dm, ublk_req_ch) {
+                            mutated_mid = true
+                            break
+                        }
                     }
                 }
-                for idx in 0u64..entries.len() {
-                    if ready[idx] != 0u8 && !entries[idx].remote_host.is_empty() {
-                        let _ = drain_ublk_entry_concurrent(
-                            dm,
-                            entries[idx],
-                            mut io_buf.view_of_mut(),
-                            mut ublk_raw_io_buf,
-                            mut ublk_scratch,
-                            read_req_ch,
-                            read_resp_ch,
-                            cluster_key.view_of(),
-                        )
+                if !mutated_mid {
+                    for idx in 0u64..entries.len() {
+                        if stop_requested() {
+                            break
+                        }
+                        if ready[idx] != 0u8 && !entries[idx].remote_host.is_empty() {
+                            let _ = drain_ublk_entry_concurrent(
+                                dm,
+                                entries[idx],
+                                mut io_buf.view_of_mut(),
+                                mut ublk_raw_io_buf,
+                                mut ublk_scratch,
+                                read_req_ch,
+                                read_resp_ch,
+                                cluster_key.view_of(),
+                            )
+                            if drain_ublk_ipc_ch(dm, ublk_req_ch) {
+                                mutated_mid = true
+                                break
+                            }
+                        }
                     }
+                }
+                if mutated_mid {
+                    let fresh = snapshot_ublk_entries_locked(dm)
+                    entries = move fresh.0
+                    poll_list = move fresh.1
+                    ready = move fresh.2
                 }
             }
         }
@@ -283,7 +314,17 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
         stop_flag.store(true, std.sync.Ordering.Release)
         dm.with { mut d => d.shutting_down = true }
         std.sync.Channel.close(ublk_req_ch)
-        std.sync.Channel.close(ublk_resp_ch)
+        let draining_left = true
+        while draining_left {
+            match ublk_req_ch.try_recv() {
+                .Ok(item) => {
+                    let cfd = RawFd { raw: item.0 }
+                    let _ = try stream_write_all(cfd, "{\"ok\":false,\"code\":\"closed\",\"error\":\"engine shutting down\"}\n")
+                    fd_close(cfd)
+                }
+                .Err(_) => draining_left = false,
+            }
+        }
         std.sync.Channel.close(metrics_req_ch)
         std.sync.Channel.close(slow_ipc_ch)
         std.sync.Channel.close(read_req_ch)
@@ -302,14 +343,14 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
     }
 
     std.sync.Channel.release(move ublk_req_ch)
-    std.sync.Channel.release(move ublk_resp_ch)
     std.sync.Channel.release(move metrics_req_ch)
     std.sync.Channel.release(move slow_ipc_ch)
     std.sync.Channel.release(move read_req_ch)
     std.sync.Channel.release(move read_resp_ch)
 
-    print_out("ichor-engine shutting down gracefully (quiescing ublk devices for recovery)\n")
-    let _ = try flush_async_queue_concurrent_keyed(dm, true, cluster_key.view_of())
+    let draining_node = path_exists(NODE_DRAINING_MARKER)
+    print_out("ichor-engine shutting down gracefully (node_draining=${draining_node})\n")
+    let _ = flush_async_queue_shutdown_bounded_keyed(dm, 2000000000u64, cluster_key.view_of())
     let final_daemon = std.sync.Mutex.into_inner(move dm)
     final_daemon.shutdown_for_upgrade()
     fd_close(ipc_fd)
@@ -403,7 +444,7 @@ pub fn main() {
             return
         }
         if args[0u64] == "--version" || args[0u64] == "version" {
-            print_out("ichor-engine 0.4.2\n")
+            print_out("ichor-engine 0.4.13\n")
             return
         }
         if args[0u64] == "daemon" {

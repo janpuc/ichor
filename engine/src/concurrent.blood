@@ -136,6 +136,18 @@ priv fn pack_lba_range_into_batch(
     (b.into_vec(), sent_count.to_u64(), sent_bytes)
 }
 
+pub const PEER_CONNECT_TIMEOUT_MS: i32 = 1000
+
+priv fn peer_failure_count_locked(dm: view std.sync.Mutex<EngineDaemon>, host: str, port: u16) -> u32 {
+    let pk = "${host}:${port}"
+    dm.with { mut d =>
+        match d.peer_backoff.lookup(pk) {
+            .Some(pb) => pb.failures,
+            .None => 0u32,
+        }
+    }
+}
+
 priv fn take_or_connect_peer_unlocked(
     dm: view std.sync.Mutex<EngineDaemon>,
     host: str,
@@ -143,16 +155,64 @@ priv fn take_or_connect_peer_unlocked(
     key: [u8],
 ) -> ReplClient needs { IchorSys } fails { EngineError } {
     let pk = "${host}:${port}"
-    let cached = dm.with { mut d => d.peer_conns.remove(pk) }
-    match cached {
-        .Some(c) => c,
-        .None => ReplClient.connect_keyed(host, port, 5000, key)?,
+    let now = monotonic_ns()
+    let state: (Option<ReplClient>, u32, bool) = dm.with { mut d =>
+        match d.peer_conns.remove(pk) {
+            .Some(c) => (Option.Some(move c), 0u32, false),
+            .None => {
+                match d.peer_backoff.lookup(pk) {
+                    .Some(pb) => {
+                        if now < pb.next_retry_ns {
+                            (Option.None, pb.failures, true)
+                        } else {
+                            (Option.None, pb.failures, false)
+                        }
+                    }
+                    .None => (Option.None, 0u32, false),
+                }
+            }
+        }
+    }
+    if state.0 is .Some(c) {
+        return c
+    }
+    if state.2 {
+        fail EngineError {
+            code: "peer_down",
+            message: "peer ${pk} in backoff (${state.1} failures)",
+        }
+    }
+    let cres = try ReplClient.connect_keyed(host, port, PEER_CONNECT_TIMEOUT_MS, key)
+    match cres {
+        .Ok(c) => {
+            dm.with { mut d =>
+                let _ = d.peer_backoff.remove(pk)
+            }
+            c
+        }
+        .Err(err) => {
+            let fnow = monotonic_ns()
+            dm.with { mut d =>
+                let prev_f = match d.peer_backoff.lookup(pk) {
+                    .Some(pb) => pb.failures,
+                    .None => 0u32,
+                }
+                let next_f = if prev_f < 1000u32 { prev_f + 1u32 } else { 1000u32 }
+                let delay = peer_backoff_ns(next_f)
+                d.peer_backoff.insert(pk, PeerBackoff {
+                    failures: next_f,
+                    next_retry_ns: fnow + delay,
+                })
+            }
+            fail err
+        }
     }
 }
 
 priv fn return_peer_unlocked(dm: view std.sync.Mutex<EngineDaemon>, move c: ReplClient) needs { IchorSys } {
     let pk = "${c.host}:${c.port}"
     let old = dm.with { mut d =>
+        let _ = d.peer_backoff.remove(pk)
         let prev = d.peer_conns.remove(pk)
         d.peer_conns.insert(pk, move c)
         prev
@@ -226,26 +286,36 @@ priv fn mark_peer_dirty_locked(
 }
 
 pub const SYNC_RETRY_BUDGET_NS: u64 = 20000000000u64
+pub const SYNC_DEAD_PEER_BUDGET_NS: u64 = 1500000000u64
 pub const ASYNC_RETRY_BUDGET_NS: u64 = 500000000u64
 
 /// Sleeps with capped backoff for transient network/connect errors up to
-/// `max_wait_ns`, returning false immediately on permanent/fenced errors or
-/// once the retry budget is exhausted. Lets 2-replica sync volumes and remote
-/// mounts ride cleanly through 10-15s peer engine restarts with zero -EIO.
+/// `max_wait_ns`, returning false immediately on shutdown, permanent/fenced
+/// errors, or once the retry budget is exhausted. Lets 2-replica sync volumes
+/// and remote mounts ride cleanly through transient peer restarts while failing
+/// fast on confirmed-dead peers and SIGTERM.
 priv fn wait_transient_retry(
     attempt: u64,
     started_ns: u64,
     max_wait_ns: u64,
     err_code: str,
 ) -> bool needs { IchorSys } {
+    if stop_requested() {
+        return false
+    }
     if err_code == "fenced" || err_code == "not_found" || err_code == "invalid" || err_code == "auth" || err_code == "corrupt" {
+        return false
+    }
+    if err_code == "peer_down" && max_wait_ns <= ASYNC_RETRY_BUDGET_NS {
         return false
     }
     let elapsed = elapsed_ns(monotonic_ns(), started_ns)
     if elapsed >= max_wait_ns {
         return false
     }
-    let step_ms: u64 = if attempt == 0u64 {
+    let step_ms: u64 = if err_code == "peer_down" {
+        200u64
+    } else if attempt == 0u64 {
         50u64
     } else if attempt == 1u64 {
         100u64
@@ -260,7 +330,7 @@ priv fn wait_transient_retry(
     }
     let wait_ms = if step_ms > rem_ms { rem_ms } else { step_ms }
     sleep_ms(wait_ms)
-    true
+    !stop_requested()
 }
 
 priv fn is_vol_degraded_locked(dm: view std.sync.Mutex<EngineDaemon>, vol_id: str) -> bool {
@@ -296,6 +366,11 @@ priv fn send_batch_to_peer_unlocked(
 ) -> Result<bool, EngineError> needs { IchorSys } {
     let t0 = monotonic_ns()
     let attempt: u64 = 0u64
+    let eff_budget = if max_wait_ns > SYNC_DEAD_PEER_BUDGET_NS && peer_failure_count_locked(dm, host, port) >= 3u32 {
+        SYNC_DEAD_PEER_BUDGET_NS
+    } else {
+        max_wait_ns
+    }
     let last_err = EngineError { code: "repl", message: "peer replication send failed" }
     while true {
         let c_res = try take_or_connect_peer_unlocked(dm, host, port, key)
@@ -324,7 +399,7 @@ priv fn send_batch_to_peer_unlocked(
         if stop_on_degraded && is_vol_degraded_locked(dm, vol_id) {
             break
         }
-        if !wait_transient_retry(attempt, t0, max_wait_ns, last_err.code) {
+        if !wait_transient_retry(attempt, t0, eff_budget, last_err.code) {
             break
         }
         attempt = attempt + 1u64
@@ -529,6 +604,11 @@ pub fn flush_volume_concurrent_keyed(
         let last_err = EngineError { code: "repl", message: "sync peer flush failed" }
         for peer in peers {
             let t0 = monotonic_ns()
+            let eff_budget = if peer_failure_count_locked(dm, peer.host, peer.port) >= 3u32 {
+                SYNC_DEAD_PEER_BUDGET_NS
+            } else {
+                SYNC_RETRY_BUDGET_NS
+            }
             let ok = false
             let attempt: u64 = 0u64
             while !ok {
@@ -555,7 +635,7 @@ pub fn flush_volume_concurrent_keyed(
                     if is_vol_degraded_locked(dm, vol_id) {
                         break
                     }
-                    if !wait_transient_retry(attempt, t0, SYNC_RETRY_BUDGET_NS, last_err.code) {
+                    if !wait_transient_retry(attempt, t0, eff_budget, last_err.code) {
                         break
                     }
                     attempt = attempt + 1u64
@@ -588,10 +668,12 @@ pub fn flush_volume_concurrent(
 /// transient serialization + AEAD memory under ~12 MiB even under multi-GiB write storms.
 /// When `target_vol` is non-empty, only drains extents belonging to that volume so
 /// unstaging a small volume never waits behind an unrelated multi-GiB volume.
-pub fn flush_async_queue_for_vol_concurrent_keyed(
+/// When `deadline_ns > 0`, stops cleanly once `monotonic_ns() >= deadline_ns`.
+priv fn flush_async_queue_impl(
     dm: view std.sync.Mutex<EngineDaemon>,
     force_flush_barrier: bool,
     target_vol: str,
+    deadline_ns: u64,
     key: [u8],
 ) -> u64 needs { IchorSys } fails { EngineError } {
     let max_chunks: u64 = if force_flush_barrier { 100000u64 } else { 16u64 }
@@ -599,6 +681,12 @@ pub fn flush_async_queue_for_vol_concurrent_keyed(
     let total_sent: u64 = 0u64
 
     while chunks_done < max_chunks {
+        if deadline_ns > 0u64 && monotonic_ns() >= deadline_ns {
+            break
+        }
+        if deadline_ns == 0u64 && !force_flush_barrier && stop_requested() {
+            break
+        }
         let next_batch: Option<(PreparedAsyncBatch, bool)> = dm.with { mut d =>
             if d.async_queue.is_empty() {
                 d.repl_metrics.lag_extents = 0u64
@@ -776,12 +864,33 @@ pub fn flush_async_queue_for_vol_concurrent_keyed(
     total_sent
 }
 
+pub fn flush_async_queue_for_vol_concurrent_keyed(
+    dm: view std.sync.Mutex<EngineDaemon>,
+    force_flush_barrier: bool,
+    target_vol: str,
+    key: [u8],
+) -> u64 needs { IchorSys } fails { EngineError } {
+    flush_async_queue_impl(dm, force_flush_barrier, target_vol, 0u64, key)?
+}
+
 pub fn flush_async_queue_concurrent_keyed(
     dm: view std.sync.Mutex<EngineDaemon>,
     force_flush_barrier: bool,
     key: [u8],
 ) -> u64 needs { IchorSys } fails { EngineError } {
-    flush_async_queue_for_vol_concurrent_keyed(dm, force_flush_barrier, "", key)?
+    flush_async_queue_impl(dm, force_flush_barrier, "", 0u64, key)?
+}
+
+/// Time-bounded shutdown drain of queued async extents. Never exceeds
+/// `max_wait_ns` so SIGTERM shutdown always finishes well inside the pod's
+/// `terminationGracePeriodSeconds` even when a peer is unreachable.
+pub fn flush_async_queue_shutdown_bounded_keyed(
+    dm: view std.sync.Mutex<EngineDaemon>,
+    max_wait_ns: u64,
+    key: [u8],
+) -> u64 needs { IchorSys } {
+    let deadline = monotonic_ns() + max_wait_ns
+    flush_async_queue_impl(dm, true, "", deadline, key) catch { _ => 0u64 }
 }
 
 /// Lock-free delta rebuild of a single `(vol_id, host, port)` pair.
@@ -980,6 +1089,9 @@ pub fn reconcile_dirty_peers_concurrent_keyed(
 
     let total_rebuilt: u64 = 0u64
     for dk in keys {
+        if stop_requested() || is_stopping_locked(dm) {
+            break
+        }
         let parts = dk.split("\t")
         if parts.len() != 2u64 {
             dm.with { mut d =>
@@ -2068,17 +2180,18 @@ pub fn run_slow_ipc_worker(
 }
 
 /// Serves one Unix socket IPC request on the dedicated IPC lane.
-/// - `attach_volume`, `detach_volume`, `delete_volume` route via channel onto
-///   Lane 5 (main OS thread) so Linux ublk_drv's `ubq_daemon` affinity is met.
+/// - `attach_volume`, `detach_volume`, `delete_volume`, `resize_volume`,
+///   `retarget_remote` hand off `(client_fd, trimmed)` to `ublk_req_ch` immediately
+///   so Lane 3 NEVER blocks waiting on Lane 5 (ublk I/O or peer retries).
 /// - `drain_volume`, `resync_peer`, `scrub`, `hydrate_volume` hand off `client_fd`
 ///   to `slow_ipc_ch` immediately so multi-GiB drains/rebuilds never stall `unix_accept`.
-/// - All other metadata ops (`ping`, `pool_info`, `list_volumes`, snapshots)
-///   answer in < 1 ms under a brief `dm` lock.
+/// - All other metadata ops (`ping`, `pool_info`, `list_volumes`, `set_degraded`,
+///   `set_peers`, `set_epoch`, `create_volume`, snapshots) answer in < 1 ms under
+///   a brief `dm` lock even when a replication peer is completely down.
 pub fn serve_ipc_routed(
     dm: view std.sync.Mutex<EngineDaemon>,
     client_fd: RawFd,
-    ublk_req_ch: view std.sync.Channel<str>,
-    ublk_resp_ch: view std.sync.Channel<str>,
+    ublk_req_ch: view std.sync.Channel<(i32, str)>,
     slow_ipc_ch: view std.sync.Channel<(i32, str)>,
     key: [u8],
 ) needs { IchorSys, std.tasks.Tasks } {
@@ -2107,25 +2220,19 @@ pub fn serve_ipc_routed(
                     || trimmed.contains("\"scrub\"")
                     || trimmed.contains("\"hydrate_volume\"")
                 if is_slow_ipc {
-                    if slow_ipc_ch.send((client_fd.raw, trimmed.clone())).is_ok() {
+                    if slow_ipc_ch.try_send((client_fd.raw, trimmed.clone())).is_ok() {
                         handed_off = true
                     } else {
-                        let _ = try stream_write_all(client_fd, "{\"ok\":false,\"code\":\"closed\",\"error\":\"engine shutting down\"}\n")
+                        let _ = try stream_write_all(client_fd, "{\"ok\":false,\"code\":\"busy\",\"error\":\"slow ipc queue full or engine shutting down\"}\n")
+                    }
+                } else if need_ublk_thread {
+                    if ublk_req_ch.try_send((client_fd.raw, trimmed.clone())).is_ok() {
+                        handed_off = true
+                    } else {
+                        let _ = try stream_write_all(client_fd, "{\"ok\":false,\"code\":\"busy\",\"error\":\"ublk ipc queue full or engine shutting down\"}\n")
                     }
                 } else {
-                    let resp = if need_ublk_thread {
-                        let sres = ublk_req_ch.send(trimmed.clone())
-                        if sres.is_ok() {
-                            match (try ublk_resp_ch.recv()) {
-                                .Ok(r) => r,
-                                .Err(_) => "{\"ok\":false,\"code\":\"closed\",\"error\":\"engine shutting down\"}\n",
-                            }
-                        } else {
-                            "{\"ok\":false,\"code\":\"closed\",\"error\":\"engine shutting down\"}\n"
-                        }
-                    } else {
-                        dm.with { mut d => d.handle_ipc_request(trimmed) }
-                    }
+                    let resp = dm.with { mut d => d.handle_ipc_request(trimmed) }
                     let _ = try stream_write_all(client_fd, resp)
                 }
             }

@@ -23,6 +23,8 @@ pub shareable extern service IchorSys {
     priv fn ichor_sync_dir(path: [u8]) -> i32 = "ichor_sync_dir";
     priv fn ichor_path_statvfs(path: [u8], mut out_total: u64, mut out_avail: u64) -> i32 = "ichor_path_statvfs";
     priv fn ichor_path_is_block(path: [u8], mut out_is_block: i32) -> i32 = "ichor_path_is_block";
+    priv fn ichor_path_exists(path: [u8]) -> i32 = "ichor_path_exists";
+    priv fn ichor_block_dev_in_use(path: [u8]) -> i32 = "ichor_block_dev_in_use";
     priv fn ichor_unlink(path: [u8]) -> i32 = "ichor_unlink";
     priv fn ichor_rename(old_path: [u8], new_path: [u8]) -> i32 = "ichor_rename";
     priv fn ichor_stderr_log(msg: [u8]) = "ichor_stderr_log";
@@ -213,6 +215,17 @@ pub fn path_is_block(path: str) -> bool needs { IchorSys } fails { EngineError }
     let is_blk: i32 = 0
     sys_check(IchorSys.ichor_path_is_block(path, mut is_blk), "io")?
     is_blk != 0
+}
+
+pub fn path_exists(path: str) -> bool needs { IchorSys } {
+    IchorSys.ichor_path_exists(path) == 1
+}
+
+/// Returns true if the block device is currently mounted or held exclusively by the kernel.
+/// Fails closed (returns true) on unexpected probe error so normal upgrades do not delete active mounts.
+pub fn block_dev_in_use(path: str) -> bool needs { IchorSys } {
+    let rc = IchorSys.ichor_block_dev_in_use(path)
+    rc != 0
 }
 
 pub fn unlink_path(path: str) needs { IchorSys } fails { EngineError } {

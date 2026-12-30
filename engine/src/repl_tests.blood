@@ -1127,3 +1127,143 @@ test "lock-free parallel read workers and lock-free scrub preserve integrity and
         match res.2 { .Ok(_) => {}, .Err(e) => fail e }
     }
 }
+
+test "shutdown ublk deletion policy and peer backoff progression" {
+    provide { std.sys.Host, IchorSys } {
+        // Issue 1: node drain/reboot deletes ALL ublk devices; unmounted devices are
+        // always deleted; actively mounted devices on a schedulable node stay quiesced.
+        assert should_delete_ublk_on_shutdown(true, true) == true
+        assert should_delete_ublk_on_shutdown(true, false) == true
+        assert should_delete_ublk_on_shutdown(false, false) == true
+        assert should_delete_ublk_on_shutdown(false, true) == false
+
+        // Verify path_exists and block_dev_in_use helpers
+        let tmp = std.r#test.TempDir.with_prefix("ichor-drain-")?
+        let marker = "${tmp.path()}/node-draining"
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        assert path_exists(marker) == false
+        assert block_dev_in_use("${tmp.path()}/nonexistent-ublkb99") == false
+        let fd = fd_open(marker, OPEN_RDWR | OPEN_CREAT | OPEN_TRUNC)?
+        fd_close(fd)
+        assert path_exists(marker) == true
+
+        // Issue 2: exponential peer backoff progression (500ms -> 1s -> 2s -> 5s capped)
+        assert peer_backoff_ns(1u32) == 500000000u64
+        assert peer_backoff_ns(2u32) == 1000000000u64
+        assert peer_backoff_ns(3u32) == 2000000000u64
+        assert peer_backoff_ns(4u32) == 5000000000u64
+        assert peer_backoff_ns(99u32) == 5000000000u64
+    }
+}
+
+test "dead peer backoff and decoupled IPC prevent unix socket starvation" {
+    provide { std.sys.Host, IchorSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("ichor-ipc-nb-")?
+        let root = tmp.path().clone()
+        let sock_path = "/tmp/ichor-t-${monotonic_ns()}.sock"
+        defer {
+            let _ = try unlink_path(sock_path)
+            let _ = try std.r#test.TempDir.close(move tmp)
+        }
+
+        let d = EngineDaemon.open("k8s-2", root, "dir", DEFAULT_EXTENT_SIZE, 262144u64)?
+        d.store.create_volume("prowlarr", 524288u64, REPL_SYNC, true)?
+
+        // Reserve and immediately close a localhost port so connects fail fast (ECONNREFUSED)
+        let (dead_fd, dead_port) = tcp_listen("127.0.0.1", 0u16)?
+        fd_close(dead_fd)
+        d.set_peers("prowlarr", move [PeerEndpoint { host: "127.0.0.1", port: dead_port }])
+
+        let ipc_fd = unix_listen(sock_path)?
+        let dm = std.sync.Mutex.new(move d)
+        let ublk_req_ch = std.sync.Channel.new<(i32, str)>(16u64)
+        let slow_ipc_ch = std.sync.Channel.new<(i32, str)>(16u64)
+        let stop_flag = std.sync.Atomic.new(false)
+        let key: [u8; 0] = []
+
+        let body_res: Result<(), EngineError> = scope {
+            // Run Lane 3 (ipc_task) WITHOUT draining ublk_req_ch, simulating Lane 5
+            // temporarily busy on a dead sync peer.
+            let ipc_task = fork {
+                let ifds: [i32; 1] = [ipc_fd.raw]
+                let iready: [u8; 1] = [0u8]
+                while !stop_flag.load(std.sync.Ordering.Acquire) {
+                    iready[0u64] = 0u8
+                    let _ = poll_fds(ifds, 40, mut iready)
+                    if iready[0u64] != 0u8 {
+                        let iopt = unix_accept(ipc_fd, 0) catch { _ => .None }
+                        if iopt is .Some(cfd) {
+                            serve_ipc_routed(dm, cfd, ublk_req_ch, slow_ipc_ch, key)
+                        }
+                    }
+                }
+            }
+
+            let r: Result<(), EngineError> = try {
+                // 1. Send an attach_volume command (routed to ublk_req_ch, intentionally unread)
+                let att_fd = unix_connect(sock_path)?
+                defer { fd_close(att_fd) }
+                stream_write_all(att_fd, "{\"op\":\"attach_volume\",\"volume_id\":\"prowlarr\"}\n")?
+
+                // 2. Immediately send ping and set_degraded on the SAME Unix socket:
+                //    Lane 3 must NOT block waiting for ublk_req_ch and must reply in < 500 ms.
+                let t0 = monotonic_ns()
+                let ping_fd = unix_connect(sock_path)?
+                defer { fd_close(ping_fd) }
+                stream_write_all(ping_fd, "{\"op\":\"ping\"}\n")?
+                let pbuf: [u8; 512] = [0; 512]
+                let pn = stream_read(ping_fd, mut pbuf)?
+                let pstr = std.text.from_utf8_slice(pbuf[0u64..pn]) catch { _ => "" }
+                assert pstr.contains("\"ok\":true")
+                assert elapsed_ns(monotonic_ns(), t0) < 500000000u64
+
+                let deg_fd = unix_connect(sock_path)?
+                defer { fd_close(deg_fd) }
+                stream_write_all(deg_fd, "{\"op\":\"set_degraded\",\"volume_id\":\"prowlarr\",\"degraded\":true}\n")?
+                let dbuf: [u8; 512] = [0; 512]
+                let dn = stream_read(deg_fd, mut dbuf)?
+                let dstr = std.text.from_utf8_slice(dbuf[0u64..dn]) catch { _ => "" }
+                assert dstr.contains("\"degraded\":true")
+
+                // 3. Verify dead peer trips peer_backoff and fails fast on subsequent attempt
+                let cres1 = try take_or_connect_peer_unlocked(dm, "127.0.0.1", dead_port, key)
+                assert cres1.is_err()
+                let b0 = monotonic_ns()
+                let cres2 = try take_or_connect_peer_unlocked(dm, "127.0.0.1", dead_port, key)
+                assert cres2.is_err()
+                match cres2 {
+                    .Err(e) => assert e.code == "peer_down",
+                    .Ok(_) => assert false,
+                }
+                assert elapsed_ns(monotonic_ns(), b0) < 50000000u64
+            }
+
+            // Clean up queued attach_volume fd and stop IPC task
+            stop_flag.store(true, std.sync.Ordering.Release)
+            let _ = std.tasks.Task.join_ok(move ipc_task)
+            let draining = true
+            while draining {
+                match ublk_req_ch.try_recv() {
+                    .Ok(item) => fd_close(RawFd { raw: item.0 }),
+                    .Err(_) => draining = false,
+                }
+            }
+            r
+        }
+
+        std.sync.Channel.close(ublk_req_ch)
+        std.sync.Channel.close(slow_ipc_ch)
+        std.sync.Channel.release(move ublk_req_ch)
+        std.sync.Channel.release(move slow_ipc_ch)
+        fd_close(ipc_fd)
+        let d_end = std.sync.Mutex.into_inner(move dm)
+        d_end.store.close()
+        match body_res {
+            .Ok(_) => {},
+            .Err(err) => {
+                log_err("test ipc failed [${err.code}]: ${err.message}\n")
+                fail err
+            }
+        }
+    }
+}

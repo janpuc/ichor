@@ -190,6 +190,13 @@ func main() {
 
 		// Zero-churn node registration: register once on startup and only re-patch on real state change
 		go registerNodeLoop(ctx, crdStore, poolClients, poolSpecs, *nodeID, *podIP, *replHost)
+
+		// Maintain /var/run/ichor/node-draining while Kubernetes Node.Spec.Unschedulable
+		// is true (e.g. during talosctl upgrade / kubectl drain) so ichor-engine deletes
+		// ublk devices on SIGTERM instead of leaving them quiesced during OS unmount.
+		if kubeClient != nil {
+			go watchNodeDrainMarker(ctx, kubeClient, *nodeID, "/var/run/ichor/node-draining")
+		}
 	}
 
 	if *mode == "controller" {
@@ -341,6 +348,45 @@ func registerNodeLoop(
 			return
 		case <-ticker.C:
 			syncOnce()
+		}
+	}
+}
+
+func watchNodeDrainMarker(ctx context.Context, kc kubernetes.Interface, nodeID, markerPath string) {
+	syncMarker := func() {
+		gctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		node, err := kc.CoreV1().Nodes().Get(gctx, nodeID, metav1.GetOptions{})
+		cancel()
+		if err != nil {
+			return
+		}
+		if node.Spec.Unschedulable {
+			if _, err := os.Stat(markerPath); os.IsNotExist(err) {
+				tmp := markerPath + ".tmp"
+				if werr := os.WriteFile(tmp, []byte("unschedulable\n"), 0o644); werr == nil {
+					if rerr := os.Rename(tmp, markerPath); rerr == nil {
+						log.Printf("ichor-csi: node %s is unschedulable; wrote drain marker %s", nodeID, markerPath)
+					} else {
+						_ = os.Remove(tmp)
+					}
+				}
+			}
+		} else {
+			if err := os.Remove(markerPath); err == nil {
+				log.Printf("ichor-csi: node %s is schedulable; cleared drain marker %s", nodeID, markerPath)
+			}
+		}
+	}
+
+	syncMarker()
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			syncMarker()
 		}
 	}
 }

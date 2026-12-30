@@ -38,10 +38,46 @@ pub fn LatencyHist.observe(mut h: LatencyHist, dur_us: u64) {
     }
 }
 
+pub const NODE_DRAINING_MARKER: str = "/var/run/ichor/node-draining"
+
+@derive(Copy, Eq)
+pub struct PeerBackoff {
+    pub failures: u32
+    pub next_retry_ns: u64
+}
+
+/// Computes exponential backoff in nanoseconds for an unreachable replication peer:
+/// 500 ms -> 1 s -> 2 s -> 5 s (capped).
+pub fn peer_backoff_ns(failures: u32) -> u64 {
+    if failures <= 1u32 {
+        500000000u64
+    } else if failures == 2u32 {
+        1000000000u64
+    } else if failures == 3u32 {
+        2000000000u64
+    } else {
+        5000000000u64
+    }
+}
+
+/// Decides whether a ublk device must be deleted (`UBLK_U_CMD_DEL_DEV_ASYNC`)
+/// instead of left quiesced during engine shutdown.
+/// - During node drain/reboot (`draining == true`), ALL ublk devices MUST be
+///   deleted so no quiesced `/dev/ublkbN` can wedge late OS unmount/sync in D-state.
+/// - Unmounted/unused devices (`in_use == false`) are always deleted so stale
+///   quiesced devices never accumulate across restarts.
+/// - During normal engine pod upgrades on a schedulable node, actively mounted
+///   devices (`draining == false && in_use == true`) stay quiesced for zero-downtime
+///   `UBLK_F_USER_RECOVERY`.
+pub fn should_delete_ublk_on_shutdown(draining: bool, in_use: bool) -> bool {
+    draining || !in_use
+}
+
 pub struct EngineDaemon {
     pub node_name: str
     pub state_path: str
     pub peers_path: str
+    pub drain_marker_path: str
     pub store: PoolStore
     pub repl_metrics: ReplMetrics
     pub read_hist: LatencyHist
@@ -49,6 +85,7 @@ pub struct EngineDaemon {
     pub ublk_devices: Map<str, UblkDevice>
     pub vol_peers: Map<str, Vec<PeerEndpoint>>
     pub peer_conns: Map<str, ReplClient>
+    pub peer_backoff: Map<str, PeerBackoff>
     pub ensured_vols: Map<str, bool>
     pub dirty_peers: Map<str, bool>
     pub degraded_vols: Map<str, bool>
@@ -100,6 +137,7 @@ pub fn EngineDaemon.open(
         node_name: node_name.clone(),
         state_path: st_path,
         peers_path: pr_path,
+        drain_marker_path: NODE_DRAINING_MARKER.clone(),
         store: move store,
         repl_metrics: ReplMetrics.new(),
         read_hist: LatencyHist.new(),
@@ -107,6 +145,7 @@ pub fn EngineDaemon.open(
         ublk_devices: Map.new<str, UblkDevice>(),
         vol_peers: Map.new<str, Vec<PeerEndpoint>>(),
         peer_conns: Map.new<str, ReplClient>(),
+        peer_backoff: Map.new<str, PeerBackoff>(),
         ensured_vols: Map.new<str, bool>(),
         dirty_peers: Map.new<str, bool>(),
         degraded_vols: Map.new<str, bool>(),
@@ -231,21 +270,40 @@ priv fn EngineDaemon.persist_ublk_state(d: EngineDaemon) needs { IchorSys } {
     let _ = try save_ublk_bindings(d.state_path, list.view_of())
 }
 
-/// Graceful shutdown for upgrades: drains async replication and closes ublk handles
-/// WITHOUT deleting /dev/ublkbN so the kernel quiesces I/O until the restarted
-/// daemon reconnects via UBLK_F_USER_RECOVERY.
+/// Graceful shutdown: flushes local WAL and closes ublk handles cleanly.
+/// Deletes any ublk device that is unmounted OR whenever the node is draining
+/// (`/var/run/ichor/node-draining` exists during `talosctl upgrade` / `kubectl drain`),
+/// preventing quiesced `/dev/ublkbN` devices from wedging OS unmount/sync on reboot.
+/// Keeps actively mounted devices quiesced (`delete_dev = false`) during normal
+/// engine pod upgrades so the replacement container reconnects via UBLK_F_USER_RECOVERY.
 pub fn EngineDaemon.shutdown_for_upgrade(mut d: EngineDaemon) needs { IchorSys } {
-    let _ = try d.flush_async_queue(true)
-    d.persist_ublk_state()
+    let _ = try d.store.flush()
+    let draining = path_exists(d.drain_marker_path)
     let keys: Vec<str> = []
     for k in d.ublk_devices.keys_view() {
         keys.push(k.clone())
     }
+    let kept: Vec<SavedUblkBinding> = []
+    let close_plan: Vec<(UblkDevice, bool)> = []
     for k in keys {
         if d.ublk_devices.remove(k) is .Some(dev) {
-            // delete_dev = false leaves /dev/ublkbN quiesced for recovery
-            ublk_close_raw(dev.handle, false)
+            let in_use = block_dev_in_use(dev.device_path())
+            let del = should_delete_ublk_on_shutdown(draining, in_use)
+            if !del {
+                kept.push(SavedUblkBinding {
+                    vol_id: dev.vol_id.clone(),
+                    dev_id: dev.dev_id,
+                    size_bytes: dev.size_bytes,
+                    remote_host: dev.remote_host.clone(),
+                    remote_port: dev.remote_port,
+                })
+            }
+            close_plan.push((move dev, del))
         }
+    }
+    let _ = try save_ublk_bindings(d.state_path, kept.view_of())
+    for item in close_plan {
+        ublk_close_raw(item.0.handle, item.1)
     }
     let pkeys: Vec<str> = []
     for k in d.peer_conns.keys_view() {
@@ -1314,8 +1372,23 @@ pub fn EngineDaemon.handle_ipc_request(mut d: EngineDaemon, line: str) -> str ne
         let remote_port = json_u64_field(cur, "remote_port", 0u64).to_u16()
         let req_size = json_u64_field(cur, "size_bytes", 0u64)
 
-        if d.ublk_devices.get_view(vol_id) is .Some(existing) {
-            return ok_json("{\"volume_id\":\"${json_escape(vol_id)}\",\"dev_id\":${existing.dev_id},\"device_path\":\"${json_escape(existing.device_path())}\",\"recovered\":${existing.recovered}}")
+        let reuse_existing: Option<(u32, str, bool)> = match d.ublk_devices.get_view(vol_id) {
+            .Some(existing) => {
+                let st = ublk_device_state(existing.dev_id)
+                if st == UBLK_STATE_LIVE || st == UBLK_STATE_QUIESCED {
+                    Option.Some((existing.dev_id, existing.device_path(), existing.recovered))
+                } else {
+                    Option.None
+                }
+            }
+            .None => Option.None,
+        }
+        if reuse_existing is .Some(info) {
+            return ok_json("{\"volume_id\":\"${json_escape(vol_id)}\",\"dev_id\":${info.0},\"device_path\":\"${json_escape(info.1)}\",\"recovered\":${info.2}}")
+        }
+        if d.ublk_devices.remove(vol_id) is .Some(stale_dev) {
+            ublk_close_raw(stale_dev.handle, true)
+            d.persist_ublk_state()
         }
 
         let sz = if req_size > 0u64 {

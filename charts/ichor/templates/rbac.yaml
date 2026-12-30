@@ -68,6 +68,9 @@ metadata:
   labels:
     {{- include "ichor.labels" . | nindent 4 }}
 rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get"]
   - apiGroups: ["ichor.janpuc.com"]
     resources: ["ichornodes", "ichornodes/status"]
     verbs: ["get", "list", "create", "update", "patch"]

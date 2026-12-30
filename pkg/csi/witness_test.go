@@ -708,3 +708,167 @@ func TestWitnessAutoHealsAsyncStandbyDriftAfterPrimaryRestart(t *testing.T) {
 		t.Fatalf("expected drift auto-resync k8s-0 -> 192.168.69.21:7420, got %v", got)
 	}
 }
+
+func TestControllerPublishRefusesWhenUnlistedReplicaStillMounted(t *testing.T) {
+	// Reproduces Issue 4 trigger: PublishedTo is empty (e.g. after controller failover),
+	// yet k8s-1 still holds an active local ublk mount. ControllerPublishVolume(k8s-2)
+	// must return FailedPrecondition instead of promoting k8s-2 mid-detach.
+	agent1 := &mockNodeAgent{
+		vols: []engineclient.VolumeInfo{
+			{ID: "vol-thelounge", SizeBytes: 1 << 30, Epoch: 3, ReplMode: "sync", DevicePath: "/dev/ublkb5"},
+		},
+	}
+	agent2 := &mockNodeAgent{
+		vols: []engineclient.VolumeInfo{
+			{ID: "vol-thelounge", SizeBytes: 1 << 30, Epoch: 3, ReplMode: "sync", DevicePath: ""},
+		},
+	}
+	srv1 := httptest.NewServer(agent1.handler())
+	defer srv1.Close()
+	srv2 := httptest.NewServer(agent2.handler())
+	defer srv2.Close()
+
+	drv := NewDriver(Config{
+		Mode: "controller",
+		StaticPeers: []NodePeer{
+			{NodeName: "k8s-1", AgentAddress: srv1.URL, ReplHost: "192.168.69.21", ReplPort: 7420, Client: engineclient.NewHTTP(srv1.URL)},
+			{NodeName: "k8s-2", AgentAddress: srv2.URL, ReplHost: "192.168.69.22", ReplPort: 7420, Client: engineclient.NewHTTP(srv2.URL)},
+		},
+	})
+	drv.volumes["vol-thelounge"] = &volumeRecord{
+		ID:           "vol-thelounge",
+		Name:         "vol-thelounge",
+		Pool:         DefaultPoolName,
+		SizeBytes:    1 << 30,
+		ReplMode:     "sync",
+		Replicas:     2,
+		Compression:  true,
+		AccessMode:   "RWO",
+		QuorumPolicy: "auto-failover",
+		PrimaryNode:  "k8s-1",
+		ReplicaNodes: []string{"k8s-2"},
+		Epoch:        3,
+		PublishedTo:  map[string]bool{},
+	}
+
+	capReq := &csipb.VolumeCapability{
+		AccessType: &csipb.VolumeCapability_Mount{Mount: &csipb.VolumeCapability_MountVolume{FsType: "ext4"}},
+		AccessMode: &csipb.VolumeCapability_AccessMode{Mode: csipb.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
+	}
+
+	_, err := drv.ControllerPublishVolume(context.Background(), &csipb.ControllerPublishVolumeRequest{
+		VolumeId:         "vol-thelounge",
+		NodeId:           "k8s-2",
+		VolumeCapability: capReq,
+	})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("expected FailedPrecondition while k8s-1 still holds live ublk mount, got %v", err)
+	}
+	if drv.volumes["vol-thelounge"].PrimaryNode != "k8s-1" || drv.volumes["vol-thelounge"].Epoch != 3 {
+		t.Fatalf("primary must stay k8s-1 at epoch 3, got %s epoch %d",
+			drv.volumes["vol-thelounge"].PrimaryNode, drv.volumes["vol-thelounge"].Epoch)
+	}
+
+	// Once k8s-1 unmounts, publishing to k8s-2 succeeds cleanly.
+	agent1.mu.Lock()
+	agent1.vols[0].DevicePath = ""
+	agent1.mu.Unlock()
+	resp, err := drv.ControllerPublishVolume(context.Background(), &csipb.ControllerPublishVolumeRequest{
+		VolumeId:         "vol-thelounge",
+		NodeId:           "k8s-2",
+		VolumeCapability: capReq,
+	})
+	if err != nil {
+		t.Fatalf("expected publish to succeed after k8s-1 unmounted, got %v", err)
+	}
+	if resp.PublishContext["primaryNode"] != "k8s-2" || drv.volumes["vol-thelounge"].Epoch != 4 {
+		t.Fatalf("expected k8s-2 promoted at epoch 4, got prim=%s ep=%d",
+			resp.PublishContext["primaryNode"], drv.volumes["vol-thelounge"].Epoch)
+	}
+}
+
+func TestWitnessRespectsStagingCooldownAndPreventsPromotionPingPong(t *testing.T) {
+	// Reproduces the 08:02:31 -> 08:02:50 witness ping-pong:
+	// ControllerPublishVolume promotes k8s-2 to epoch 4, then 19s later witness
+	// runs before k8s-2 finishes NodeStageVolume while k8s-1 briefly still reports a device.
+	// Witness must NOT flip primary back to k8s-1 during the staging cooldown.
+	agent1 := &mockNodeAgent{
+		vols: []engineclient.VolumeInfo{
+			{ID: "vol-lounge", SizeBytes: 1 << 30, Epoch: 3, ReplMode: "sync", DevicePath: ""},
+		},
+	}
+	agent2 := &mockNodeAgent{
+		vols: []engineclient.VolumeInfo{
+			{ID: "vol-lounge", SizeBytes: 1 << 30, Epoch: 3, ReplMode: "sync", DevicePath: ""},
+		},
+	}
+	srv1 := httptest.NewServer(agent1.handler())
+	defer srv1.Close()
+	srv2 := httptest.NewServer(agent2.handler())
+	defer srv2.Close()
+
+	now := time.Date(2026, 12, 30, 8, 2, 31, 0, time.UTC)
+	drv := NewDriver(Config{
+		Mode: "controller",
+		StaticPeers: []NodePeer{
+			{NodeName: "k8s-1", AgentAddress: srv1.URL, ReplHost: "192.168.69.21", ReplPort: 7420, Client: engineclient.NewHTTP(srv1.URL)},
+			{NodeName: "k8s-2", AgentAddress: srv2.URL, ReplHost: "192.168.69.22", ReplPort: 7420, Client: engineclient.NewHTTP(srv2.URL)},
+		},
+	})
+	drv.nowFunc = func() time.Time { return now }
+	drv.volumes["vol-lounge"] = &volumeRecord{
+		ID:           "vol-lounge",
+		Name:         "vol-lounge",
+		Pool:         DefaultPoolName,
+		SizeBytes:    1 << 30,
+		ReplMode:     "sync",
+		Replicas:     2,
+		Compression:  true,
+		AccessMode:   "RWO",
+		QuorumPolicy: "auto-failover",
+		PrimaryNode:  "k8s-1",
+		ReplicaNodes: []string{"k8s-2"},
+		Epoch:        3,
+		PublishedTo:  map[string]bool{},
+	}
+
+	capReq := &csipb.VolumeCapability{
+		AccessType: &csipb.VolumeCapability_Mount{Mount: &csipb.VolumeCapability_MountVolume{FsType: "ext4"}},
+		AccessMode: &csipb.VolumeCapability_AccessMode{Mode: csipb.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
+	}
+	if _, err := drv.ControllerPublishVolume(context.Background(), &csipb.ControllerPublishVolumeRequest{
+		VolumeId:         "vol-lounge",
+		NodeId:           "k8s-2",
+		VolumeCapability: capReq,
+	}); err != nil {
+		t.Fatalf("publish to k8s-2 failed: %v", err)
+	}
+	if drv.volumes["vol-lounge"].PrimaryNode != "k8s-2" || drv.volumes["vol-lounge"].Epoch != 4 {
+		t.Fatalf("expected k8s-2 at epoch 4")
+	}
+
+	// Simulate k8s-1 briefly showing a device 19s later while k8s-2 is still staging
+	agent1.mu.Lock()
+	agent1.vols[0].DevicePath = "/dev/ublkb5"
+	agent1.mu.Unlock()
+	now = now.Add(19 * time.Second)
+
+	drv.reconcileWitnessOnce(context.Background())
+	if drv.volumes["vol-lounge"].PrimaryNode != "k8s-2" || drv.volumes["vol-lounge"].Epoch != 4 {
+		t.Fatalf("witness ping-ponged primary back to %s at epoch %d during staging cooldown",
+			drv.volumes["vol-lounge"].PrimaryNode, drv.volumes["vol-lounge"].Epoch)
+	}
+
+	// Once cooldown expires AND k8s-2 is no longer published, genuine live writer aligns cleanly.
+	now = now.Add(60 * time.Second)
+	drv.mu.Lock()
+	delete(drv.volumes["vol-lounge"].PublishedTo, "k8s-2")
+	drv.volumes["vol-lounge"].PublishedTo["k8s-1"] = true
+	drv.mu.Unlock()
+
+	drv.reconcileWitnessOnce(context.Background())
+	if drv.volumes["vol-lounge"].PrimaryNode != "k8s-1" || drv.volumes["vol-lounge"].Epoch != 5 {
+		t.Fatalf("expected alignment to k8s-1 at epoch 5 after cooldown, got %s ep=%d",
+			drv.volumes["vol-lounge"].PrimaryNode, drv.volumes["vol-lounge"].Epoch)
+	}
+}

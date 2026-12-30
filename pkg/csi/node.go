@@ -1,18 +1,25 @@
 package csi
 
 import (
+	"bufio"
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	csipb "github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/janpuc/ichor/pkg/engineclient"
 )
 
 func (d *Driver) NodeGetCapabilities(_ context.Context, _ *csipb.NodeGetCapabilitiesRequest) (*csipb.NodeGetCapabilitiesResponse, error) {
@@ -159,7 +166,7 @@ func (d *Driver) NodeStageVolume(ctx context.Context, req *csipb.NodeStageVolume
 			return nil, status.Errorf(codes.Internal, "mkdir staging path: %v", err)
 		}
 		if !isMountPoint(stagingPath) {
-			if err := formatIfNeeded(att.DevicePath, fsType); err != nil {
+			if err := formatIfNeeded(ctx, att.DevicePath, fsType); err != nil {
 				return nil, status.Errorf(codes.Internal, "format %s as %s: %v", att.DevicePath, fsType, err)
 			}
 			var mountOpts []string
@@ -216,10 +223,30 @@ func (d *Driver) NodeUnstageVolume(ctx context.Context, req *csipb.NodeUnstageVo
 			}
 		}
 		if !hasStaged || !st.IsRWX {
-			eng := d.localPoolClient(st.Pool)
-			if eng != nil {
-				if err := eng.DetachVolume(ctx, volID); err != nil {
-					return nil, status.Errorf(codes.Internal, "detach ublk volume %s: %v", volID, err)
+			if hasStaged {
+				eng := d.localPoolClient(st.Pool)
+				if eng != nil {
+					if err := eng.DetachVolume(ctx, volID); err != nil {
+						return nil, status.Errorf(codes.Internal, "detach ublk volume %s: %v", volID, err)
+					}
+				}
+			} else {
+				// After an ichor-node restart, in-memory staged state is empty;
+				// detach from all configured local pools so non-default pools never leak ublk devices.
+				seen := make(map[*engineclient.Client]bool)
+				for _, eng := range d.localPools {
+					if eng == nil || seen[eng] {
+						continue
+					}
+					seen[eng] = true
+					if err := eng.DetachVolume(ctx, volID); err != nil {
+						return nil, status.Errorf(codes.Internal, "detach ublk volume %s: %v", volID, err)
+					}
+				}
+				if d.engine != nil && !seen[d.engine] {
+					if err := d.engine.DetachVolume(ctx, volID); err != nil {
+						return nil, status.Errorf(codes.Internal, "detach ublk volume %s: %v", volID, err)
+					}
 				}
 			}
 		}
@@ -411,22 +438,146 @@ func (d *Driver) NodeGetVolumeStats(_ context.Context, req *csipb.NodeGetVolumeS
 
 // Linux block formatting and mounting helpers
 
-func formatIfNeeded(device, fsType string) error {
-	out, err := exec.Command("blkid", "-o", "value", "-s", "TYPE", device).CombinedOutput()
-	if err == nil && strings.TrimSpace(string(out)) != "" {
-		return nil
+const formatProbeHeaderBytes = 128 * 1024 // covers MBR/GPT, ext2/3/4 (1K), XFS (0), ISO/UDF (32K), btrfs (64K)
+
+type formatProbes interface {
+	findMount(device string) (string, error)
+	runBlkid(ctx context.Context, device string) (fsType string, exitCode int, err error)
+	readHeaderExclusive(device string, size int) ([]byte, error)
+	runMkfs(ctx context.Context, device, fsType string) error
+}
+
+type osFormatProbes struct{}
+
+func (osFormatProbes) findMount(device string) (string, error) {
+	return findDeviceMount("/proc/mounts", device)
+}
+
+func (osFormatProbes) runBlkid(ctx context.Context, device string) (string, int, error) {
+	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(pctx, "blkid", "-p", "-o", "value", "-s", "TYPE", device).CombinedOutput()
+	if err == nil {
+		return strings.TrimSpace(string(out)), 0, nil
 	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return strings.TrimSpace(string(out)), exitErr.ExitCode(), err
+	}
+	return strings.TrimSpace(string(out)), -1, err
+}
+
+func (osFormatProbes) readHeaderExclusive(device string, size int) ([]byte, error) {
+	fd, err := syscall.Open(device, syscall.O_RDONLY|syscall.O_EXCL|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("exclusive open %s failed: %w", device, err)
+	}
+	f := os.NewFile(uintptr(fd), device)
+	defer func() { _ = f.Close() }()
+
+	buf := make([]byte, size)
+	if _, err := io.ReadFull(f, buf); err != nil {
+		return nil, fmt.Errorf("read first %d bytes of %s failed: %w", size, device, err)
+	}
+	return buf, nil
+}
+
+func (osFormatProbes) runMkfs(ctx context.Context, device, fsType string) error {
+	mctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
 	switch fsType {
 	case "xfs":
-		if out, err := exec.Command("mkfs.xfs", "-f", device).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(mctx, "mkfs.xfs", "-f", device).CombinedOutput(); err != nil {
 			return fmt.Errorf("mkfs.xfs: %v (%s)", err, strings.TrimSpace(string(out)))
 		}
 	default:
-		if out, err := exec.Command("mkfs.ext4", "-F", "-m", "0", device).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(mctx, "mkfs.ext4", "-F", "-m", "0", device).CombinedOutput(); err != nil {
 			return fmt.Errorf("mkfs.ext4: %v (%s)", err, strings.TrimSpace(string(out)))
 		}
 	}
 	return nil
+}
+
+func findDeviceMount(mountsFile, device string) (string, error) {
+	f, err := os.Open(mountsFile)
+	if err != nil {
+		return "", fmt.Errorf("open %s: %w", mountsFile, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	resolved := device
+	if rp, err := filepath.EvalSymlinks(device); err == nil && rp != "" {
+		resolved = rp
+	}
+
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 2 {
+			continue
+		}
+		src := fields[0]
+		if src == device || src == resolved {
+			return fields[1], nil
+		}
+		if strings.HasPrefix(src, "/") {
+			if srp, err := filepath.EvalSymlinks(src); err == nil && srp == resolved {
+				return fields[1], nil
+			}
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return "", fmt.Errorf("scan %s: %w", mountsFile, err)
+	}
+	return "", nil
+}
+
+// formatIfNeeded formats a brand-new, provably empty, unmounted block device.
+// Fail-closed data safety: refuses to run mkfs unless ALL of the following hold:
+//  1. Device is NOT currently mounted anywhere in /proc/mounts.
+//  2. `blkid -p` explicitly returns exit code 2 (no filesystem signature found).
+//     Any other error (I/O error, timeout, missing binary, exit 1/4) fails closed.
+//  3. Exclusive open (`O_RDONLY | O_EXCL`) succeeds and reading the first 128 KiB
+//     succeeds cleanly and is 100% all-zero (guaranteeing no existing superblock,
+//     partition table, or user data is present).
+func formatIfNeeded(ctx context.Context, device, fsType string) error {
+	return formatIfNeededWithProbes(ctx, device, fsType, osFormatProbes{})
+}
+
+func formatIfNeededWithProbes(ctx context.Context, device, fsType string, probes formatProbes) error {
+	if mountPoint, err := probes.findMount(device); err != nil {
+		return fmt.Errorf("check mount table for %s: %w", device, err)
+	} else if mountPoint != "" {
+		return fmt.Errorf("refusing to format %s: device is already mounted at %s", device, mountPoint)
+	}
+
+	existingFS, exitCode, err := probes.runBlkid(ctx, device)
+	if err == nil {
+		if existingFS != "" {
+			return nil
+		}
+		return fmt.Errorf("refusing to format %s: blkid exited 0 with empty filesystem type", device)
+	}
+	// blkid exit code 2 is the ONLY code meaning "device probed cleanly and no signature found".
+	if exitCode != 2 {
+		return fmt.Errorf("refusing to format %s: blkid probe failed (exit=%d, err=%v, out=%q)", device, exitCode, err, existingFS)
+	}
+
+	hdr, err := probes.readHeaderExclusive(device, formatProbeHeaderBytes)
+	if err != nil {
+		return fmt.Errorf("refusing to format %s: %w", device, err)
+	}
+	if len(hdr) < formatProbeHeaderBytes {
+		return fmt.Errorf("refusing to format %s: short header read (%d < %d)", device, len(hdr), formatProbeHeaderBytes)
+	}
+	for i, b := range hdr {
+		if b != 0 {
+			return fmt.Errorf("refusing to format %s: blkid found no known fs type, but non-zero byte 0x%02x found at offset %d", device, b, i)
+		}
+	}
+
+	log.Printf("ichor-csi: formatting verified blank device %s as %s", device, fsType)
+	return probes.runMkfs(ctx, device, fsType)
 }
 
 func mountDevice(source, target, fsType string, opts []string) error {

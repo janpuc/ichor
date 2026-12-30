@@ -33,8 +33,9 @@ const (
 	ParamPool         = "ichor.janpuc.com/pool"
 	ParamQuorumPolicy = "ichor.janpuc.com/quorumPolicy"
 
-	DefaultPoolName   = "default"
-	DefaultVolumeSize int64 = 1 << 30 // 1 GiB
+	DefaultPoolName      = "default"
+	DefaultVolumeSize    int64 = 1 << 30 // 1 GiB
+	witnessAlignCooldown       = 45 * time.Second
 )
 
 type NodePoolPeer struct {
@@ -108,9 +109,11 @@ type Driver struct {
 	server       *grpc.Server
 
 	mu               sync.RWMutex
+	nowFunc          func() time.Time
 	peers            map[string]NodePeer
 	lastPeersRefresh time.Time
 	lastVolsRefresh  time.Time
+	lastPromotedAt   map[string]time.Time
 	peersSynced      map[string]string
 	downStrikes      map[string]int
 	driftStrikes     map[string]int
@@ -220,12 +223,14 @@ func NewDriver(cfg Config) *Driver {
 		cfg.CRDStore = v1alpha1.NewStore(nil, "")
 	}
 	d := &Driver{
-		cfg:          cfg,
-		engine:       eng,
-		localPools:   localPools,
-		crds:         cfg.CRDStore,
-		shareManager: cfg.ShareManager,
-		peers:        make(map[string]NodePeer),
+		cfg:            cfg,
+		engine:         eng,
+		localPools:     localPools,
+		crds:           cfg.CRDStore,
+		shareManager:   cfg.ShareManager,
+		nowFunc:        time.Now,
+		peers:          make(map[string]NodePeer),
+		lastPromotedAt: make(map[string]time.Time),
 		peersSynced:    make(map[string]string),
 		downStrikes:    make(map[string]int),
 		driftStrikes:   make(map[string]int),
@@ -532,6 +537,13 @@ func (d *Driver) StartWitnessLoop(ctx context.Context) {
 // and standby replicas, persists the CRD, and optionally synchronizes data
 // either from `oldPrimary -> newPrimary` before handoff (`syncFromOldPrimary`)
 // or from `newPrimary -> standbys` after alignment (`triggerResync`).
+func (d *Driver) now() time.Time {
+	if d.nowFunc != nil {
+		return d.nowFunc()
+	}
+	return time.Now()
+}
+
 func (d *Driver) promoteVolumePrimary(
 	ctx context.Context,
 	volID, newPrimary string,
@@ -660,6 +672,7 @@ func (d *Driver) promoteVolumePrimary(
 		cur.Epoch = newEpoch
 		cur.Degraded = degraded
 		recCopy = *cur
+		d.lastPromotedAt[volID] = d.now()
 		if setPeersErr == nil && allReplicasCleared && len(newPeerAddrs) > 0 {
 			d.peersSynced[volID] = fmt.Sprintf("%s|%s", newPrimary, strings.Join(newPeerAddrs, ","))
 		} else {
@@ -883,11 +896,31 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 				d.refreshVolumeFromCRD(ctx, v.ID)
 				d.mu.RLock()
 				latestPrim := v.PrimaryNode
+				var lastProm time.Time
+				publishedToPrim := false
+				publishedToWriter := false
 				if cur, ok := d.volumes[v.ID]; ok {
 					latestPrim = cur.PrimaryNode
+					publishedToPrim = cur.PublishedTo[latestPrim]
+					publishedToWriter = cur.PublishedTo[activeWriter]
 				}
+				lastProm = d.lastPromotedAt[v.ID]
 				d.mu.RUnlock()
 				if latestPrim != activeWriter {
+					// Hysteresis guard: if the current primary is alive and was JUST promoted
+					// (e.g. by ControllerPublishVolume while NodeStageVolume is still mounting),
+					// or is explicitly published to CSI while the old node is still detaching,
+					// do NOT ping-pong primary back during the staging grace window.
+					if primAlive && !lastProm.IsZero() && d.now().Sub(lastProm) < witnessAlignCooldown {
+						log.Printf("ichor-witness: deferring live-writer alignment for %s (%s -> %s): promoted %s ago",
+							v.ID, latestPrim, activeWriter, d.now().Sub(lastProm).Round(time.Second))
+						continue
+					}
+					if primAlive && publishedToPrim && !publishedToWriter {
+						log.Printf("ichor-witness: deferring live-writer alignment for %s (%s -> %s): CSI published to %s",
+							v.ID, latestPrim, activeWriter, latestPrim)
+						continue
+					}
 					_ = d.promoteVolumePrimary(
 						ctx,
 						v.ID,
