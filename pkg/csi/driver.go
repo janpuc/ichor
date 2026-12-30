@@ -520,7 +520,7 @@ func (d *Driver) StartWitnessLoop(ctx context.Context) {
 	case <-time.After(3 * time.Second):
 		d.reconcileWitnessOnce(ctx)
 	}
-	ticker := time.NewTicker(30 * time.Second)
+	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
@@ -831,9 +831,9 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 			d.downStrikes[pr.name]++
 			// Invalidate cached peer IPs immediately if a node pod restarted with a new IP
 			d.lastPeersRefresh = time.Time{}
-			// Standby-only degrade fires on strike 1 (~1-15s, inside the engine's 20s sync
-			// retry window) so 2-replica sync volumes stay RW during planned node reboots.
-			// Primary failover still waits for 4 strikes (~60s) to avoid false failovers.
+			// Standby-only degrade fires on strike 1 (~1-5s, well inside the engine's 20s sync
+			// retry window) so 2-replica sync volumes never return -EIO or remount ext4 RO
+			// during planned node reboots. Primary failover waits for 4 strikes (~20s+).
 			if d.downStrikes[pr.name] >= 1 {
 				standbyDown[pr.name] = true
 			}

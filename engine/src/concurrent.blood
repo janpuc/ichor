@@ -138,16 +138,6 @@ priv fn pack_lba_range_into_batch(
 
 pub const PEER_CONNECT_TIMEOUT_MS: i32 = 1000
 
-priv fn peer_failure_count_locked(dm: view std.sync.Mutex<EngineDaemon>, host: str, port: u16) -> u32 {
-    let pk = "${host}:${port}"
-    dm.with { mut d =>
-        match d.peer_backoff.lookup(pk) {
-            .Some(pb) => pb.failures,
-            .None => 0u32,
-        }
-    }
-}
-
 priv fn take_or_connect_peer_unlocked(
     dm: view std.sync.Mutex<EngineDaemon>,
     host: str,
@@ -286,7 +276,6 @@ priv fn mark_peer_dirty_locked(
 }
 
 pub const SYNC_RETRY_BUDGET_NS: u64 = 20000000000u64
-pub const SYNC_DEAD_PEER_BUDGET_NS: u64 = 1500000000u64
 pub const ASYNC_RETRY_BUDGET_NS: u64 = 500000000u64
 
 /// Sleeps with capped backoff for transient network/connect errors up to
@@ -366,11 +355,6 @@ priv fn send_batch_to_peer_unlocked(
 ) -> Result<bool, EngineError> needs { IchorSys } {
     let t0 = monotonic_ns()
     let attempt: u64 = 0u64
-    let eff_budget = if max_wait_ns > SYNC_DEAD_PEER_BUDGET_NS && peer_failure_count_locked(dm, host, port) >= 3u32 {
-        SYNC_DEAD_PEER_BUDGET_NS
-    } else {
-        max_wait_ns
-    }
     let last_err = EngineError { code: "repl", message: "peer replication send failed" }
     while true {
         let c_res = try take_or_connect_peer_unlocked(dm, host, port, key)
@@ -399,7 +383,7 @@ priv fn send_batch_to_peer_unlocked(
         if stop_on_degraded && is_vol_degraded_locked(dm, vol_id) {
             break
         }
-        if !wait_transient_retry(attempt, t0, eff_budget, last_err.code) {
+        if !wait_transient_retry(attempt, t0, max_wait_ns, last_err.code) {
             break
         }
         attempt = attempt + 1u64
@@ -604,11 +588,6 @@ pub fn flush_volume_concurrent_keyed(
         let last_err = EngineError { code: "repl", message: "sync peer flush failed" }
         for peer in peers {
             let t0 = monotonic_ns()
-            let eff_budget = if peer_failure_count_locked(dm, peer.host, peer.port) >= 3u32 {
-                SYNC_DEAD_PEER_BUDGET_NS
-            } else {
-                SYNC_RETRY_BUDGET_NS
-            }
             let ok = false
             let attempt: u64 = 0u64
             while !ok {
@@ -635,7 +614,7 @@ pub fn flush_volume_concurrent_keyed(
                     if is_vol_degraded_locked(dm, vol_id) {
                         break
                     }
-                    if !wait_transient_retry(attempt, t0, eff_budget, last_err.code) {
+                    if !wait_transient_retry(attempt, t0, SYNC_RETRY_BUDGET_NS, last_err.code) {
                         break
                     }
                     attempt = attempt + 1u64
