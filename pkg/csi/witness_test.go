@@ -872,3 +872,93 @@ func TestWitnessRespectsStagingCooldownAndPreventsPromotionPingPong(t *testing.T
 			drv.volumes["vol-lounge"].PrimaryNode, drv.volumes["vol-lounge"].Epoch)
 	}
 }
+
+func TestCreateVolumeSkipsDeadPeerAndFallsBackToHealthyReplica(t *testing.T) {
+	// Reproduces autobrr provisioning failure when an offline GPU worker (k8s-4)
+	// remains registered in IchorNode CRDs: CreateVolume must skip unreachable k8s-4,
+	// fall back to a healthy storage peer (k8s-0), and mark k8s-4 down for future calls.
+	agent0 := &mockNodeAgent{}
+	agent1 := &mockNodeAgent{}
+	agent2 := &mockNodeAgent{}
+	srv0 := httptest.NewServer(agent0.handler())
+	defer srv0.Close()
+	srv1 := httptest.NewServer(agent1.handler())
+	defer srv1.Close()
+	srv2 := httptest.NewServer(agent2.handler())
+	defer srv2.Close()
+
+	// Closed test server simulates dead/offline k8s-4
+	srv4 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := srv4.URL
+	srv4.Close()
+
+	drv := NewDriver(Config{
+		Mode: "controller",
+		StaticPeers: []NodePeer{
+			{NodeName: "k8s-0", AgentAddress: srv0.URL, ReplHost: "192.168.69.20", ReplPort: 7424, Client: engineclient.NewHTTP(srv0.URL)},
+			{NodeName: "k8s-1", AgentAddress: srv1.URL, ReplHost: "192.168.69.21", ReplPort: 7424, Client: engineclient.NewHTTP(srv1.URL)},
+			{NodeName: "k8s-2", AgentAddress: srv2.URL, ReplHost: "192.168.69.22", ReplPort: 7424, Client: engineclient.NewHTTP(srv2.URL)},
+			{NodeName: "k8s-4", AgentAddress: deadURL, ReplHost: "192.168.69.24", ReplPort: 7424, Client: engineclient.NewHTTP(deadURL)},
+		},
+	})
+
+	req := &csipb.CreateVolumeRequest{
+		Name: "pvc-autobrr-test",
+		CapacityRange: &csipb.CapacityRange{
+			RequiredBytes: 2 << 30,
+		},
+		VolumeCapabilities: []*csipb.VolumeCapability{
+			{
+				AccessType: &csipb.VolumeCapability_Mount{Mount: &csipb.VolumeCapability_MountVolume{FsType: "ext4"}},
+				AccessMode: &csipb.VolumeCapability_AccessMode{Mode: csipb.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
+			},
+		},
+		Parameters: map[string]string{
+			ParamReplMode: "async",
+			ParamReplicas: "2",
+		},
+		AccessibilityRequirements: &csipb.TopologyRequirement{
+			Preferred: []*csipb.Topology{
+				{Segments: map[string]string{TopologyNodeKey: "k8s-2"}},
+				{Segments: map[string]string{TopologyNodeKey: "k8s-4"}},
+			},
+		},
+	}
+
+	resp, err := drv.CreateVolume(context.Background(), req)
+	if err != nil {
+		t.Fatalf("expected CreateVolume to skip dead k8s-4 and fall back, got %v", err)
+	}
+	rec := drv.volumes[resp.Volume.VolumeId]
+	if rec.PrimaryNode != "k8s-2" {
+		t.Fatalf("expected primary k8s-2, got %s", rec.PrimaryNode)
+	}
+	if len(rec.ReplicaNodes) != 1 || rec.ReplicaNodes[0] != "k8s-0" {
+		t.Fatalf("expected fallback replica k8s-0, got %v", rec.ReplicaNodes)
+	}
+	if drv.downStrikes["k8s-4"] == 0 {
+		t.Fatalf("expected k8s-4 marked down after failed dial")
+	}
+
+	// Second volume should rank k8s-4 last immediately without picking it
+	req2 := &csipb.CreateVolumeRequest{
+		Name:               "pvc-autobrr-test-2",
+		CapacityRange:      req.CapacityRange,
+		VolumeCapabilities: req.VolumeCapabilities,
+		Parameters:         req.Parameters,
+		AccessibilityRequirements: &csipb.TopologyRequirement{
+			Preferred: []*csipb.Topology{
+				{Segments: map[string]string{TopologyNodeKey: "k8s-4"}},
+				{Segments: map[string]string{TopologyNodeKey: "k8s-1"}},
+			},
+		},
+	}
+	resp2, err := drv.CreateVolume(context.Background(), req2)
+	if err != nil {
+		t.Fatalf("second CreateVolume failed: %v", err)
+	}
+	rec2 := drv.volumes[resp2.Volume.VolumeId]
+	if rec2.PrimaryNode != "k8s-1" || len(rec2.ReplicaNodes) != 1 || rec2.ReplicaNodes[0] == "k8s-4" {
+		t.Fatalf("expected dead k8s-4 ranked below healthy peers, got prim=%s reps=%v", rec2.PrimaryNode, rec2.ReplicaNodes)
+	}
+}

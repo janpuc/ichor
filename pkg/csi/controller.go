@@ -70,7 +70,7 @@ func validateVolumeCaps(caps []*csipb.VolumeCapability) error {
 	return nil
 }
 
-func (d *Driver) pickNodesLocked(req *csipb.CreateVolumeRequest, pool string, replicas int) ([]NodePeer, error) {
+func (d *Driver) pickCandidateNodesLocked(req *csipb.CreateVolumeRequest, pool string) ([]NodePeer, error) {
 	if len(d.peers) == 0 {
 		return nil, status.Error(codes.Unavailable, "no ichor storage nodes registered")
 	}
@@ -85,40 +85,43 @@ func (d *Driver) pickNodesLocked(req *csipb.CreateVolumeRequest, pool string, re
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].NodeName < all[j].NodeName })
 
-	// Honour preferred topology from WaitForFirstConsumer scheduling
-	var ordered []NodePeer
+	// Partition candidates into healthy (downStrikes == 0) and suspected-down
+	// (downStrikes > 0) so offline nodes like a powered-off GPU worker never
+	// get chosen ahead of healthy storage nodes, while preserving WaitForFirstConsumer
+	// preferred/requisite topology order within each tier.
+	var healthy, down []NodePeer
 	seen := make(map[string]bool)
+	addCandidate := func(p NodePeer) {
+		if seen[p.NodeName] {
+			return
+		}
+		seen[p.NodeName] = true
+		if d.downStrikes[p.NodeName] > 0 {
+			down = append(down, p)
+		} else {
+			healthy = append(healthy, p)
+		}
+	}
 	if topo := req.GetAccessibilityRequirements(); topo != nil {
 		for _, pref := range topo.GetPreferred() {
 			if nodeName, ok := pref.GetSegments()[TopologyNodeKey]; ok {
-				if p, exists := d.peers[nodeName]; exists && p.HasPool(pool) && !seen[nodeName] {
-					ordered = append(ordered, p)
-					seen[nodeName] = true
+				if p, exists := d.peers[nodeName]; exists && p.HasPool(pool) {
+					addCandidate(p)
 				}
 			}
 		}
 		for _, reqSeg := range topo.GetRequisite() {
 			if nodeName, ok := reqSeg.GetSegments()[TopologyNodeKey]; ok {
-				if p, exists := d.peers[nodeName]; exists && p.HasPool(pool) && !seen[nodeName] {
-					ordered = append(ordered, p)
-					seen[nodeName] = true
+				if p, exists := d.peers[nodeName]; exists && p.HasPool(pool) {
+					addCandidate(p)
 				}
 			}
 		}
 	}
 	for _, p := range all {
-		if !seen[p.NodeName] {
-			ordered = append(ordered, p)
-			seen[p.NodeName] = true
-		}
+		addCandidate(p)
 	}
-	if replicas < 1 {
-		replicas = 1
-	}
-	if replicas > len(ordered) {
-		replicas = len(ordered)
-	}
-	return ordered[:replicas], nil
+	return append(healthy, down...), nil
 }
 
 func (d *Driver) ControllerGetCapabilities(_ context.Context, _ *csipb.ControllerGetCapabilitiesRequest) (*csipb.ControllerGetCapabilitiesResponse, error) {
@@ -268,32 +271,42 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csipb.CreateVolumeReques
 		}
 	}
 
-	nodes, err := d.pickNodesLocked(req, poolName, replicas)
+	candidates, err := d.pickCandidateNodesLocked(req, poolName)
 	if err != nil {
 		d.mu.Unlock()
 		return nil, err
 	}
+	if replicas < 1 {
+		replicas = 1
+	}
+	if replicas > len(candidates) {
+		replicas = len(candidates)
+	}
 	// If restoring from a snapshot or cloning a volume, place primary on the node holding the source
 	if srcSnap != nil {
 		if p, ok := d.peers[srcSnap.Node]; ok {
-			nodes = prependNode(nodes, p, replicas)
+			candidates = prependNode(candidates, p, len(candidates))
 		}
 	} else if srcVol != nil {
 		if p, ok := d.peers[srcVol.PrimaryNode]; ok {
-			nodes = prependNode(nodes, p, replicas)
+			candidates = prependNode(candidates, p, len(candidates))
 		}
 	}
 	d.mu.Unlock()
 
 	volID := deterministicID("ichor", name)
-	primary := nodes[0]
-	primCli := primary.PoolClient(poolName)
+	var primary NodePeer
+	var primCli *engineclient.Client
 
 	if srcSnap != nil {
+		primary = candidates[0]
+		primCli = primary.PoolClient(poolName)
 		if err := primCli.CloneVolume(ctx, volID, srcSnap.ID, uint64(sizeBytes), replMode, compression); err != nil {
 			return nil, status.Errorf(codes.Internal, "clone volume from snapshot: %v", err)
 		}
 	} else if srcVol != nil {
+		primary = candidates[0]
+		primCli = primary.PoolClient(poolName)
 		tmpSnap := deterministicID("clonesnap", volID)
 		if err := primCli.CreateSnapshot(ctx, tmpSnap, srcVol.ID); err != nil {
 			return nil, status.Errorf(codes.Internal, "snapshot source volume for clone: %v", err)
@@ -304,27 +317,66 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csipb.CreateVolumeReques
 		}
 		_ = primCli.DeleteSnapshot(ctx, tmpSnap)
 	} else {
-		if err := primCli.CreateVolumeExt(ctx, volID, uint64(sizeBytes), replMode, compression, encrypted); err != nil {
-			if !engineclient.IsCode(err, "exists") {
-				return nil, status.Errorf(codes.Internal, "create volume on primary %s: %v", primary.NodeName, err)
+		var lastPrimErr error
+		pickedPrimary := false
+		for _, cand := range candidates {
+			cli := cand.PoolClient(poolName)
+			pctx, pcancel := context.WithTimeout(ctx, 5*time.Second)
+			cerr := cli.CreateVolumeExt(pctx, volID, uint64(sizeBytes), replMode, compression, encrypted)
+			pcancel()
+			if cerr == nil || engineclient.IsCode(cerr, "exists") {
+				primary = cand
+				primCli = cli
+				pickedPrimary = true
+				break
 			}
+			lastPrimErr = cerr
+			d.mu.Lock()
+			d.downStrikes[cand.NodeName]++
+			d.mu.Unlock()
+			log.Printf("ichor-csi: skipping unreachable primary candidate %s for %s: %v", cand.NodeName, volID, cerr)
+		}
+		if !pickedPrimary {
+			return nil, status.Errorf(codes.Internal, "create volume on primary: %v", lastPrimErr)
 		}
 	}
 
+	wantReplicas := replicas - 1
 	var replicaNames []string
 	var peerAddrs []string
-	for _, rep := range nodes[1:] {
+	var lastRepErr error
+	for _, rep := range candidates {
+		if len(replicaNames) >= wantReplicas {
+			break
+		}
+		if rep.NodeName == primary.NodeName {
+			continue
+		}
 		repCli := rep.PoolClient(poolName)
-		if err := repCli.CreateVolumeExt(ctx, volID, uint64(sizeBytes), replMode, compression, encrypted); err != nil && !engineclient.IsCode(err, "exists") {
-			return nil, status.Errorf(codes.Internal, "create replica on %s: %v", rep.NodeName, err)
+		rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
+		rerr := repCli.CreateVolumeExt(rctx, volID, uint64(sizeBytes), replMode, compression, encrypted)
+		rcancel()
+		if rerr != nil && !engineclient.IsCode(rerr, "exists") {
+			lastRepErr = rerr
+			d.mu.Lock()
+			d.downStrikes[rep.NodeName]++
+			d.mu.Unlock()
+			log.Printf("ichor-csi: skipping unreachable replica candidate %s for %s: %v", rep.NodeName, volID, rerr)
+			continue
 		}
 		replicaNames = append(replicaNames, rep.NodeName)
 		rh, rp := rep.PoolReplEndpoint(poolName)
 		peerAddrs = append(peerAddrs, fmt.Sprintf("%s:%d", rh, rp))
 	}
+	if len(replicaNames) < wantReplicas {
+		return nil, status.Errorf(codes.Internal, "create %d replica(s) for %s (placed %d): %v", wantReplicas, volID, len(replicaNames), lastRepErr)
+	}
 	if len(peerAddrs) > 0 {
-		if err := primCli.SetPeers(ctx, volID, peerAddrs); err != nil {
-			return nil, status.Errorf(codes.Internal, "configure replication peers: %v", err)
+		sctx, scancel := context.WithTimeout(ctx, 5*time.Second)
+		serr := primCli.SetPeers(sctx, volID, peerAddrs)
+		scancel()
+		if serr != nil {
+			return nil, status.Errorf(codes.Internal, "configure replication peers: %v", serr)
 		}
 	}
 
@@ -349,7 +401,7 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csipb.CreateVolumeReques
 		Pool:         poolName,
 		SizeBytes:    sizeBytes,
 		ReplMode:     replMode,
-		Replicas:     len(nodes),
+		Replicas:     1 + len(replicaNames),
 		Compression:  compression,
 		Encrypted:    encrypted,
 		AccessMode:   accessMode,
