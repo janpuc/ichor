@@ -241,6 +241,17 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csipb.CreateVolumeReques
 			topologyMode = "strict"
 		}
 	}
+	remoteAttachPolicy := strings.ToLower(strings.TrimSpace(params[ParamRemoteAttachPolicy]))
+	if remoteAttachPolicy != "" && remoteAttachPolicy != "auto-localize" && remoteAttachPolicy != "fallback" && remoteAttachPolicy != "none" {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid %s %q (expected auto-localize, fallback, or none)", ParamRemoteAttachPolicy, remoteAttachPolicy)
+	}
+	if remoteAttachPolicy == "" {
+		if !isRWX && (replMode == "async" || replMode == "sync") && topologyMode == "any" {
+			remoteAttachPolicy = "auto-localize"
+		} else {
+			remoteAttachPolicy = "none"
+		}
+	}
 	fsType := params["csi.storage.k8s.io/fstype"]
 	if fsType == "" {
 		fsType = "ext4"
@@ -407,18 +418,20 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csipb.CreateVolumeReques
 	}
 
 	rec := &volumeRecord{
-		ID:           volID,
-		Name:         name,
-		Pool:         poolName,
-		SizeBytes:    sizeBytes,
-		ReplMode:     replMode,
-		Replicas:     1 + len(replicaNames),
-		Compression:  compression,
-		Encrypted:    encrypted,
-		AccessMode:   accessMode,
-		QuorumPolicy: quorumPolicy,
-		TopologyMode: topologyMode,
-		ShareService: shareService,
+		ID:                 volID,
+		Name:               name,
+		Pool:               poolName,
+		SizeBytes:          sizeBytes,
+		ReplMode:           replMode,
+		Replicas:           1 + len(replicaNames),
+		DesiredReplicas:    replicas,
+		Compression:        compression,
+		Encrypted:          encrypted,
+		AccessMode:         accessMode,
+		QuorumPolicy:       quorumPolicy,
+		TopologyMode:       topologyMode,
+		RemoteAttachPolicy: remoteAttachPolicy,
+		ShareService:       shareService,
 		PrimaryNode:  primary.NodeName,
 		ReplicaNodes: replicaNames,
 		Epoch:        1,
@@ -478,8 +491,9 @@ func (d *Driver) toCSIVolume(rec *volumeRecord) *csipb.Volume {
 			ParamReplMode:     rec.ReplMode,
 			ParamCompression:  strconv.FormatBool(rec.Compression),
 			ParamEncrypted:    strconv.FormatBool(rec.Encrypted),
-			ParamTopologyMode: topoMode,
-			"primaryNode":     rec.PrimaryNode,
+			ParamTopologyMode:       topoMode,
+			ParamRemoteAttachPolicy: rec.effectiveRemoteAttachPolicy(),
+			"primaryNode":           rec.PrimaryNode,
 			"accessMode":      rec.AccessMode,
 		},
 	}

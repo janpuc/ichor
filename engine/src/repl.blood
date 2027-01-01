@@ -532,6 +532,84 @@ pub fn hydrate_volume_from_peer(
     hydrated
 }
 
+/// Pulls only the final delta (modified, added, or discarded extents) from a
+/// remote primary into an already-hydrated local replica volume. Fails with
+/// code `"retry"` if the delta exceeds `max_delta_extents` so live cutover
+/// never stalls the ublk lane beyond a few milliseconds.
+pub fn hydrate_delta_from_peer(
+    mut store: PoolStore,
+    mut client: ReplClient,
+    vol_id: str,
+    max_delta_extents: u64,
+) -> u64 needs { IchorSys } fails { EngineError } {
+    let local_hashes = Map.new<u64, u64>()
+    let vol_epoch: u64 = 1u64
+    let vol_size: u64 = 0u64
+    match store.volumes.get_view(vol_id) {
+        .Some(v) => {
+            vol_epoch = v.epoch
+            vol_size = v.size_bytes
+            for lba in v.extents.keys_view() {
+                if v.extents.lookup(lba) is .Some(er) {
+                    local_hashes.insert(lba, er.data_xxh64)
+                }
+            }
+        }
+        .None => fail EngineError { code: "not_found", message: "local replica ${vol_id} not found" },
+    }
+    // Flush remote primary without forwarding back to replicas (deadlock-free)
+    client.flush_replica(vol_id, vol_epoch)?
+    let remote_hashes = client.list_lba_hashes(vol_id)?
+
+    let to_fetch: Vec<u64> = []
+    for rlba in remote_hashes.keys_view() {
+        if remote_hashes.lookup(rlba) is .Some(rh) {
+            let need = match local_hashes.lookup(rlba) {
+                .Some(lh) => lh != rh,
+                .None => true,
+            }
+            if need {
+                to_fetch.push(rlba)
+            }
+        }
+    }
+    let to_discard: Vec<u64> = []
+    for llba in local_hashes.keys_view() {
+        if !remote_hashes.contains(llba) {
+            to_discard.push(llba)
+        }
+    }
+    let total_delta = to_fetch.len() + to_discard.len()
+    if max_delta_extents > 0u64 && total_delta > max_delta_extents {
+        fail EngineError {
+            code: "retry",
+            message: "final delta ${total_delta} extents exceeds live cutover budget ${max_delta_extents}",
+        }
+    }
+    let esz = store.extent_size
+    for lba in to_fetch {
+        let off = lba * esz
+        if off >= vol_size {
+            continue
+        }
+        let chunk = std.num.min(esz, vol_size - off)
+        let data = client.remote_read(vol_id, off, chunk.to_u32())?
+        store.write_range(vol_id, off, data.view_of(), false)?
+    }
+    for lba in to_discard {
+        let off = lba * esz
+        if off >= vol_size {
+            continue
+        }
+        let chunk = std.num.min(esz, vol_size - off)
+        store.discard_range(vol_id, off, chunk)?
+    }
+    if total_delta > 0u64 {
+        store.flush_volume_dirty(vol_id)?
+    }
+    total_delta
+}
+
 /// Handles one incoming replication RPC frame against `store` and writes the response frame.
 pub fn handle_repl_frame_keyed(
     mut store: PoolStore,

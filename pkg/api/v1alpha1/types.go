@@ -48,12 +48,13 @@ type IchorNodePool struct {
 }
 
 type IchorNodeSpec struct {
-	NodeName     string          `json:"nodeName"`
-	PoolPath     string          `json:"poolPath"`
-	PoolMode     string          `json:"poolMode"`
-	AgentAddress string          `json:"agentAddress"`
-	ReplAddress  string          `json:"replAddress"`
-	Pools        []IchorNodePool `json:"pools,omitempty"`
+	NodeName              string          `json:"nodeName"`
+	PoolPath              string          `json:"poolPath"`
+	PoolMode              string          `json:"poolMode"`
+	AgentAddress          string          `json:"agentAddress"`
+	ReplAddress           string          `json:"replAddress"`
+	Pools                 []IchorNodePool `json:"pools,omitempty"`
+	LocalizeDisabledPools []string        `json:"localizeDisabledPools,omitempty"`
 }
 
 type IchorNodeStatus struct {
@@ -64,20 +65,22 @@ type IchorNodeStatus struct {
 }
 
 type IchorVolumeSpec struct {
-	VolumeID     string   `json:"volumeId"`
-	Pool         string   `json:"pool,omitempty"`
-	SizeBytes    uint64   `json:"sizeBytes"`
-	ReplMode     string   `json:"replMode"`
-	Replicas     int      `json:"replicas"`
-	Compression  bool     `json:"compression"`
-	Encrypted    bool     `json:"encrypted,omitempty"`
-	AccessMode   string   `json:"accessMode,omitempty"`
-	QuorumPolicy string   `json:"quorumPolicy,omitempty"`
-	TopologyMode string   `json:"topologyMode,omitempty"`
-	ShareService string   `json:"shareService,omitempty"`
-	PrimaryNode  string   `json:"primaryNode"`
-	ReplicaNodes []string `json:"replicaNodes,omitempty"`
-	Epoch        uint64   `json:"epoch"`
+	VolumeID           string   `json:"volumeId"`
+	Pool               string   `json:"pool,omitempty"`
+	SizeBytes          uint64   `json:"sizeBytes"`
+	ReplMode           string   `json:"replMode"`
+	Replicas           int      `json:"replicas"`
+	DesiredReplicas    int      `json:"desiredReplicas,omitempty"`
+	Compression        bool     `json:"compression"`
+	Encrypted          bool     `json:"encrypted,omitempty"`
+	AccessMode         string   `json:"accessMode,omitempty"`
+	QuorumPolicy       string   `json:"quorumPolicy,omitempty"`
+	TopologyMode       string   `json:"topologyMode,omitempty"`
+	RemoteAttachPolicy string   `json:"remoteAttachPolicy,omitempty"`
+	ShareService       string   `json:"shareService,omitempty"`
+	PrimaryNode        string   `json:"primaryNode"`
+	ReplicaNodes       []string `json:"replicaNodes,omitempty"`
+	Epoch              uint64   `json:"epoch"`
 }
 
 type IchorVolumeStatus struct {

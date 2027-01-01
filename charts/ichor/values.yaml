@@ -112,6 +112,18 @@ controller:
   tolerations: []
   antiAffinity: true
   preferControlPlane: true
+  # Automatic background localization for persistent Ethernet remote-attached volumes:
+  # waits dwellAfter before copying data, enforces maxPoolUsage headroom and
+  # per-node opt-out labels (ichor.janpuc.com/localize=false or localize-<pool>=false),
+  # cuts over live via localize_remote with zero pod restart, and trims the fullest
+  # excess standby replica after trimAfter.
+  autoLocalize:
+    enabled: true
+    dwellAfter: 10m
+    trimEnabled: true
+    trimAfter: 1h
+    maxPoolUsage: 0.75
+    maxConcurrent: 1
   resources:
     requests:
       cpu: 10m
@@ -138,6 +150,11 @@ storageClasses:
   #   hydrate locally with ichorctl add-replica. Default for replicated/RWX classes.
   # - "strict" restricts PV spec.nodeAffinity to the initial replica nodes.
   #   Default for single-replica local classes.
+  # Optional per-class remoteAttachPolicy ("auto-localize", "fallback", or "none"):
+  # - "auto-localize" starts immediately over Ethernet, then hydrates and live-switches
+  #   locally after controller.autoLocalize.dwellAfter. Default for replicated "any" classes.
+  # - "fallback" stays remote-attached until operator runs ichorctl add-replica.
+  # - "none" disables auto-localization (default for local and RWX classes).
   classes:
     - name: ichor-local
       replication: local

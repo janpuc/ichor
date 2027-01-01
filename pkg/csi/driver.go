@@ -30,9 +30,10 @@ const (
 	ParamReplicas     = "ichor.janpuc.com/replicas"
 	ParamCompression  = "ichor.janpuc.com/compression"
 	ParamEncrypted    = "ichor.janpuc.com/encrypted"
-	ParamPool         = "ichor.janpuc.com/pool"
-	ParamQuorumPolicy = "ichor.janpuc.com/quorumPolicy"
-	ParamTopologyMode = "ichor.janpuc.com/topologyMode"
+	ParamPool               = "ichor.janpuc.com/pool"
+	ParamQuorumPolicy       = "ichor.janpuc.com/quorumPolicy"
+	ParamTopologyMode       = "ichor.janpuc.com/topologyMode"
+	ParamRemoteAttachPolicy = "ichor.janpuc.com/remoteAttachPolicy"
 
 	DefaultPoolName      = "default"
 	DefaultVolumeSize    int64 = 1 << 30 // 1 GiB
@@ -46,12 +47,22 @@ type NodePoolPeer struct {
 }
 
 type NodePeer struct {
-	NodeName     string
-	AgentAddress string // http://ip:7421 (or empty for local unix socket)
-	ReplHost     string
-	ReplPort     uint16
-	Pools        map[string]NodePoolPeer
-	Client       *engineclient.Client
+	NodeName              string
+	AgentAddress          string // http://ip:7421 (or empty for local unix socket)
+	ReplHost              string
+	ReplPort              uint16
+	Pools                 map[string]NodePoolPeer
+	LocalizeDisabledPools []string
+	Client                *engineclient.Client
+}
+
+func (p NodePeer) CanLocalize(pool string) bool {
+	for _, dp := range p.LocalizeDisabledPools {
+		if dp == "*" || dp == pool {
+			return false
+		}
+	}
+	return true
 }
 
 func (p NodePeer) PoolClient(pool string) *engineclient.Client {
@@ -94,6 +105,7 @@ type Config struct {
 	CRDStore      *v1alpha1.Store
 	ShareManager  *rwx.ShareManager
 	StaticPeers   []NodePeer
+	AutoLocalize  AutoLocalizeConfig
 }
 
 type Driver struct {
@@ -117,10 +129,13 @@ type Driver struct {
 	lastPromotedAt   map[string]time.Time
 	publishedAt      map[string]time.Time
 	peersSynced      map[string]string
-	downStrikes      map[string]int
-	driftStrikes     map[string]int
-	resyncInFlight   map[string]bool
-	volumes          map[string]*volumeRecord
+	downStrikes       map[string]int
+	driftStrikes      map[string]int
+	resyncInFlight    map[string]bool
+	remoteAttachSince map[string]time.Time
+	localizeInFlight  map[string]bool
+	localizedAt       map[string]time.Time
+	volumes           map[string]*volumeRecord
 	volByName  map[string]string
 	snapshots  map[string]*snapshotRecord
 	snapByName map[string]string
@@ -132,14 +147,16 @@ type volumeRecord struct {
 	Name         string
 	Pool         string
 	SizeBytes    int64
-	ReplMode     string
-	Replicas     int
-	Compression  bool
-	Encrypted    bool
-	AccessMode   string // "RWO" or "RWX"
-	QuorumPolicy string // "strict" or "auto-failover"
-	TopologyMode string // "any" or "strict"
-	ShareService string
+	ReplMode           string
+	Replicas           int
+	DesiredReplicas    int
+	Compression        bool
+	Encrypted          bool
+	AccessMode         string // "RWO" or "RWX"
+	QuorumPolicy       string // "strict" or "auto-failover"
+	TopologyMode       string // "any" or "strict"
+	RemoteAttachPolicy string // "auto-localize", "fallback", or "none"
+	ShareService       string
 	PrimaryNode  string
 	ReplicaNodes []string
 	Epoch        uint64
@@ -153,14 +170,16 @@ func (v *volumeRecord) toCRDSpec() v1alpha1.IchorVolumeSpec {
 		VolumeID:     v.ID,
 		Pool:         v.Pool,
 		SizeBytes:    uint64(v.SizeBytes),
-		ReplMode:     v.ReplMode,
-		Replicas:     v.Replicas,
-		Compression:  v.Compression,
-		Encrypted:    v.Encrypted,
-		AccessMode:   v.AccessMode,
-		QuorumPolicy: v.QuorumPolicy,
-		TopologyMode: v.TopologyMode,
-		ShareService: v.ShareService,
+		ReplMode:           v.ReplMode,
+		Replicas:           v.Replicas,
+		DesiredReplicas:    v.DesiredReplicas,
+		Compression:        v.Compression,
+		Encrypted:          v.Encrypted,
+		AccessMode:         v.AccessMode,
+		QuorumPolicy:       v.QuorumPolicy,
+		TopologyMode:       v.TopologyMode,
+		RemoteAttachPolicy: v.RemoteAttachPolicy,
+		ShareService:       v.ShareService,
 		PrimaryNode:  v.PrimaryNode,
 		ReplicaNodes: v.ReplicaNodes,
 		Epoch:        v.Epoch,
@@ -178,6 +197,19 @@ func (v *volumeRecord) effectiveTopologyMode() string {
 		return "any"
 	}
 	return "strict"
+}
+
+func (v *volumeRecord) effectiveRemoteAttachPolicy() string {
+	if v.AccessMode == "RWX" {
+		return "none"
+	}
+	if v.RemoteAttachPolicy == "auto-localize" || v.RemoteAttachPolicy == "fallback" || v.RemoteAttachPolicy == "none" {
+		return v.RemoteAttachPolicy
+	}
+	if (v.ReplMode == "async" || v.ReplMode == "sync") && v.effectiveTopologyMode() == "any" {
+		return "auto-localize"
+	}
+	return "none"
 }
 
 func (v *volumeRecord) allNodes() []string {
@@ -250,10 +282,13 @@ func NewDriver(cfg Config) *Driver {
 		lastPromotedAt: make(map[string]time.Time),
 		publishedAt:    make(map[string]time.Time),
 		peersSynced:    make(map[string]string),
-		downStrikes:    make(map[string]int),
-		driftStrikes:   make(map[string]int),
-		resyncInFlight: make(map[string]bool),
-		volumes:        make(map[string]*volumeRecord),
+		downStrikes:       make(map[string]int),
+		driftStrikes:      make(map[string]int),
+		resyncInFlight:    make(map[string]bool),
+		remoteAttachSince: make(map[string]time.Time),
+		localizeInFlight:  make(map[string]bool),
+		localizedAt:       make(map[string]time.Time),
+		volumes:           make(map[string]*volumeRecord),
 		volByName:    make(map[string]string),
 		snapshots:    make(map[string]*snapshotRecord),
 		snapByName:   make(map[string]string),
@@ -327,12 +362,13 @@ func (d *Driver) RefreshPeersFromCRDs(ctx context.Context) error {
 			}
 		}
 		peers = append(peers, NodePeer{
-			NodeName:     n.NodeName,
-			AgentAddress: n.AgentAddress,
-			ReplHost:     host,
-			ReplPort:     port,
-			Pools:        poolsMap,
-			Client:       engineclient.NewHTTP(n.AgentAddress),
+			NodeName:              n.NodeName,
+			AgentAddress:          n.AgentAddress,
+			ReplHost:              host,
+			ReplPort:              port,
+			Pools:                 poolsMap,
+			LocalizeDisabledPools: append([]string(nil), n.LocalizeDisabledPools...),
+			Client:                engineclient.NewHTTP(n.AgentAddress),
 		})
 	}
 	d.SetPeers(peers)
@@ -384,6 +420,12 @@ func (d *Driver) applyVolumeEntryLocked(ve v1alpha1.VolumeEntry) {
 			if ve.Spec.TopologyMode != "" {
 				existing.TopologyMode = ve.Spec.TopologyMode
 			}
+			if ve.Spec.RemoteAttachPolicy != "" {
+				existing.RemoteAttachPolicy = ve.Spec.RemoteAttachPolicy
+			}
+			if ve.Spec.DesiredReplicas > 0 {
+				existing.DesiredReplicas = ve.Spec.DesiredReplicas
+			}
 			delete(d.peersSynced, ve.Spec.VolumeID)
 		}
 		return
@@ -393,18 +435,20 @@ func (d *Driver) applyVolumeEntryLocked(ve v1alpha1.VolumeEntry) {
 		pub[ve.Status.AttachedNode] = true
 	}
 	d.volumes[ve.Spec.VolumeID] = &volumeRecord{
-		ID:           ve.Spec.VolumeID,
-		Name:         ve.Spec.VolumeID,
-		Pool:         pool,
-		SizeBytes:    int64(ve.Spec.SizeBytes),
-		ReplMode:     ve.Spec.ReplMode,
-		Replicas:     ve.Spec.Replicas,
-		Compression:  ve.Spec.Compression,
-		Encrypted:    ve.Spec.Encrypted,
-		AccessMode:   accessMode,
-		QuorumPolicy: ve.Spec.QuorumPolicy,
-		TopologyMode: ve.Spec.TopologyMode,
-		ShareService: ve.Spec.ShareService,
+		ID:                 ve.Spec.VolumeID,
+		Name:               ve.Spec.VolumeID,
+		Pool:               pool,
+		SizeBytes:          int64(ve.Spec.SizeBytes),
+		ReplMode:           ve.Spec.ReplMode,
+		Replicas:           ve.Spec.Replicas,
+		DesiredReplicas:    ve.Spec.DesiredReplicas,
+		Compression:        ve.Spec.Compression,
+		Encrypted:          ve.Spec.Encrypted,
+		AccessMode:         accessMode,
+		QuorumPolicy:       ve.Spec.QuorumPolicy,
+		TopologyMode:       ve.Spec.TopologyMode,
+		RemoteAttachPolicy: ve.Spec.RemoteAttachPolicy,
+		ShareService:       ve.Spec.ShareService,
 		PrimaryNode:  ve.Spec.PrimaryNode,
 		ReplicaNodes: append([]string(nil), ve.Spec.ReplicaNodes...),
 		Epoch:        ve.Spec.Epoch,
@@ -786,6 +830,7 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 		remoteTarget  map[string]string
 		epochs        map[string]uint64
 		logicalBytes  map[string]uint64
+		physicalBytes map[string]uint64
 	}
 	probeCh := make(chan nodeProbe, len(peersCopy))
 	for name, p := range peersCopy {
@@ -797,6 +842,7 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 				remoteTarget:  make(map[string]string),
 				epochs:        make(map[string]uint64),
 				logicalBytes:  make(map[string]uint64),
+				physicalBytes: make(map[string]uint64),
 			}
 			if peer.Client == nil {
 				probeCh <- res
@@ -825,6 +871,7 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 						}
 						if lv.RemoteHost == "" {
 							res.logicalBytes[lv.ID] = lv.LogicalBytes
+							res.physicalBytes[lv.ID] = lv.PhysicalBytes
 						}
 					}
 				}
@@ -841,6 +888,7 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 	remoteTargetByVol := make(map[string]string)
 	epochByNode := make(map[string]map[string]uint64, len(peersCopy))
 	logicalBytesByNode := make(map[string]map[string]uint64, len(peersCopy))
+	physicalBytesByNode := make(map[string]map[string]uint64, len(peersCopy))
 	maxEpochByVol := make(map[string]uint64)
 	for range peersCopy {
 		pr := <-probeCh
@@ -848,6 +896,7 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 		remoteMountedByNode[pr.name] = pr.remoteMounted
 		epochByNode[pr.name] = pr.epochs
 		logicalBytesByNode[pr.name] = pr.logicalBytes
+		physicalBytesByNode[pr.name] = pr.physicalBytes
 		for vid, rhost := range pr.remoteTarget {
 			remoteTargetByVol[vid] = rhost
 		}
@@ -1250,6 +1299,18 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 			}
 		}
 	}
+
+	d.reconcileAutoLocalize(
+		ctx,
+		volsCopy,
+		peersCopy,
+		alive,
+		mountedByNode,
+		remoteMountedByNode,
+		logicalBytesByNode,
+		physicalBytesByNode,
+		maxEpochByVol,
+	)
 }
 
 func splitHostPort(addr string, def uint16) (string, uint16) {

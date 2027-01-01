@@ -93,6 +93,13 @@ type ResyncResult struct {
 	BytesSent      uint64 `json:"bytes_sent"`
 }
 
+type LocalizeResult struct {
+	VolumeID     string `json:"volume_id"`
+	Localized    bool   `json:"localized"`
+	AlreadyLocal bool   `json:"already_local"`
+	DeltaExtents uint64 `json:"delta_extents"`
+}
+
 type PingResult struct {
 	Node          string `json:"node"`
 	UblkAvailable bool   `json:"ublk_available"`
@@ -496,6 +503,18 @@ func (c *Client) RetargetRemote(ctx context.Context, volID, remoteHost string, r
 		"remote_port": remotePort,
 	}, &res)
 	return res.Retargeted, err
+}
+
+func (c *Client) LocalizeRemote(ctx context.Context, volID string, epoch uint64, peers []string, maxDeltaExtents uint64) (LocalizeResult, error) {
+	var res LocalizeResult
+	err := c.Call(ctx, map[string]any{
+		"op":                "localize_remote",
+		"volume_id":         volID,
+		"epoch":             epoch,
+		"peers":             strings.Join(peers, ","),
+		"max_delta_extents": maxDeltaExtents,
+	}, &res)
+	return res, err
 }
 
 func (c *Client) GC(ctx context.Context, minDeadPct uint64) (GcResult, error) {

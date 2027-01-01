@@ -1225,6 +1225,67 @@ pub fn EngineDaemon.handle_ipc_request(mut d: EngineDaemon, line: str) -> str ne
         return ok_json("{\"volume_id\":\"${json_escape(vol_id)}\",\"retargeted\":${retargeted}}")
     }
 
+    if op == "localize_remote" {
+        let vol_id = json_str_field(cur, "volume_id", "")
+        let epoch = json_u64_field(cur, "epoch", 0u64)
+        let peers_csv = json_str_field(cur, "peers", "")
+        let max_delta = json_u64_field(cur, "max_delta_extents", 512u64)
+        if vol_id.is_empty() {
+            return err_json("invalid", "volume_id is required")
+        }
+        let remote_info: Option<(str, u16)> = match d.ublk_devices.get_view(vol_id) {
+            .Some(dev) => {
+                if dev.remote_host.is_empty() {
+                    return ok_json("{\"volume_id\":\"${json_escape(vol_id)}\",\"localized\":false,\"already_local\":true,\"delta_extents\":0}")
+                }
+                Option.Some((dev.remote_host.clone(), dev.remote_port))
+            }
+            .None => Option.None,
+        }
+        let (rhost, rport) = match remote_info {
+            .Some(t) => t,
+            .None => return ok_json("{\"volume_id\":\"${json_escape(vol_id)}\",\"localized\":false,\"already_local\":false,\"delta_extents\":0}"),
+        }
+        if !d.store.volumes.contains(vol_id) {
+            return err_json("not_found", "local replica ${vol_id} not found")
+        }
+        let sync_res = try {
+            let c = ReplClient.connect_keyed(rhost, rport, 5000, d.cluster_key.view_of())?
+            defer { c.close() }
+            let delta = hydrate_delta_from_peer(mut d.store, mut c, vol_id, max_delta)?
+            if epoch > 0u64 {
+                d.store.set_volume_epoch(vol_id, epoch)?
+                d.prune_volume_caches(vol_id, false)
+            }
+            delta
+        }
+        let delta_extents = match sync_res {
+            .Ok(n) => n,
+            .Err(err) => return err_json(err.code, err.message),
+        }
+        let peers: Vec<PeerEndpoint> = []
+        if !peers_csv.is_empty() {
+            for entry in peers_csv.split(",") {
+                let parts = entry.trim().split(":")
+                if parts.len() == 2u64 {
+                    let p = (std.num.parse_u64(parts[1u64]) catch { _ => 7420u64 }).to_u16()
+                    peers.push(PeerEndpoint { host: parts[0u64].clone(), port: p })
+                }
+            }
+        }
+        d.set_peers(vol_id, move peers)
+        if d.ublk_devices.remove(vol_id) is .Some(dev) {
+            let updated = UblkDevice {
+                remote_host: "",
+                remote_port: 0u16,
+                ..dev
+            }
+            d.ublk_devices.insert(vol_id.clone(), move updated)
+            d.persist_ublk_state()
+        }
+        return ok_json("{\"volume_id\":\"${json_escape(vol_id)}\",\"localized\":true,\"already_local\":false,\"delta_extents\":${delta_extents}}")
+    }
+
     if op == "set_epoch" {
         let vol_id = json_str_field(cur, "volume_id", "")
         let epoch = json_u64_field(cur, "epoch", 1u64)

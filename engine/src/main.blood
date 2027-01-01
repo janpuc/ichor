@@ -444,7 +444,7 @@ pub fn main() {
             return
         }
         if args[0u64] == "--version" || args[0u64] == "version" {
-            print_out("ichor-engine 0.4.17\n")
+            print_out("ichor-engine 0.4.18\n")
             return
         }
         if args[0u64] == "daemon" {

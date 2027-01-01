@@ -66,6 +66,14 @@ spec:
             - --metrics-addr=:{{ .Values.controller.metricsPort }}
             - --namespace={{ .Release.Namespace }}
             - --share-image={{ include "ichor.image" . }}
+            {{- with .Values.controller.autoLocalize }}
+            - --auto-localize={{ .enabled }}
+            - --auto-localize-after={{ default "10m" .dwellAfter }}
+            - --auto-localize-trim={{ if hasKey . "trimEnabled" }}{{ .trimEnabled }}{{ else }}true{{ end }}
+            - --auto-localize-trim-after={{ default "1h" .trimAfter }}
+            - --auto-localize-max-pool-usage={{ default 0.75 .maxPoolUsage }}
+            - --auto-localize-max-concurrent={{ default 1 .maxConcurrent }}
+            {{- end }}
           env:
             - name: POD_NAME
               valueFrom:

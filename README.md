@@ -217,6 +217,7 @@ By default the chart creates five `StorageClass`es and one `VolumeSnapshotClass`
 - `ichor.janpuc.com/replicas`: `"1"`, `"2"`, or `"3"` (3-replica `sync` uses 2-of-3 majority quorum)
 - `ichor.janpuc.com/quorumPolicy`: `auto-failover` or `strict`
 - `ichor.janpuc.com/topologyMode`: `any` (default for replicated and RWX classes, omits immutable PV `spec.nodeAffinity` so pods can move to newly added nodes via remote-attach) or `strict` (default for single-replica `local` classes, pins PV `spec.nodeAffinity` to replica nodes)
+- `ichor.janpuc.com/remoteAttachPolicy`: `auto-localize` (default for replicated `any` classes, automatically hydrates and live-cuts over persistent remote-attached volumes to local disk with zero pod restart after `controller.autoLocalize.dwellAfter`, then trims excess standby replicas after `trimAfter`), `fallback`, or `none`. Opt out an incomplete node or pool with `kubectl label node <node> ichor.janpuc.com/localize-<pool>=false` (or `ichor.janpuc.com/localize=false`)
 - `ichor.janpuc.com/compression`: `"true"` (default) or `"false"`
 - `ichor.janpuc.com/encrypted`: `"true"` or `"false"` (at-rest ChaCha20-Poly1305 using the cluster key Secret)
 - `csi.storage.k8s.io/fstype`: `ext4` (default) or `xfs`

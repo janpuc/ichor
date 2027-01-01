@@ -2194,6 +2194,7 @@ pub fn serve_ipc_routed(
                     || trimmed.contains("\"delete_volume\"")
                     || trimmed.contains("\"resize_volume\"")
                     || trimmed.contains("\"retarget_remote\"")
+                    || trimmed.contains("\"localize_remote\"")
                 let is_slow_ipc = trimmed.contains("\"drain_volume\"")
                     || trimmed.contains("\"resync_peer\"")
                     || trimmed.contains("\"scrub\"")

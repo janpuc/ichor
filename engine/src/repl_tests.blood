@@ -1267,3 +1267,114 @@ test "dead peer backoff and decoupled IPC prevent unix socket starvation" {
         }
     }
 }
+
+priv fn hydrate_delta_for_test(
+    mt: view std.sync.Mutex<EngineDaemon>,
+    port: u16,
+    key: [u8],
+    max_delta: u64,
+) -> Result<u64, EngineError> needs { IchorSys } {
+    mt.with { mut d =>
+        try {
+            let c = ReplClient.connect_keyed("127.0.0.1", port, 5000, key)?
+            defer { c.close() }
+            hydrate_delta_from_peer(mut d.store, mut c, "loc-vol", max_delta)?
+        }
+    }
+}
+
+priv fn localize_ipc_for_test(mt: view std.sync.Mutex<EngineDaemon>, req: str) -> str needs { IchorSys } {
+    mt.with { mut d => d.handle_ipc_request(req) }
+}
+
+test "hydrate_delta_from_peer syncs modified, added, and discarded extents and enforces retry budget" {
+    provide { std.sys.Host, IchorSys, std.tasks.PoolTasks } {
+        let tmp_p = std.r#test.TempDir.with_prefix("ichor-loc-p-")?
+        let root_p = tmp_p.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move tmp_p) }
+
+        let tmp_t = std.r#test.TempDir.with_prefix("ichor-loc-t-")?
+        let root_t = tmp_t.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move tmp_t) }
+
+        let key_str = "localize-test-key-v0418"
+        let key32 = crypto_sha256(key_str)
+
+        let dp = EngineDaemon.open("node-p", root_p, "dir", DEFAULT_EXTENT_SIZE, 4194304u64)?
+        dp.set_cluster_key(key_str)
+        let dt = EngineDaemon.open("node-t", root_t, "dir", DEFAULT_EXTENT_SIZE, 4194304u64)?
+        dt.set_cluster_key(key_str)
+
+        let (lfd_p, port_p) = tcp_listen("127.0.0.1", 0u16)?
+        let esz = DEFAULT_EXTENT_SIZE.to_u64()
+        dp.store.create_volume("loc-vol", 4u64 * esz, REPL_ASYNC, true)?
+        dt.store.create_volume("loc-vol", 4u64 * esz, REPL_ASYNC, true)?
+
+        let ext0_v1 = make_pseudo_random(esz, 101u64)
+        let ext0_v2 = make_pseudo_random(esz, 202u64)
+        let ext1_old = make_pseudo_random(esz, 303u64)
+        let ext2_new = make_pseudo_random(esz, 404u64)
+
+        // Primary has: ext0=v2 (modified), ext1=discarded, ext2=new
+        dp.store.write_range("loc-vol", 0u64, ext0_v2.view_of(), false)?
+        dp.store.write_range("loc-vol", 2u64 * esz, ext2_new.view_of(), false)?
+        dp.store.flush()?
+
+        // Target replica has stale state: ext0=v1, ext1=old (needs discard), ext2=missing
+        dt.store.write_range("loc-vol", 0u64, ext0_v1.view_of(), false)?
+        dt.store.write_range("loc-vol", esz, ext1_old.view_of(), false)?
+        dt.store.flush()?
+
+        let mp = std.sync.Mutex.new(move dp)
+        let mt = std.sync.Mutex.new(move dt)
+
+        let res = scope {
+            let srv = fork { run_repl_server_pool_keyed(mp, lfd_p, key32.view_of()) }
+            let runner = fork {
+                // 1. Tight budget (max_delta=2 < 3) must fail with code="retry" without mutating target
+                let r_retry = hydrate_delta_for_test(mt, port_p, key32.view_of(), 2u64)
+                match r_retry {
+                    .Err(e) => assert e.code == "retry",
+                    .Ok(_) => assert false,
+                }
+
+                // 2. Sufficient budget (max_delta=8 >= 3) pulls ext0_v2, ext2_new, and discards ext1_old
+                let r_ok = hydrate_delta_for_test(mt, port_p, key32.view_of(), 8u64)
+                match r_ok {
+                    .Ok(delta) => assert delta == 3u64,
+                    .Err(e) => fail e,
+                }
+
+                // Verify target matches primary byte-for-byte across all 3 extents
+                let t0 = read_volume_concurrent_keyed(mt, "loc-vol", 0u64, esz, key32.view_of())?
+                let t1 = read_volume_concurrent_keyed(mt, "loc-vol", esz, esz, key32.view_of())?
+                let t2 = read_volume_concurrent_keyed(mt, "loc-vol", 2u64 * esz, esz, key32.view_of())?
+                assert data_xxh64(t0.view_of()) == data_xxh64(ext0_v2.view_of())
+                assert is_all_zero(t1.view_of())
+                assert data_xxh64(t2.view_of()) == data_xxh64(ext2_new.view_of())
+                assert mapped_extent_count_for_test(mt, "loc-vol") == 2u64
+
+                // 3. Second delta check is 0 extents (already byte-for-byte identical)
+                let r_ok2 = hydrate_delta_for_test(mt, port_p, key32.view_of(), 8u64)
+                match r_ok2 {
+                    .Ok(delta2) => assert delta2 == 0u64,
+                    .Err(e) => fail e,
+                }
+
+                // 4. localize_remote on non-mounted volume returns localized=false cleanly
+                let r_loc = localize_ipc_for_test(mt, "{\"op\":\"localize_remote\",\"volume_id\":\"loc-vol\",\"epoch\":2}")
+                assert r_loc.contains("\"localized\":false")
+            }
+            let rr = std.tasks.Task.join(move runner)
+            mp.with { mut d => d.shutting_down = true }
+            let _ = std.tasks.Task.join_ok(move srv)
+            rr
+        }
+
+        let dp_end = std.sync.Mutex.into_inner(move mp)
+        let dt_end = std.sync.Mutex.into_inner(move mt)
+        dp_end.store.close()
+        dt_end.store.close()
+        match res { .Ok(_) => {}, .Err(e) => fail e }
+    }
+}

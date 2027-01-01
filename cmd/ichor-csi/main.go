@@ -49,8 +49,14 @@ func main() {
 		replPort    = flag.Int("repl-port", 7420, "Engine TCP replication port advertised to peers")
 		metricsAddr = flag.String("metrics-addr", ":9421", "Prometheus metrics HTTP listen address")
 		namespace   = flag.String("namespace", "ichor-system", "Namespace for ichor resources")
-		shareImage  = flag.String("share-image", os.Getenv("ICHOR_SHARE_IMAGE"), "Container image for RWX NFS share-manager pods")
-		simMount    = flag.Bool("simulate-mount", false, "Simulate mount/ublk for unprivileged testing")
+		shareImage               = flag.String("share-image", os.Getenv("ICHOR_SHARE_IMAGE"), "Container image for RWX NFS share-manager pods")
+		simMount                 = flag.Bool("simulate-mount", false, "Simulate mount/ublk for unprivileged testing")
+		autoLocalize             = flag.Bool("auto-localize", true, "Automatically hydrate and live-localize persistent remote-attached volumes")
+		autoLocalizeAfter        = flag.Duration("auto-localize-after", 10*time.Minute, "Dwell time a volume must stay remote-attached before background localization starts")
+		autoLocalizeTrim         = flag.Bool("auto-localize-trim", true, "Automatically trim excess standby replicas after localization cooldown")
+		autoLocalizeTrimAfter    = flag.Duration("auto-localize-trim-after", 1*time.Hour, "Cooldown after live localization before trimming an excess standby replica")
+		autoLocalizeMaxPoolUsage = flag.Float64("auto-localize-max-pool-usage", 0.75, "Maximum projected pool usage ratio (0-1) allowed when auto-localizing onto a node")
+		autoLocalizeMaxConc      = flag.Int("auto-localize-max-concurrent", 1, "Maximum concurrent background auto-localize transfers cluster-wide")
 
 		// share-server flags (used when --mode=share-server for RWX PVCs)
 		volID      = flag.String("volume-id", "", "Backing ichor volume ID for share-server mode")
@@ -136,8 +142,17 @@ func main() {
 		EngineSock:    engSock,
 		PoolSockets:   poolSockets,
 		SimulateMount: *simMount,
-		CRDStore:      crdStore,
-		ShareManager:  shareMgr,
+		CRDStore:     crdStore,
+		ShareManager: shareMgr,
+		AutoLocalize: csi.AutoLocalizeConfig{
+			Enabled:         *autoLocalize,
+			DwellAfter:      *autoLocalizeAfter,
+			TrimEnabled:     *autoLocalizeTrim,
+			TrimAfter:       *autoLocalizeTrimAfter,
+			MaxPoolUsage:    *autoLocalizeMaxPoolUsage,
+			MaxConcurrent:   *autoLocalizeMaxConc,
+			MaxDeltaExtents: 512,
+		},
 	})
 
 	// Expose Prometheus metrics and healthz
@@ -189,7 +204,7 @@ func main() {
 		}
 
 		// Zero-churn node registration: register once on startup and only re-patch on real state change
-		go registerNodeLoop(ctx, crdStore, poolClients, poolSpecs, *nodeID, *podIP, *replHost)
+		go registerNodeLoop(ctx, kubeClient, crdStore, poolClients, poolSpecs, *nodeID, *podIP, *replHost)
 
 		// Maintain /var/run/ichor/node-draining while Kubernetes Node.Spec.Unschedulable
 		// is true (e.g. during talosctl upgrade / kubectl drain) so ichor-engine deletes
@@ -281,6 +296,7 @@ func waitForEngine(ctx context.Context, eng *engineclient.Client) {
 
 func registerNodeLoop(
 	ctx context.Context,
+	kc kubernetes.Interface,
 	crds *v1alpha1.Store,
 	poolClients map[string]*engineclient.Client,
 	poolSpecs []poolSpec,
@@ -314,6 +330,22 @@ func registerNodeLoop(
 	syncOnce := func() bool {
 		attemptCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
+		curSpec := spec
+		if kc != nil {
+			if node, err := kc.CoreV1().Nodes().Get(attemptCtx, nodeID, metav1.GetOptions{}); err == nil && node != nil {
+				var disabled []string
+				if strings.EqualFold(node.Labels["ichor.janpuc.com/localize"], "false") {
+					disabled = append(disabled, "*")
+				} else {
+					for _, ps := range poolSpecs {
+						if strings.EqualFold(node.Labels["ichor.janpuc.com/localize-"+ps.Name], "false") {
+							disabled = append(disabled, ps.Name)
+						}
+					}
+				}
+				curSpec.LocalizeDisabledPools = disabled
+			}
+		}
 		ping, pingErr := primaryEng.Ping(attemptCtx)
 		var totalCap uint64
 		var lastErr error
@@ -336,7 +368,7 @@ func registerNodeLoop(
 		} else if lastErr != nil {
 			st.Message = lastErr.Error()
 		}
-		if err := crds.UpsertNode(attemptCtx, nodeID, spec, st); err != nil {
+		if err := crds.UpsertNode(attemptCtx, nodeID, curSpec, st); err != nil {
 			log.Printf("ichor-csi: upsert IchorNode %s: %v", nodeID, err)
 			return false
 		}

@@ -64,6 +64,10 @@ spec:
                         type: string
                       replAddress:
                         type: string
+                localizeDisabledPools:
+                  type: array
+                  items:
+                    type: string
             status:
               type: object
               properties:
@@ -132,6 +136,8 @@ spec:
                   type: string
                 replicas:
                   type: integer
+                desiredReplicas:
+                  type: integer
                 compression:
                   type: boolean
                 encrypted:
@@ -141,6 +147,8 @@ spec:
                 quorumPolicy:
                   type: string
                 topologyMode:
+                  type: string
+                remoteAttachPolicy:
                   type: string
                 shareService:
                   type: string

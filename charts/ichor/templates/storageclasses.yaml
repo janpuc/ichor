@@ -32,6 +32,9 @@ parameters:
   {{- if $sc.topologyMode }}
   ichor.janpuc.com/topologyMode: {{ $sc.topologyMode | quote }}
   {{- end }}
+  {{- if $sc.remoteAttachPolicy }}
+  ichor.janpuc.com/remoteAttachPolicy: {{ $sc.remoteAttachPolicy | quote }}
+  {{- end }}
   csi.storage.k8s.io/fstype: {{ default $root.Values.storageClasses.fsType $sc.fsType | quote }}
 {{- end }}
 {{- end }}
