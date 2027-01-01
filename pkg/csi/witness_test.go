@@ -1246,3 +1246,101 @@ func TestControllerPublishRefreshesStalePeerIPOnColdBoot(t *testing.T) {
 			resp.PublishContext, drv.volumes["vol-plex"].PublishedTo)
 	}
 }
+
+func TestDeleteVolumeHydratesAndSweepsAllNamedPoolsWhenUnknown(t *testing.T) {
+	// Reproduces multi-pool orphan leak: standby/restarted controller receives
+	// DeleteVolume for a volume not in its local cache. It must:
+	// 1. Hydrate from IchorVolume CRD when present and delete from the exact named pool ("fast").
+	// 2. When CRD is already absent, sweep every advertised named pool ("fast", "slow")
+	//    instead of only "default" so non-default pools never leak extents.
+	var mu sync.Mutex
+	deletedPools := make(map[string][]string)
+
+	srv0 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req["op"] == "delete_volume" {
+			pool, _ := req["pool"].(string)
+			vid, _ := req["volume_id"].(string)
+			mu.Lock()
+			deletedPools[vid] = append(deletedPools[vid], pool)
+			mu.Unlock()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "data": map[string]any{"deleted": true}})
+	}))
+	defer srv0.Close()
+
+	scheme := runtime.NewScheme()
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+		v1alpha1.IchorNodeGVR:     "IchorNodeList",
+		v1alpha1.IchorVolumeGVR:   "IchorVolumeList",
+		v1alpha1.IchorSnapshotGVR: "IchorSnapshotList",
+	},
+		&unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": v1alpha1.Group + "/" + v1alpha1.Version,
+				"kind":       "IchorVolume",
+				"metadata":   map[string]any{"name": "vol-kopia-crd"},
+				"spec": map[string]any{
+					"volumeId":    "vol-kopia-crd",
+					"pool":        "fast",
+					"sizeBytes":   int64(10 << 30),
+					"replMode":    "local",
+					"replicas":    int64(1),
+					"primaryNode": "k8s-0",
+					"epoch":       int64(1),
+				},
+			},
+		},
+	)
+	store := v1alpha1.NewStore(dyn, "ichor-system")
+
+	drv := NewDriver(Config{
+		Mode:     "controller",
+		CRDStore: store,
+		StaticPeers: []NodePeer{
+			{
+				NodeName:     "k8s-0",
+				AgentAddress: srv0.URL,
+				ReplHost:     "192.168.69.20",
+				ReplPort:     7422,
+				Pools: map[string]NodePoolPeer{
+					"slow": {Name: "slow", ReplHost: "192.168.69.20", ReplPort: 7422},
+					"fast": {Name: "fast", ReplHost: "192.168.69.20", ReplPort: 7424},
+				},
+				Client: engineclient.NewHTTP(srv0.URL),
+			},
+		},
+	})
+
+	// Case 1: Volume present in CRD (pool=fast) but not in controller memory.
+	if _, err := drv.DeleteVolume(context.Background(), &csipb.DeleteVolumeRequest{VolumeId: "vol-kopia-crd"}); err != nil {
+		t.Fatalf("DeleteVolume (hydrated) failed: %v", err)
+	}
+	// Case 2: Volume absent from both memory and CRD -> must sweep both fast and slow pools.
+	if _, err := drv.DeleteVolume(context.Background(), &csipb.DeleteVolumeRequest{VolumeId: "vol-kopia-missing"}); err != nil {
+		t.Fatalf("DeleteVolume (unknown) failed: %v", err)
+	}
+
+	mu.Lock()
+	gotHydrated := append([]string(nil), deletedPools["vol-kopia-crd"]...)
+	gotUnknown := append([]string(nil), deletedPools["vol-kopia-missing"]...)
+	mu.Unlock()
+
+	if len(gotHydrated) != 1 || gotHydrated[0] != "fast" {
+		t.Fatalf("expected hydrated DeleteVolume to target pool=fast, got %v", gotHydrated)
+	}
+	seenFast, seenSlow := false, false
+	for _, p := range gotUnknown {
+		if p == "fast" {
+			seenFast = true
+		}
+		if p == "slow" {
+			seenSlow = true
+		}
+	}
+	if !seenFast || !seenSlow {
+		t.Fatalf("expected unknown DeleteVolume to sweep both fast and slow pools, got %v", gotUnknown)
+	}
+}

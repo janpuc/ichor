@@ -111,6 +111,7 @@ controller:
   nodeSelector: {}
   tolerations: []
   antiAffinity: true
+  preferControlPlane: true
   resources:
     requests:
       cpu: 10m

@@ -503,6 +503,12 @@ func (d *Driver) DeleteVolume(ctx context.Context, req *csipb.DeleteVolumeReques
 		return nil, status.Error(codes.InvalidArgument, "volume_id is required")
 	}
 
+	// Ensure HA standby/restarted controllers hydrate the volume's pool and replica
+	// nodes from CRDs before deleting so multi-pool volumes (for example "fast" vs
+	// "slow") never fall back to the wrong pool and leak extents on disk.
+	d.ensureVolumeHydrated(ctx, volID)
+	d.refreshVolumeFromCRD(ctx, volID)
+
 	d.mu.Lock()
 	rec, ok := d.volumes[volID]
 	var targets []NodePeer
@@ -520,7 +526,7 @@ func (d *Driver) DeleteVolume(ctx context.Context, req *csipb.DeleteVolumeReques
 			targets = append(targets, p)
 		}
 	}
-	poolName := DefaultPoolName
+	poolName := ""
 	isRWX := false
 	if rec != nil {
 		poolName = rec.Pool
@@ -533,13 +539,28 @@ func (d *Driver) DeleteVolume(ctx context.Context, req *csipb.DeleteVolumeReques
 	}
 
 	for _, p := range targets {
-		_ = p.PoolClient(poolName).DeleteVolume(ctx, volID)
+		if poolName != "" {
+			_ = p.PoolClient(poolName).DeleteVolume(ctx, volID)
+			continue
+		}
+		// Unknown volume record: sweep every named pool advertised by this peer
+		// so unhydrated deletions can never orphan volumes on non-default pools.
+		if len(p.Pools) > 0 {
+			for pn := range p.Pools {
+				_ = p.PoolClient(pn).DeleteVolume(ctx, volID)
+			}
+		} else {
+			_ = p.PoolClient(DefaultPoolName).DeleteVolume(ctx, volID)
+		}
 	}
 
 	d.mu.Lock()
 	if rec != nil {
 		delete(d.volByName, rec.Name)
 		delete(d.volumes, volID)
+		for pn := range rec.PublishedTo {
+			delete(d.publishedAt, volID+"|"+pn)
+		}
 	}
 	d.metrics.SetCounts(len(d.volumes), len(d.snapshots))
 	d.mu.Unlock()

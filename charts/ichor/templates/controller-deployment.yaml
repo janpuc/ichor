@@ -23,8 +23,18 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- if .Values.controller.antiAffinity }}
+      {{- if or .Values.controller.antiAffinity .Values.controller.preferControlPlane }}
       affinity:
+        {{- if .Values.controller.preferControlPlane }}
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              preference:
+                matchExpressions:
+                  - key: node-role.kubernetes.io/control-plane
+                    operator: Exists
+        {{- end }}
+        {{- if .Values.controller.antiAffinity }}
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
             - weight: 100
@@ -34,6 +44,7 @@ spec:
                     {{- include "ichor.selectorLabels" . | nindent 20 }}
                     app.kubernetes.io/component: controller
                 topologyKey: kubernetes.io/hostname
+        {{- end }}
       {{- end }}
       {{- with .Values.controller.nodeSelector }}
       nodeSelector:
