@@ -311,12 +311,14 @@ func registerNodeLoop(
 		Pools:        nodePools,
 	}
 	primaryEng := poolClients[first.Name]
-	syncOnce := func() {
-		ping, pingErr := primaryEng.Ping(ctx)
+	syncOnce := func() bool {
+		attemptCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		ping, pingErr := primaryEng.Ping(attemptCtx)
 		var totalCap uint64
 		var lastErr error
 		for _, cli := range poolClients {
-			info, err := cli.PoolInfo(ctx)
+			info, err := cli.PoolInfo(attemptCtx)
 			if err != nil {
 				lastErr = err
 				continue
@@ -334,20 +336,40 @@ func registerNodeLoop(
 		} else if lastErr != nil {
 			st.Message = lastErr.Error()
 		}
-		if err := crds.UpsertNode(ctx, nodeID, spec, st); err != nil {
+		if err := crds.UpsertNode(attemptCtx, nodeID, spec, st); err != nil {
 			log.Printf("ichor-csi: upsert IchorNode %s: %v", nodeID, err)
+			return false
 		}
+		return pingErr == nil && lastErr == nil
 	}
 
-	syncOnce()
-	ticker := time.NewTicker(300 * time.Second)
-	defer ticker.Stop()
+	const (
+		initialBackoff = 3 * time.Second
+		maxBackoff     = 15 * time.Second
+		steadyInterval = 300 * time.Second
+	)
+	backoff := initialBackoff
+	nextDelay := func(ok bool) time.Duration {
+		if ok {
+			backoff = initialBackoff
+			return steadyInterval
+		}
+		d := backoff
+		backoff *= 2
+		if backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+		return d
+	}
+
+	timer := time.NewTimer(nextDelay(syncOnce()))
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			syncOnce()
+		case <-timer.C:
+			timer.Reset(nextDelay(syncOnce()))
 		}
 	}
 }

@@ -123,24 +123,85 @@ func IsCode(err error, code string) bool {
 	return false
 }
 
+const defaultFastTimeout = 30 * time.Second
+
+func isLongOp(op string) bool {
+	switch op {
+	case "resync_peer", "hydrate_volume", "drain_volume", "scrub", "gc":
+		return true
+	default:
+		return false
+	}
+}
+
+func newHTTPTransport() *http.Transport {
+	dialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr := base.Clone()
+		tr.DialContext = dialer.DialContext
+		return tr
+	}
+	return &http.Transport{DialContext: dialer.DialContext}
+}
+
 // Client talks either to a local Unix socket or to a remote HTTP node agent.
 type Client struct {
-	sockPath string
-	httpURL  string
-	poolName string
-	httpCli  *http.Client
-	mu       sync.Mutex
+	sockPath    string
+	httpURL     string
+	poolName    string
+	fastTimeout time.Duration
+	httpCli     *http.Client
+	longHTTPCli *http.Client
+	mu          sync.Mutex
 }
 
 func NewUnix(sockPath string) *Client {
-	return &Client{sockPath: sockPath}
+	return &Client{
+		sockPath:    sockPath,
+		fastTimeout: defaultFastTimeout,
+	}
 }
 
 func NewHTTP(baseURL string) *Client {
+	tr := newHTTPTransport()
 	return &Client{
-		httpURL: strings.TrimRight(baseURL, "/"),
-		httpCli: &http.Client{Timeout: 30 * time.Second},
+		httpURL:     strings.TrimRight(baseURL, "/"),
+		fastTimeout: defaultFastTimeout,
+		httpCli:     &http.Client{Timeout: defaultFastTimeout, Transport: tr},
+		longHTTPCli: &http.Client{Timeout: 0, Transport: tr},
 	}
+}
+
+// WithFastTimeout returns a shallow client view with a custom timeout for fast
+// control RPCs while leaving long data-transfer RPCs governed solely by ctx.
+func (c *Client) WithFastTimeout(d time.Duration) *Client {
+	if c == nil || d <= 0 {
+		return c
+	}
+	cp := &Client{
+		sockPath:    c.sockPath,
+		httpURL:     c.httpURL,
+		poolName:    c.poolName,
+		fastTimeout: d,
+		longHTTPCli: c.longHTTPCli,
+	}
+	if c.httpCli != nil {
+		cp.httpCli = &http.Client{
+			Timeout:   d,
+			Transport: c.httpCli.Transport,
+		}
+	}
+	return cp
+}
+
+func (c *Client) effectiveFastTimeout() time.Duration {
+	if c != nil && c.fastTimeout > 0 {
+		return c.fastTimeout
+	}
+	return defaultFastTimeout
 }
 
 // ForPool returns a client view targeting a specific named pool on the remote node agent.
@@ -149,10 +210,12 @@ func (c *Client) ForPool(pool string) *Client {
 		return c
 	}
 	return &Client{
-		sockPath: c.sockPath,
-		httpURL:  c.httpURL,
-		poolName: pool,
-		httpCli:  c.httpCli,
+		sockPath:    c.sockPath,
+		httpURL:     c.httpURL,
+		poolName:    pool,
+		fastTimeout: c.fastTimeout,
+		httpCli:     c.httpCli,
+		longHTTPCli: c.longHTTPCli,
 	}
 }
 
@@ -163,6 +226,9 @@ func (c *Client) Call(ctx context.Context, req map[string]any, out any) error {
 			req["pool"] = c.poolName
 		}
 	}
+	op, _ := req["op"].(string)
+	longOp := isLongOp(op)
+
 	payload, err := json.Marshal(req)
 	if err != nil {
 		return err
@@ -176,7 +242,11 @@ func (c *Client) Call(ctx context.Context, req map[string]any, out any) error {
 			return err
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
-		resp, err := c.httpCli.Do(httpReq)
+		cli := c.httpCli
+		if longOp && c.longHTTPCli != nil {
+			cli = c.longHTTPCli
+		}
+		resp, err := cli.Do(httpReq)
 		if err != nil {
 			return err
 		}
@@ -193,10 +263,14 @@ func (c *Client) Call(ctx context.Context, req map[string]any, out any) error {
 			return fmt.Errorf("dial engine unix socket %s: %w", c.sockPath, err)
 		}
 		defer conn.Close()
+		stopCancel := context.AfterFunc(ctx, func() {
+			_ = conn.SetDeadline(time.Now())
+		})
+		defer stopCancel()
 		if deadline, ok := ctx.Deadline(); ok {
 			_ = conn.SetDeadline(deadline)
-		} else {
-			_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
+		} else if !longOp {
+			_ = conn.SetDeadline(time.Now().Add(c.effectiveFastTimeout()))
 		}
 		if _, err := conn.Write(payload); err != nil {
 			return err

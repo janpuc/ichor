@@ -73,6 +73,7 @@ type IchorVolumeSpec struct {
 	Encrypted    bool     `json:"encrypted,omitempty"`
 	AccessMode   string   `json:"accessMode,omitempty"`
 	QuorumPolicy string   `json:"quorumPolicy,omitempty"`
+	TopologyMode string   `json:"topologyMode,omitempty"`
 	ShareService string   `json:"shareService,omitempty"`
 	PrimaryNode  string   `json:"primaryNode"`
 	ReplicaNodes []string `json:"replicaNodes,omitempty"`

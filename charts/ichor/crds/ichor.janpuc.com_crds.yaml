@@ -140,6 +140,8 @@ spec:
                   type: string
                 quorumPolicy:
                   type: string
+                topologyMode:
+                  type: string
                 shareService:
                   type: string
                 primaryNode:

@@ -29,6 +29,9 @@ parameters:
   {{- if $sc.quorumPolicy }}
   ichor.janpuc.com/quorumPolicy: {{ $sc.quorumPolicy | quote }}
   {{- end }}
+  {{- if $sc.topologyMode }}
+  ichor.janpuc.com/topologyMode: {{ $sc.topologyMode | quote }}
+  {{- end }}
   csi.storage.k8s.io/fstype: {{ default $root.Values.storageClasses.fsType $sc.fsType | quote }}
 {{- end }}
 {{- end }}

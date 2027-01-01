@@ -32,6 +32,7 @@ const (
 	ParamEncrypted    = "ichor.janpuc.com/encrypted"
 	ParamPool         = "ichor.janpuc.com/pool"
 	ParamQuorumPolicy = "ichor.janpuc.com/quorumPolicy"
+	ParamTopologyMode = "ichor.janpuc.com/topologyMode"
 
 	DefaultPoolName      = "default"
 	DefaultVolumeSize    int64 = 1 << 30 // 1 GiB
@@ -114,6 +115,7 @@ type Driver struct {
 	lastPeersRefresh time.Time
 	lastVolsRefresh  time.Time
 	lastPromotedAt   map[string]time.Time
+	publishedAt      map[string]time.Time
 	peersSynced      map[string]string
 	downStrikes      map[string]int
 	driftStrikes     map[string]int
@@ -136,6 +138,7 @@ type volumeRecord struct {
 	Encrypted    bool
 	AccessMode   string // "RWO" or "RWX"
 	QuorumPolicy string // "strict" or "auto-failover"
+	TopologyMode string // "any" or "strict"
 	ShareService string
 	PrimaryNode  string
 	ReplicaNodes []string
@@ -156,11 +159,25 @@ func (v *volumeRecord) toCRDSpec() v1alpha1.IchorVolumeSpec {
 		Encrypted:    v.Encrypted,
 		AccessMode:   v.AccessMode,
 		QuorumPolicy: v.QuorumPolicy,
+		TopologyMode: v.TopologyMode,
 		ShareService: v.ShareService,
 		PrimaryNode:  v.PrimaryNode,
 		ReplicaNodes: v.ReplicaNodes,
 		Epoch:        v.Epoch,
 	}
+}
+
+func (v *volumeRecord) effectiveTopologyMode() string {
+	if v.AccessMode == "RWX" {
+		return "any"
+	}
+	if v.TopologyMode == "any" || v.TopologyMode == "strict" {
+		return v.TopologyMode
+	}
+	if v.ReplMode == "async" || v.ReplMode == "sync" {
+		return "any"
+	}
+	return "strict"
 }
 
 func (v *volumeRecord) allNodes() []string {
@@ -231,6 +248,7 @@ func NewDriver(cfg Config) *Driver {
 		nowFunc:        time.Now,
 		peers:          make(map[string]NodePeer),
 		lastPromotedAt: make(map[string]time.Time),
+		publishedAt:    make(map[string]time.Time),
 		peersSynced:    make(map[string]string),
 		downStrikes:    make(map[string]int),
 		driftStrikes:   make(map[string]int),
@@ -363,6 +381,9 @@ func (d *Driver) applyVolumeEntryLocked(ve v1alpha1.VolumeEntry) {
 			if ve.Spec.ShareService != "" {
 				existing.ShareService = ve.Spec.ShareService
 			}
+			if ve.Spec.TopologyMode != "" {
+				existing.TopologyMode = ve.Spec.TopologyMode
+			}
 			delete(d.peersSynced, ve.Spec.VolumeID)
 		}
 		return
@@ -382,6 +403,7 @@ func (d *Driver) applyVolumeEntryLocked(ve v1alpha1.VolumeEntry) {
 		Encrypted:    ve.Spec.Encrypted,
 		AccessMode:   accessMode,
 		QuorumPolicy: ve.Spec.QuorumPolicy,
+		TopologyMode: ve.Spec.TopologyMode,
 		ShareService: ve.Spec.ShareService,
 		PrimaryNode:  ve.Spec.PrimaryNode,
 		ReplicaNodes: append([]string(nil), ve.Spec.ReplicaNodes...),
@@ -599,13 +621,13 @@ func (d *Driver) promoteVolumePrimary(
 			_, pingErr := oldCli.Ping(pingCtx)
 			pingCancel()
 			if pingErr == nil {
-				drainCtx, drainCancel := context.WithTimeout(ctx, 30*time.Second)
+				drainCtx, drainCancel := context.WithTimeout(ctx, 2*time.Minute)
 				_, _ = oldCli.DrainVolume(drainCtx, volID)
 				drainCancel()
 
 				nh, np := newPrimPeer.PoolReplEndpoint(poolName)
 				if nh != "" {
-					syncCtx, syncCancel := context.WithTimeout(ctx, 120*time.Second)
+					syncCtx, syncCancel := context.WithTimeout(ctx, 10*time.Minute)
 					res, serr := oldCli.ResyncPeer(syncCtx, volID, fmt.Sprintf("%s:%d", nh, np))
 					syncCancel()
 					if serr != nil {
@@ -704,7 +726,7 @@ func (d *Driver) promoteVolumePrimary(
 			if rp, ok := peers[rn]; ok && (alive == nil || alive[rn]) {
 				h, pt := rp.PoolReplEndpoint(poolName)
 				if h != "" {
-					rctx, rcancel := context.WithTimeout(ctx, 30*time.Second)
+					rctx, rcancel := context.WithTimeout(ctx, 10*time.Minute)
 					res, rerr := pcli.ResyncPeer(rctx, volID, fmt.Sprintf("%s:%d", h, pt))
 					rcancel()
 					if rerr != nil {
@@ -735,11 +757,17 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 	volsCopy := make([]*volumeRecord, 0, len(d.volumes))
 	poolsNeeded := make(map[string]bool)
 	for _, v := range d.volumes {
-		if len(v.ReplicaNodes) > 0 {
-			cp := *v
-			volsCopy = append(volsCopy, &cp)
-			poolsNeeded[v.Pool] = true
+		cp := *v
+		if len(v.PublishedTo) > 0 {
+			cp.PublishedTo = make(map[string]bool, len(v.PublishedTo))
+			for pn, ok := range v.PublishedTo {
+				cp.PublishedTo[pn] = ok
+			}
+		} else {
+			cp.PublishedTo = nil
 		}
+		volsCopy = append(volsCopy, &cp)
+		poolsNeeded[v.Pool] = true
 	}
 	d.mu.RUnlock()
 
@@ -751,22 +779,24 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 	// that checks liveness AND discovers live mounted ublk ownership, remote-attach
 	// targets, and on-disk epoch).
 	type nodeProbe struct {
-		name         string
-		ok           bool
-		mounted      map[string]bool
-		remoteTarget map[string]string
-		epochs       map[string]uint64
-		logicalBytes map[string]uint64
+		name          string
+		ok            bool
+		mounted       map[string]bool
+		remoteMounted map[string]bool
+		remoteTarget  map[string]string
+		epochs        map[string]uint64
+		logicalBytes  map[string]uint64
 	}
 	probeCh := make(chan nodeProbe, len(peersCopy))
 	for name, p := range peersCopy {
 		go func(nodeName string, peer NodePeer) {
 			res := nodeProbe{
-				name:         nodeName,
-				mounted:      make(map[string]bool),
-				remoteTarget: make(map[string]string),
-				epochs:       make(map[string]uint64),
-				logicalBytes: make(map[string]uint64),
+				name:          nodeName,
+				mounted:       make(map[string]bool),
+				remoteMounted: make(map[string]bool),
+				remoteTarget:  make(map[string]string),
+				epochs:        make(map[string]uint64),
+				logicalBytes:  make(map[string]uint64),
 			}
 			if peer.Client == nil {
 				probeCh <- res
@@ -785,6 +815,7 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 						if lv.DevicePath != "" {
 							if lv.RemoteHost != "" {
 								res.remoteTarget[lv.ID] = lv.RemoteHost
+								res.remoteMounted[lv.ID] = true
 							} else {
 								res.mounted[lv.ID] = true
 							}
@@ -806,6 +837,7 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 	standbyDown := make(map[string]bool, len(peersCopy))
 	confirmedDown := make(map[string]bool, len(peersCopy))
 	mountedByNode := make(map[string]map[string]bool, len(peersCopy))
+	remoteMountedByNode := make(map[string]map[string]bool, len(peersCopy))
 	remoteTargetByVol := make(map[string]string)
 	epochByNode := make(map[string]map[string]uint64, len(peersCopy))
 	logicalBytesByNode := make(map[string]map[string]uint64, len(peersCopy))
@@ -813,6 +845,7 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 	for range peersCopy {
 		pr := <-probeCh
 		mountedByNode[pr.name] = pr.mounted
+		remoteMountedByNode[pr.name] = pr.remoteMounted
 		epochByNode[pr.name] = pr.epochs
 		logicalBytesByNode[pr.name] = pr.logicalBytes
 		for vid, rhost := range pr.remoteTarget {
@@ -845,6 +878,68 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 	}
 
 	for _, v := range volsCopy {
+		// Stale PublishedTo sweep (applies to ALL volumes, including 1-replica local).
+		// On a cold cluster reboot, pre-reboot IchorVolume.Status.AttachedNode entries
+		// hydrate into PublishedTo with a zero publishedAt timestamp. As soon as a node
+		// responds alive with no active local or remote ublk device for the volume,
+		// prune the stale PublishedTo entry immediately so kube-controller-manager never
+		// enters FailedAttachVolume backoff. Freshly published volumes keep a 45s grace
+		// window while NodeStageVolume finishes mounting.
+		if len(v.PublishedTo) > 0 {
+			var pruned []string
+			var recCopy volumeRecord
+			remainingPub := 0
+			d.mu.Lock()
+			if cur, ok := d.volumes[v.ID]; ok {
+				for pubNode := range v.PublishedTo {
+					if !cur.PublishedTo[pubNode] {
+						continue
+					}
+					if !alive[pubNode] || mountedByNode[pubNode][v.ID] || remoteMountedByNode[pubNode][v.ID] {
+						continue
+					}
+					pubKey := v.ID + "|" + pubNode
+					pubAt := d.publishedAt[pubKey]
+					if pubAt.IsZero() || d.now().Sub(pubAt) >= witnessAlignCooldown {
+						delete(cur.PublishedTo, pubNode)
+						delete(d.publishedAt, pubKey)
+						pruned = append(pruned, pubNode)
+					}
+				}
+				remainingPub = len(cur.PublishedTo)
+				recCopy = *cur
+			}
+			d.mu.Unlock()
+			if len(pruned) > 0 {
+				log.Printf("ichor-witness: pruned stale PublishedTo %v for %s (alive node has no active ublk mount)", pruned, v.ID)
+				if remainingPub == 0 {
+					phase := "Ready"
+					if recCopy.Degraded {
+						phase = "Degraded"
+					}
+					healthy := make([]string, 0, 1+len(recCopy.ReplicaNodes))
+					for _, n := range recCopy.allNodes() {
+						if alive[n] {
+							healthy = append(healthy, n)
+						}
+					}
+					if len(healthy) == 0 {
+						healthy = recCopy.allNodes()
+					}
+					_ = d.crds.UpsertVolume(ctx, v.ID, recCopy.toCRDSpec(), v1alpha1.IchorVolumeStatus{
+						Phase:           phase,
+						AttachedNode:    "",
+						HealthyReplicas: healthy,
+						Degraded:        recCopy.Degraded,
+					})
+				}
+			}
+		}
+
+		if len(v.ReplicaNodes) == 0 {
+			continue
+		}
+
 		primAlive := alive[v.PrimaryNode]
 		primConfirmedDown := confirmedDown[v.PrimaryNode]
 		var healthyReps []string
@@ -1038,7 +1133,7 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 									d.driftStrikes[dk] = 0
 									d.mu.Unlock()
 								}()
-								rctx, rcancel := context.WithTimeout(ctx, 180*time.Second)
+								rctx, rcancel := context.WithTimeout(ctx, 30*time.Minute)
 								defer rcancel()
 								res, rerr := pcli.ResyncPeer(rctx, volID, addr)
 								if rerr != nil {
@@ -1132,7 +1227,10 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 			pcli := primPeer.PoolClient(v.Pool)
 			allOK := true
 			for _, addr := range peerReplAddrs(peersCopy, v.Pool, v.ReplicaNodes) {
-				if _, err := pcli.ResyncPeer(ctx, v.ID, addr); err != nil {
+				rctx, rcancel := context.WithTimeout(ctx, 30*time.Minute)
+				_, err := pcli.ResyncPeer(rctx, v.ID, addr)
+				rcancel()
+				if err != nil {
 					allOK = false
 				}
 			}

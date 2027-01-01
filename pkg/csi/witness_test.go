@@ -12,7 +12,12 @@ import (
 	csipb "github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 
+	"github.com/janpuc/ichor/pkg/api/v1alpha1"
 	"github.com/janpuc/ichor/pkg/engineclient"
 )
 
@@ -960,5 +965,284 @@ func TestCreateVolumeSkipsDeadPeerAndFallsBackToHealthyReplica(t *testing.T) {
 	rec2 := drv.volumes[resp2.Volume.VolumeId]
 	if rec2.PrimaryNode != "k8s-1" || len(rec2.ReplicaNodes) != 1 || rec2.ReplicaNodes[0] == "k8s-4" {
 		t.Fatalf("expected dead k8s-4 ranked below healthy peers, got prim=%s reps=%v", rec2.PrimaryNode, rec2.ReplicaNodes)
+	}
+}
+
+func TestCreateVolumeTopologyModeAnyVsStrict(t *testing.T) {
+	agent0 := &mockNodeAgent{}
+	agent1 := &mockNodeAgent{}
+	srv0 := httptest.NewServer(agent0.handler())
+	defer srv0.Close()
+	srv1 := httptest.NewServer(agent1.handler())
+	defer srv1.Close()
+
+	drv := NewDriver(Config{
+		Mode: "controller",
+		StaticPeers: []NodePeer{
+			{NodeName: "k8s-0", AgentAddress: srv0.URL, ReplHost: "192.168.69.20", ReplPort: 7420, Client: engineclient.NewHTTP(srv0.URL)},
+			{NodeName: "k8s-1", AgentAddress: srv1.URL, ReplHost: "192.168.69.21", ReplPort: 7420, Client: engineclient.NewHTTP(srv1.URL)},
+		},
+	})
+	caps := []*csipb.VolumeCapability{
+		{
+			AccessType: &csipb.VolumeCapability_Mount{Mount: &csipb.VolumeCapability_MountVolume{FsType: "ext4"}},
+			AccessMode: &csipb.VolumeCapability_AccessMode{Mode: csipb.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
+		},
+	}
+
+	// 1. Replicated async defaults to topologyMode=any (omits immutable PV nodeAffinity)
+	//    while still placing primary on preferred node k8s-1.
+	respAsync, err := drv.CreateVolume(context.Background(), &csipb.CreateVolumeRequest{
+		Name:               "pvc-async-default",
+		VolumeCapabilities: caps,
+		Parameters:         map[string]string{ParamReplMode: "async", ParamReplicas: "2"},
+		AccessibilityRequirements: &csipb.TopologyRequirement{
+			Preferred: []*csipb.Topology{{Segments: map[string]string{TopologyNodeKey: "k8s-1"}}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateVolume async default failed: %v", err)
+	}
+	if len(respAsync.Volume.AccessibleTopology) != 0 {
+		t.Fatalf("expected empty AccessibleTopology for default replicated volume, got %v", respAsync.Volume.AccessibleTopology)
+	}
+	if respAsync.Volume.VolumeContext[ParamTopologyMode] != "any" || respAsync.Volume.VolumeContext["primaryNode"] != "k8s-1" {
+		t.Fatalf("unexpected volume context: %v", respAsync.Volume.VolumeContext)
+	}
+
+	// 2. Local single-replica defaults to topologyMode=strict (pins PV to primary node).
+	respLocal, err := drv.CreateVolume(context.Background(), &csipb.CreateVolumeRequest{
+		Name:               "pvc-local-default",
+		VolumeCapabilities: caps,
+		Parameters:         map[string]string{ParamReplMode: "local", ParamReplicas: "1"},
+		AccessibilityRequirements: &csipb.TopologyRequirement{
+			Preferred: []*csipb.Topology{{Segments: map[string]string{TopologyNodeKey: "k8s-0"}}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateVolume local default failed: %v", err)
+	}
+	if len(respLocal.Volume.AccessibleTopology) != 1 || respLocal.Volume.AccessibleTopology[0].Segments[TopologyNodeKey] != "k8s-0" {
+		t.Fatalf("expected strict AccessibleTopology=[k8s-0] for local volume, got %v", respLocal.Volume.AccessibleTopology)
+	}
+
+	// 3. Explicit topologyMode=strict on async pins to both replica nodes.
+	respStrict, err := drv.CreateVolume(context.Background(), &csipb.CreateVolumeRequest{
+		Name:               "pvc-async-strict",
+		VolumeCapabilities: caps,
+		Parameters:         map[string]string{ParamReplMode: "async", ParamReplicas: "2", ParamTopologyMode: "strict"},
+	})
+	if err != nil {
+		t.Fatalf("CreateVolume async strict failed: %v", err)
+	}
+	if len(respStrict.Volume.AccessibleTopology) != 2 {
+		t.Fatalf("expected 2 topology entries for explicit strict async, got %v", respStrict.Volume.AccessibleTopology)
+	}
+
+	// 4. Explicit topologyMode=any on local omits AccessibleTopology.
+	respLocalAny, err := drv.CreateVolume(context.Background(), &csipb.CreateVolumeRequest{
+		Name:               "pvc-local-any",
+		VolumeCapabilities: caps,
+		Parameters:         map[string]string{ParamReplMode: "local", ParamReplicas: "1", ParamTopologyMode: "any"},
+	})
+	if err != nil {
+		t.Fatalf("CreateVolume local any failed: %v", err)
+	}
+	if len(respLocalAny.Volume.AccessibleTopology) != 0 {
+		t.Fatalf("expected empty AccessibleTopology for explicit local any, got %v", respLocalAny.Volume.AccessibleTopology)
+	}
+
+	// 5. Invalid topologyMode returns InvalidArgument.
+	_, err = drv.CreateVolume(context.Background(), &csipb.CreateVolumeRequest{
+		Name:               "pvc-bad-topo",
+		VolumeCapabilities: caps,
+		Parameters:         map[string]string{ParamTopologyMode: "bogus"},
+	})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument for bogus topologyMode, got %v", err)
+	}
+}
+
+func TestWitnessPrunesColdBootStalePublishedToAndPreservesActiveMounts(t *testing.T) {
+	// k8s-1 and k8s-2 are both alive after a cold cluster boot:
+	// - vol-local & vol-repl were hydrated from pre-reboot CRDs with stale AttachedNode=k8s-1
+	//   and have no active ublk devices -> witness must prune PublishedTo on tick 1.
+	// - vol-fresh was just published to k8s-2 (within 45s grace) -> witness must preserve PublishedTo.
+	// - vol-remote has a live remote-attached ublk device on k8s-2 -> witness must preserve PublishedTo.
+	agent1 := &mockNodeAgent{
+		vols: []engineclient.VolumeInfo{
+			{ID: "vol-local", SizeBytes: 1 << 30, Epoch: 1, ReplMode: "local", DevicePath: ""},
+			{ID: "vol-repl", SizeBytes: 1 << 30, Epoch: 2, ReplMode: "async", DevicePath: ""},
+			{ID: "vol-remote", SizeBytes: 1 << 30, Epoch: 2, ReplMode: "async", DevicePath: ""},
+		},
+	}
+	agent2 := &mockNodeAgent{
+		vols: []engineclient.VolumeInfo{
+			{ID: "vol-repl", SizeBytes: 1 << 30, Epoch: 2, ReplMode: "async", DevicePath: ""},
+			{ID: "vol-fresh", SizeBytes: 1 << 30, Epoch: 1, ReplMode: "local", DevicePath: ""},
+			{ID: "vol-remote", SizeBytes: 1 << 30, Epoch: 0, ReplMode: "remote", DevicePath: "/dev/ublkb7", RemoteHost: "192.168.69.21", RemotePort: 7420},
+		},
+	}
+	srv1 := httptest.NewServer(agent1.handler())
+	defer srv1.Close()
+	srv2 := httptest.NewServer(agent2.handler())
+	defer srv2.Close()
+
+	now := time.Date(2027, 1, 1, 17, 22, 0, 0, time.UTC)
+	drv := NewDriver(Config{
+		Mode: "controller",
+		StaticPeers: []NodePeer{
+			{NodeName: "k8s-1", AgentAddress: srv1.URL, ReplHost: "192.168.69.21", ReplPort: 7420, Client: engineclient.NewHTTP(srv1.URL)},
+			{NodeName: "k8s-2", AgentAddress: srv2.URL, ReplHost: "192.168.69.22", ReplPort: 7420, Client: engineclient.NewHTTP(srv2.URL)},
+		},
+	})
+	drv.nowFunc = func() time.Time { return now }
+
+	// Hydrate cold-boot stale entries from CRD status (publishedAt stays zero)
+	drv.mu.Lock()
+	drv.applyVolumeEntryLocked(v1alpha1.VolumeEntry{
+		Spec:   v1alpha1.IchorVolumeSpec{VolumeID: "vol-local", SizeBytes: 1 << 30, ReplMode: "local", Replicas: 1, PrimaryNode: "k8s-1", Epoch: 1},
+		Status: v1alpha1.IchorVolumeStatus{Phase: "Attached", AttachedNode: "k8s-1"},
+	})
+	drv.applyVolumeEntryLocked(v1alpha1.VolumeEntry{
+		Spec:   v1alpha1.IchorVolumeSpec{VolumeID: "vol-repl", SizeBytes: 1 << 30, ReplMode: "async", Replicas: 2, PrimaryNode: "k8s-1", ReplicaNodes: []string{"k8s-2"}, Epoch: 2},
+		Status: v1alpha1.IchorVolumeStatus{Phase: "Attached", AttachedNode: "k8s-1"},
+	})
+	drv.applyVolumeEntryLocked(v1alpha1.VolumeEntry{
+		Spec:   v1alpha1.IchorVolumeSpec{VolumeID: "vol-remote", SizeBytes: 1 << 30, ReplMode: "async", Replicas: 2, PrimaryNode: "k8s-1", ReplicaNodes: []string{"k8s-2"}, Epoch: 2},
+		Status: v1alpha1.IchorVolumeStatus{Phase: "Attached", AttachedNode: "k8s-2"},
+	})
+	drv.volumes["vol-fresh"] = &volumeRecord{
+		ID:          "vol-fresh",
+		Name:        "vol-fresh",
+		Pool:        DefaultPoolName,
+		SizeBytes:   1 << 30,
+		ReplMode:    "local",
+		Replicas:    1,
+		AccessMode:  "RWO",
+		PrimaryNode: "k8s-2",
+		Epoch:       1,
+		PublishedTo: map[string]bool{"k8s-2": true},
+	}
+	drv.publishedAt["vol-fresh|k8s-2"] = now.Add(-10 * time.Second)
+	drv.mu.Unlock()
+
+	drv.reconcileWitnessOnce(context.Background())
+
+	if len(drv.volumes["vol-local"].PublishedTo) != 0 {
+		t.Fatalf("expected cold-boot stale PublishedTo pruned on 1-replica local volume, got %v", drv.volumes["vol-local"].PublishedTo)
+	}
+	if len(drv.volumes["vol-repl"].PublishedTo) != 0 {
+		t.Fatalf("expected cold-boot stale PublishedTo pruned on replicated volume, got %v", drv.volumes["vol-repl"].PublishedTo)
+	}
+	if !drv.volumes["vol-fresh"].PublishedTo["k8s-2"] {
+		t.Fatalf("expected freshly published volume to keep PublishedTo during 45s grace window")
+	}
+	if !drv.volumes["vol-remote"].PublishedTo["k8s-2"] {
+		t.Fatalf("expected actively remote-attached volume to keep PublishedTo[k8s-2]")
+	}
+}
+
+func TestControllerPublishRefreshesStalePeerIPOnColdBoot(t *testing.T) {
+	// Reproduces the 3-node cold boot race:
+	// - Controller cache still holds k8s-1's stale pre-reboot pod IP (closed server)
+	//   with a fresh lastPeersRefresh timestamp.
+	// - IchorNode CRD already has k8s-1's live post-reboot pod IP (srv1Live).
+	// - vol-plex has stale PublishedTo["k8s-1"] hydrated from pre-reboot CRD.
+	// ControllerPublishVolume(vol-plex, k8s-2) must refresh peers on first dial failure,
+	// probe srv1Live, clear stale PublishedTo["k8s-1"], and succeed immediately.
+	agent1Live := &mockNodeAgent{
+		vols: []engineclient.VolumeInfo{
+			{ID: "vol-plex", SizeBytes: 40 << 30, Epoch: 3, ReplMode: "async", DevicePath: ""},
+		},
+	}
+	agent2Live := &mockNodeAgent{
+		vols: []engineclient.VolumeInfo{
+			{ID: "vol-plex", SizeBytes: 40 << 30, Epoch: 3, ReplMode: "async", DevicePath: ""},
+		},
+	}
+	srv1Live := httptest.NewServer(agent1Live.handler())
+	defer srv1Live.Close()
+	srv2Live := httptest.NewServer(agent2Live.handler())
+	defer srv2Live.Close()
+
+	srv1Stale := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	staleURL := srv1Stale.URL
+	srv1Stale.Close()
+
+	scheme := runtime.NewScheme()
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+		v1alpha1.IchorNodeGVR:     "IchorNodeList",
+		v1alpha1.IchorVolumeGVR:   "IchorVolumeList",
+		v1alpha1.IchorSnapshotGVR: "IchorSnapshotList",
+	},
+		&unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": v1alpha1.Group + "/" + v1alpha1.Version,
+				"kind":       "IchorNode",
+				"metadata":   map[string]any{"name": "k8s-1"},
+				"spec": map[string]any{
+					"nodeName":     "k8s-1",
+					"agentAddress": srv1Live.URL,
+					"replAddress":  "192.168.69.21:7420",
+				},
+			},
+		},
+		&unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": v1alpha1.Group + "/" + v1alpha1.Version,
+				"kind":       "IchorNode",
+				"metadata":   map[string]any{"name": "k8s-2"},
+				"spec": map[string]any{
+					"nodeName":     "k8s-2",
+					"agentAddress": srv2Live.URL,
+					"replAddress":  "192.168.69.22:7420",
+				},
+			},
+		},
+	)
+	store := v1alpha1.NewStore(dyn, "ichor-system")
+
+	drv := NewDriver(Config{
+		Mode:     "controller",
+		CRDStore: store,
+		StaticPeers: []NodePeer{
+			{NodeName: "k8s-1", AgentAddress: staleURL, ReplHost: "192.168.69.21", ReplPort: 7420, Client: engineclient.NewHTTP(staleURL)},
+			{NodeName: "k8s-2", AgentAddress: srv2Live.URL, ReplHost: "192.168.69.22", ReplPort: 7420, Client: engineclient.NewHTTP(srv2Live.URL)},
+		},
+	})
+	// Mark cache "fresh" so RefreshPeersFromCRDsIfStale(30s) does NOT mask the on-error refresh path
+	drv.lastPeersRefresh = time.Now()
+	drv.volumes["vol-plex"] = &volumeRecord{
+		ID:           "vol-plex",
+		Name:         "vol-plex",
+		Pool:         DefaultPoolName,
+		SizeBytes:    40 << 30,
+		ReplMode:     "async",
+		Replicas:     2,
+		Compression:  true,
+		AccessMode:   "RWO",
+		QuorumPolicy: "strict",
+		PrimaryNode:  "k8s-1",
+		ReplicaNodes: []string{"k8s-2"},
+		Epoch:        3,
+		PublishedTo:  map[string]bool{"k8s-1": true},
+	}
+
+	capReq := &csipb.VolumeCapability{
+		AccessType: &csipb.VolumeCapability_Mount{Mount: &csipb.VolumeCapability_MountVolume{FsType: "ext4"}},
+		AccessMode: &csipb.VolumeCapability_AccessMode{Mode: csipb.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
+	}
+	resp, err := drv.ControllerPublishVolume(context.Background(), &csipb.ControllerPublishVolumeRequest{
+		VolumeId:         "vol-plex",
+		NodeId:           "k8s-2",
+		VolumeCapability: capReq,
+	})
+	if err != nil {
+		t.Fatalf("expected ControllerPublishVolume to refresh stale k8s-1 IP and succeed on first try, got %v", err)
+	}
+	if resp.PublishContext["primaryNode"] != "k8s-2" || drv.volumes["vol-plex"].PublishedTo["k8s-1"] {
+		t.Fatalf("expected k8s-2 promoted and stale k8s-1 cleared, ctx=%v pub=%v",
+			resp.PublishContext, drv.volumes["vol-plex"].PublishedTo)
 	}
 }

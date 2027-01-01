@@ -230,6 +230,17 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csipb.CreateVolumeReques
 			quorumPolicy = "strict"
 		}
 	}
+	topologyMode := strings.ToLower(strings.TrimSpace(params[ParamTopologyMode]))
+	if topologyMode != "" && topologyMode != "any" && topologyMode != "strict" {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid %s %q (expected any or strict)", ParamTopologyMode, topologyMode)
+	}
+	if topologyMode == "" {
+		if isRWX || replMode == "async" || replMode == "sync" {
+			topologyMode = "any"
+		} else {
+			topologyMode = "strict"
+		}
+	}
 	fsType := params["csi.storage.k8s.io/fstype"]
 	if fsType == "" {
 		fsType = "ext4"
@@ -406,6 +417,7 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csipb.CreateVolumeReques
 		Encrypted:    encrypted,
 		AccessMode:   accessMode,
 		QuorumPolicy: quorumPolicy,
+		TopologyMode: topologyMode,
 		ShareService: shareService,
 		PrimaryNode:  primary.NodeName,
 		ReplicaNodes: replicaNames,
@@ -445,10 +457,10 @@ func prependNode(nodes []NodePeer, first NodePeer, limit int) []NodePeer {
 
 func (d *Driver) toCSIVolume(rec *volumeRecord) *csipb.Volume {
 	var topo []*csipb.Topology
-	if rec.AccessMode != "RWX" {
-		// Advertise all replica nodes in AccessibleTopology so Kubernetes always
-		// schedules pods directly onto a node holding a local replica (avoiding
-		// accidental remote-attach) while permitting failover across replicas.
+	topoMode := rec.effectiveTopologyMode()
+	if topoMode == "strict" {
+		// Pin PV spec.nodeAffinity strictly to the volume's replica nodes
+		// (default for single-replica local volumes or explicit topologyMode=strict).
 		for _, nodeName := range rec.allNodes() {
 			if nodeName != "" {
 				topo = append(topo, &csipb.Topology{
@@ -462,12 +474,13 @@ func (d *Driver) toCSIVolume(rec *volumeRecord) *csipb.Volume {
 		CapacityBytes:      rec.SizeBytes,
 		AccessibleTopology: topo,
 		VolumeContext: map[string]string{
-			ParamPool:        rec.Pool,
-			ParamReplMode:    rec.ReplMode,
-			ParamCompression: strconv.FormatBool(rec.Compression),
-			ParamEncrypted:   strconv.FormatBool(rec.Encrypted),
-			"primaryNode":    rec.PrimaryNode,
-			"accessMode":     rec.AccessMode,
+			ParamPool:         rec.Pool,
+			ParamReplMode:     rec.ReplMode,
+			ParamCompression:  strconv.FormatBool(rec.Compression),
+			ParamEncrypted:    strconv.FormatBool(rec.Encrypted),
+			ParamTopologyMode: topoMode,
+			"primaryNode":     rec.PrimaryNode,
+			"accessMode":      rec.AccessMode,
 		},
 	}
 	if rec.SourceSnapID != "" {
@@ -596,18 +609,35 @@ func (d *Driver) ControllerPublishVolume(ctx context.Context, req *csipb.Control
 		}
 		if len(otherSet) > 0 {
 			poolForCheck := rec.Pool
+			primSnap := rec.PrimaryNode
 			d.mu.Unlock()
 
 			// Check both previously published nodes and all other replica nodes for an
-			// active ublk mount. For nodes in PublishedTo, any probe error fails closed
-			// (stillActive) while a confirmed unmount auto-clears stale PublishedTo.
+			// active ublk mount. For nodes in PublishedTo, any probe error triggers a
+			// single immediate IchorNode peer refresh (to recover stale post-reboot pod
+			// IPs without waiting 30s+ for cache expiry), retries once, and fails closed
+			// unless the witness has already confirmed the non-primary peer dead (>=4
+			// strikes). A confirmed unmount auto-clears stale PublishedTo immediately.
 			// For non-PublishedTo replicas, a positively confirmed live mount also blocks
 			// publishing so ControllerPublishVolume never promotes a new primary while
 			// the old node is still actively mounted (preventing witness ping-pong).
 			staleNodes := make([]string, 0, len(publishedOther))
 			stillActive := make([]string, 0, len(otherSet))
+			refreshedPeers := false
 			for on := range otherSet {
 				op, hasPeer := peersCopy[on]
+				if (!hasPeer || op.Client == nil) && publishedOther[on] && !refreshedPeers {
+					refreshedPeers = true
+					if d.RefreshPeersFromCRDs(ctx) == nil {
+						d.mu.RLock()
+						peersCopy = make(map[string]NodePeer, len(d.peers))
+						for k, p := range d.peers {
+							peersCopy[k] = p
+						}
+						d.mu.RUnlock()
+						op, hasPeer = peersCopy[on]
+					}
+				}
 				if !hasPeer || op.Client == nil {
 					if publishedOther[on] {
 						stillActive = append(stillActive, on)
@@ -621,9 +651,32 @@ func (d *Driver) ControllerPublishVolume(ctx context.Context, req *csipb.Control
 				checkCtx, checkCancel := context.WithTimeout(ctx, timeout)
 				vols, lerr := op.PoolClient(poolForCheck).ListVolumes(checkCtx)
 				checkCancel()
+				if lerr != nil && publishedOther[on] && !refreshedPeers {
+					refreshedPeers = true
+					if d.RefreshPeersFromCRDs(ctx) == nil {
+						d.mu.RLock()
+						peersCopy = make(map[string]NodePeer, len(d.peers))
+						for k, p := range d.peers {
+							peersCopy[k] = p
+						}
+						d.mu.RUnlock()
+						if op2, ok2 := peersCopy[on]; ok2 && op2.Client != nil {
+							retryCtx, retryCancel := context.WithTimeout(ctx, 3*time.Second)
+							vols, lerr = op2.PoolClient(poolForCheck).ListVolumes(retryCtx)
+							retryCancel()
+						}
+					}
+				}
 				if lerr != nil {
 					if publishedOther[on] {
-						stillActive = append(stillActive, on)
+						d.mu.RLock()
+						strikes := d.downStrikes[on]
+						d.mu.RUnlock()
+						if strikes >= 4 && on != primSnap {
+							staleNodes = append(staleNodes, on)
+						} else {
+							stillActive = append(stillActive, on)
+						}
 					}
 					continue
 				}
@@ -647,8 +700,10 @@ func (d *Driver) ControllerPublishVolume(ctx context.Context, req *csipb.Control
 				d.mu.Unlock()
 				return nil, status.Errorf(codes.NotFound, "volume %q not found", volID)
 			}
+			primaryPeer = d.peers[rec.PrimaryNode]
 			for _, sn := range staleNodes {
 				delete(rec.PublishedTo, sn)
+				delete(d.publishedAt, volID+"|"+sn)
 			}
 			if len(staleNodes) > 0 {
 				log.Printf("ichor-csi: cleared stale PublishedTo %v for %s before publishing to %s", staleNodes, volID, nodeID)
@@ -660,6 +715,7 @@ func (d *Driver) ControllerPublishVolume(ctx context.Context, req *csipb.Control
 		}
 	}
 	rec.PublishedTo[nodeID] = true
+	d.publishedAt[volID+"|"+nodeID] = d.now()
 	shareSvc := rec.ShareService
 	poolName := rec.Pool
 	sizeBytes := rec.SizeBytes
@@ -692,6 +748,7 @@ func (d *Driver) ControllerPublishVolume(ctx context.Context, req *csipb.Control
 				d.mu.Lock()
 				if cur, ok := d.volumes[volID]; ok {
 					delete(cur.PublishedTo, nodeID)
+					delete(d.publishedAt, volID+"|"+nodeID)
 				}
 				d.mu.Unlock()
 				return nil, status.Errorf(codes.Unavailable, "promote replica %s for %s: %v", nodeID, volID, err)
@@ -773,8 +830,12 @@ func (d *Driver) ControllerUnpublishVolume(ctx context.Context, req *csipb.Contr
 	if ok {
 		if nodeID != "" {
 			delete(rec.PublishedTo, nodeID)
+			delete(d.publishedAt, volID+"|"+nodeID)
 			peer, hasPeer = d.peers[nodeID]
 		} else {
+			for pn := range rec.PublishedTo {
+				delete(d.publishedAt, volID+"|"+pn)
+			}
 			rec.PublishedTo = make(map[string]bool)
 		}
 	}

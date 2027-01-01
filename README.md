@@ -216,6 +216,7 @@ By default the chart creates five `StorageClass`es and one `VolumeSnapshotClass`
 - `ichor.janpuc.com/replication`: `local`, `async`, or `sync`
 - `ichor.janpuc.com/replicas`: `"1"`, `"2"`, or `"3"` (3-replica `sync` uses 2-of-3 majority quorum)
 - `ichor.janpuc.com/quorumPolicy`: `auto-failover` or `strict`
+- `ichor.janpuc.com/topologyMode`: `any` (default for replicated and RWX classes, omits immutable PV `spec.nodeAffinity` so pods can move to newly added nodes via remote-attach) or `strict` (default for single-replica `local` classes, pins PV `spec.nodeAffinity` to replica nodes)
 - `ichor.janpuc.com/compression`: `"true"` (default) or `"false"`
 - `ichor.janpuc.com/encrypted`: `"true"` or `"false"` (at-rest ChaCha20-Poly1305 using the cluster key Secret)
 - `csi.storage.k8s.io/fstype`: `ext4` (default) or `xfs`
@@ -233,10 +234,11 @@ ichorctl status
 # Cluster-wide volume inventory (primary, replicas, epoch, logical/physical bytes, ratio)
 ichorctl volumes
 
-# Live replica management (zero pod downtime)
-ichorctl add-replica <volume-id> <target-node>
+# Live replica management and PV node-affinity migration (resumable, 30m default timeout, override via --timeout)
+ichorctl --timeout 1h add-replica <volume-id> <target-node>
 ichorctl remove-replica <volume-id> <node>
 ichorctl evacuate <node>
+ichorctl migrate-pv --add-replica <target-node> <namespace/pvc>
 
 # Node-level diagnostics and maintenance
 ichorctl --agent http://10.42.1.14:7421 --pool fast pools

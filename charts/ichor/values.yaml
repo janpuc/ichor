@@ -131,6 +131,12 @@ storageClasses:
   create: true
   defaultClass: ""
   fsType: ext4
+  # Optional per-class topologyMode ("any" or "strict"):
+  # - "any" omits immutable PV spec.nodeAffinity so pods can move across nodes
+  #   (including newly added workers) via transparent remote-attach and later
+  #   hydrate locally with ichorctl add-replica. Default for replicated/RWX classes.
+  # - "strict" restricts PV spec.nodeAffinity to the initial replica nodes.
+  #   Default for single-replica local classes.
   classes:
     - name: ichor-local
       replication: local
