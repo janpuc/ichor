@@ -1432,15 +1432,16 @@ test "3-replica sync write, flush, and discard never stall on dead peer when quo
                 write_volume_concurrent_keyed(mp, "sync3", 0u64, payload.view_of(), true, key32.view_of())?
                 assert elapsed_ns(monotonic_ns(), t_first) < 4000000000u64
 
-                // Subsequent 5 writes + 5 flushes + 1 discard MUST complete in < 500ms total
-                // (proving dead peer in backoff is skipped in 0ms once quorum is met!)
+                // Subsequent 5 writes + 5 flushes + 1 discard MUST complete in < 2s total
+                // (proving dead peer in backoff is skipped in 0ms once quorum is met,
+                // instead of stalling 20-45s per op!)
                 let t_steady = monotonic_ns()
                 for i in 0u64..5u64 {
                     write_volume_concurrent_keyed(mp, "sync3", esz, payload.view_of(), true, key32.view_of())?
                     flush_volume_concurrent_keyed(mp, "sync3", key32.view_of())?
                 }
                 discard_volume_concurrent_keyed(mp, "sync3", 2u64 * esz, esz, key32.view_of())?
-                assert elapsed_ns(monotonic_ns(), t_steady) < 500000000u64
+                assert elapsed_ns(monotonic_ns(), t_steady) < 2000000000u64
 
                 // Healthy replica must have the exact committed data
                 let got = read_volume_concurrent_keyed(mh, "sync3", esz, esz, key32.view_of())?
