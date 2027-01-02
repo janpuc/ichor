@@ -191,6 +191,14 @@ func (d *Driver) considerAutoLocalize(
 		d.mu.Unlock()
 		return
 	}
+	if pinfo.ChecksumErrors > 0 {
+		log.Printf("ichor-witness: skipping auto-localize %s onto %s/%s: target pool has %d checksum error(s)",
+			v.ID, targetNode, v.Pool, pinfo.ChecksumErrors)
+		d.mu.Lock()
+		delete(d.localizeInFlight, v.ID)
+		d.mu.Unlock()
+		return
+	}
 	neededBytes := volPhys
 	if alreadyReplica {
 		// Replica already exists on target; only delta bytes remain.

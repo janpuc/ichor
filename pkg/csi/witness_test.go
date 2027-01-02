@@ -1417,3 +1417,160 @@ func TestWitnessFastPathEnablesDegradedInParallelAcrossSyncVolumes(t *testing.T)
 		}
 	}
 }
+
+func TestWitnessQuarantinesCorruptPrimaryAndStopsDriftResyncLoop(t *testing.T) {
+	var mu sync.Mutex
+	resyncAttempts := 0
+
+	// k8s-4 primary returns [corrupt] bad extent magic on resync_peer; k8s-0 standby is healthy with 0 checksum errors.
+	srv4 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		op, _ := req["op"].(string)
+		w.Header().Set("Content-Type", "application/json")
+		switch op {
+		case "list_volumes":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true,
+				"data": []engineclient.VolumeInfo{
+					{ID: "vol-plex", SizeBytes: 80 << 30, Epoch: 3, ReplMode: "async", LogicalBytes: 56300994560},
+				},
+			})
+		case "resync_peer":
+			mu.Lock()
+			resyncAttempts++
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":    false,
+				"code":  "corrupt",
+				"error": "ichor-engine [corrupt]: bad extent magic",
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "data": map[string]any{}})
+		}
+	}))
+	defer srv4.Close()
+
+	srv0 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		op, _ := req["op"].(string)
+		w.Header().Set("Content-Type", "application/json")
+		switch op {
+		case "list_volumes":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true,
+				"data": []engineclient.VolumeInfo{
+					{ID: "vol-plex", SizeBytes: 80 << 30, Epoch: 3, ReplMode: "async", LogicalBytes: 56300404736},
+				},
+			})
+		case "pool_info":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":   true,
+				"data": engineclient.PoolInfo{Node: "k8s-0", ChecksumErrors: 0, CapacityBytes: 200 << 30},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "data": map[string]any{}})
+		}
+	}))
+	defer srv0.Close()
+
+	drv := NewDriver(Config{
+		Mode: "controller",
+		StaticPeers: []NodePeer{
+			{NodeName: "k8s-4", AgentAddress: srv4.URL, ReplHost: "192.168.69.24", ReplPort: 7424, Client: engineclient.NewHTTP(srv4.URL)},
+			{NodeName: "k8s-0", AgentAddress: srv0.URL, ReplHost: "192.168.69.20", ReplPort: 7424, Client: engineclient.NewHTTP(srv0.URL)},
+		},
+	})
+	drv.volumes["vol-plex"] = &volumeRecord{
+		ID:           "vol-plex",
+		Name:         "vol-plex",
+		Pool:         DefaultPoolName,
+		SizeBytes:    80 << 30,
+		ReplMode:     "async",
+		Replicas:     2,
+		AccessMode:   "RWO",
+		PrimaryNode:  "k8s-4",
+		ReplicaNodes: []string{"k8s-0"},
+		Epoch:        3,
+	}
+
+	// 2 consecutive ticks trigger drift auto-resync -> primary returns corrupt -> quarantined.
+	drv.reconcileWitnessOnce(context.Background())
+	drv.reconcileWitnessOnce(context.Background())
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		drv.mu.RLock()
+		q := drv.corruptPrimary["vol-plex"]
+		drv.mu.RUnlock()
+		if q == "k8s-4" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	drv.mu.RLock()
+	if drv.corruptPrimary["vol-plex"] != "k8s-4" {
+		drv.mu.RUnlock()
+		t.Fatalf("expected vol-plex primary k8s-4 quarantined after corrupt resync")
+	}
+	drv.mu.RUnlock()
+
+	// Additional witness ticks must NOT keep hammering ResyncPeer on corrupt primary.
+	drv.reconcileWitnessOnce(context.Background())
+	drv.reconcileWitnessOnce(context.Background())
+	drv.reconcileWitnessOnce(context.Background())
+	time.Sleep(50 * time.Millisecond)
+
+	mu.Lock()
+	gotAttempts := resyncAttempts
+	mu.Unlock()
+	if gotAttempts != 1 {
+		t.Fatalf("expected exactly 1 ResyncPeer attempt before quarantine, got %d", gotAttempts)
+	}
+
+	// Metrics endpoint must report ichor_witness_corrupt_primaries 1.
+	rec := httptest.NewRecorder()
+	drv.metrics.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if body := rec.Body.String(); !containsStr(body, "ichor_witness_corrupt_primaries 1") {
+		t.Fatalf("expected ichor_witness_corrupt_primaries 1 in metrics, got:\n%s", body)
+	}
+
+	// Once CRD primary flips to healthy k8s-0 (even if replicaNodes mistakenly included k8s-0),
+	// quarantine must clear and primary must be stripped from ReplicaNodes.
+	drv.mu.Lock()
+	drv.applyVolumeEntryLocked(v1alpha1.VolumeEntry{
+		Spec: v1alpha1.IchorVolumeSpec{
+			VolumeID:     "vol-plex",
+			Pool:         DefaultPoolName,
+			SizeBytes:    80 << 30,
+			ReplMode:     "async",
+			Replicas:     2,
+			PrimaryNode:  "k8s-0",
+			ReplicaNodes: []string{"k8s-0"},
+			Epoch:        3,
+		},
+	})
+	qAfter := drv.corruptPrimary["vol-plex"]
+	repsAfter := append([]string(nil), drv.volumes["vol-plex"].ReplicaNodes...)
+	drv.mu.Unlock()
+	if qAfter != "" {
+		t.Fatalf("expected quarantine cleared after primary failover to k8s-0, got %q", qAfter)
+	}
+	if len(repsAfter) != 0 {
+		t.Fatalf("expected PrimaryNode stripped from ReplicaNodes, got %v", repsAfter)
+	}
+}
+
+func containsStr(s, sub string) bool {
+	return len(sub) == 0 || (len(s) >= len(sub) && indexOf(s, sub) >= 0)
+}
+
+func indexOf(s, sub string) int {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return i
+		}
+	}
+	return -1
+}

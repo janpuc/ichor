@@ -2,6 +2,7 @@ package csi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -133,6 +134,7 @@ type Driver struct {
 	downStrikes       map[string]int
 	driftStrikes      map[string]int
 	resyncInFlight    map[string]bool
+	corruptPrimary    map[string]string
 	remoteAttachSince map[string]time.Time
 	localizeInFlight  map[string]bool
 	localizedAt       map[string]time.Time
@@ -287,6 +289,7 @@ func NewDriver(cfg Config) *Driver {
 		downStrikes:       make(map[string]int),
 		driftStrikes:      make(map[string]int),
 		resyncInFlight:    make(map[string]bool),
+		corruptPrimary:    make(map[string]string),
 		remoteAttachSince: make(map[string]time.Time),
 		localizeInFlight:  make(map[string]bool),
 		localizedAt:       make(map[string]time.Time),
@@ -392,6 +395,43 @@ func (d *Driver) RefreshPeersFromCRDsIfStale(ctx context.Context, maxAge time.Du
 	return d.RefreshPeersFromCRDs(ctx)
 }
 
+// sanitizeReplicaNodes returns standby replicas with primaryNode and duplicates removed.
+func sanitizeReplicaNodes(primaryNode string, replicas []string) []string {
+	if len(replicas) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(replicas))
+	out := make([]string, 0, len(replicas))
+	for _, rn := range replicas {
+		if rn == "" || rn == primaryNode || seen[rn] {
+			continue
+		}
+		seen[rn] = true
+		out = append(out, rn)
+	}
+	return out
+}
+
+// isCorruptEngineError reports whether err indicates on-disk extent corruption
+// or bitrot on the engine rather than a transient network or timeout failure.
+func isCorruptEngineError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ee *engineclient.EngineError
+	if errors.As(err, &ee) {
+		if ee.Code == "corrupt" || ee.Code == "bitrot" {
+			return true
+		}
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "[corrupt]") ||
+		strings.Contains(msg, "[bitrot]") ||
+		strings.Contains(msg, "bad extent magic") ||
+		strings.Contains(msg, "crc32c") ||
+		strings.Contains(msg, "xxh64 mismatch")
+}
+
 // applyVolumeEntryLocked merges one IchorVolume CRD entry into d.volumes.
 // Caller must hold d.mu.Lock().
 func (d *Driver) applyVolumeEntryLocked(ve v1alpha1.VolumeEntry) {
@@ -403,14 +443,21 @@ func (d *Driver) applyVolumeEntryLocked(ve v1alpha1.VolumeEntry) {
 	if accessMode == "" {
 		accessMode = "RWO"
 	}
+	cleanReplicas := sanitizeReplicaNodes(ve.Spec.PrimaryNode, ve.Spec.ReplicaNodes)
 	if existing, exists := d.volumes[ve.Spec.VolumeID]; exists {
 		// Keep HA controller replicas synchronized with the latest CRD epoch/primary
 		if ve.Spec.Epoch > existing.Epoch ||
 			(ve.Spec.Epoch == existing.Epoch && existing.PrimaryNode != ve.Spec.PrimaryNode) ||
 			existing.Degraded != ve.Status.Degraded ||
 			existing.SizeBytes != int64(ve.Spec.SizeBytes) {
+			if existing.PrimaryNode != ve.Spec.PrimaryNode {
+				delete(d.corruptPrimary, ve.Spec.VolumeID)
+				if d.metrics != nil {
+					d.metrics.SetCorruptPrimaries(len(d.corruptPrimary))
+				}
+			}
 			existing.PrimaryNode = ve.Spec.PrimaryNode
-			existing.ReplicaNodes = append([]string(nil), ve.Spec.ReplicaNodes...)
+			existing.ReplicaNodes = cleanReplicas
 			existing.Epoch = ve.Spec.Epoch
 			existing.Degraded = ve.Status.Degraded
 			if ve.Spec.SizeBytes > 0 {
@@ -451,11 +498,11 @@ func (d *Driver) applyVolumeEntryLocked(ve v1alpha1.VolumeEntry) {
 		TopologyMode:       ve.Spec.TopologyMode,
 		RemoteAttachPolicy: ve.Spec.RemoteAttachPolicy,
 		ShareService:       ve.Spec.ShareService,
-		PrimaryNode:  ve.Spec.PrimaryNode,
-		ReplicaNodes: append([]string(nil), ve.Spec.ReplicaNodes...),
-		Epoch:        ve.Spec.Epoch,
-		Degraded:     ve.Status.Degraded,
-		PublishedTo:  pub,
+		PrimaryNode:        ve.Spec.PrimaryNode,
+		ReplicaNodes:       cleanReplicas,
+		Epoch:              ve.Spec.Epoch,
+		Degraded:           ve.Status.Degraded,
+		PublishedTo:        pub,
 	}
 }
 
@@ -735,11 +782,15 @@ func (d *Driver) promoteVolumePrimary(
 	var recCopy volumeRecord
 	if cur, ok := d.volumes[volID]; ok {
 		cur.PrimaryNode = newPrimary
-		cur.ReplicaNodes = newReplicas
+		cur.ReplicaNodes = sanitizeReplicaNodes(newPrimary, newReplicas)
 		cur.Epoch = newEpoch
 		cur.Degraded = degraded
 		recCopy = *cur
 		d.lastPromotedAt[volID] = d.now()
+		delete(d.corruptPrimary, volID)
+		if d.metrics != nil {
+			d.metrics.SetCorruptPrimaries(len(d.corruptPrimary))
+		}
 		if setPeersErr == nil && allReplicasCleared && len(newPeerAddrs) > 0 {
 			d.peersSynced[volID] = fmt.Sprintf("%s|%s", newPrimary, strings.Join(newPeerAddrs, ","))
 		} else {
@@ -860,7 +911,7 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 					res.ok = true
 					for _, lv := range vols {
 						if lv.DevicePath != "" {
-							if lv.RemoteHost != "" {
+							if lv.RemoteHost != "" || lv.ReplMode == "remote" {
 								res.remoteTarget[lv.ID] = lv.RemoteHost
 								res.remoteMounted[lv.ID] = true
 							} else {
@@ -870,7 +921,7 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 						if lv.Epoch > res.epochs[lv.ID] {
 							res.epochs[lv.ID] = lv.Epoch
 						}
-						if lv.RemoteHost == "" {
+						if lv.RemoteHost == "" && lv.ReplMode != "remote" {
 							res.logicalBytes[lv.ID] = lv.LogicalBytes
 							res.physicalBytes[lv.ID] = lv.PhysicalBytes
 						}
@@ -1235,13 +1286,21 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 		// standby replicas can remain behind while both nodes stay healthy. Requiring
 		// 2 consecutive witness ticks (60s) avoids false triggers during normal async
 		// batching while healing genuine drift automatically without alerts.
+		// If ResyncPeer fails with corrupt/bitrot on the primary, quarantine further
+		// drift resyncs for (volID, primaryNode) and surface a loud Corrupt status +
+		// metric rather than retry-storming every 10s.
 		if primAlive && !v.Degraded {
 			primLogical, primHas := logicalBytesByNode[v.PrimaryNode][v.ID]
 			for _, rn := range healthyReps {
 				dk := v.ID + "|" + rn
-				repLogical := logicalBytesByNode[rn][v.ID]
-				if primHas && primLogical != repLogical {
+				repLogical, repHas := logicalBytesByNode[rn][v.ID]
+				if primHas && repHas && primLogical != repLogical {
 					d.mu.Lock()
+					quarantined := d.corruptPrimary[v.ID] == v.PrimaryNode
+					if quarantined {
+						d.mu.Unlock()
+						continue
+					}
 					d.driftStrikes[dk]++
 					strikes := d.driftStrikes[dk]
 					busy := d.resyncInFlight[dk]
@@ -1257,7 +1316,9 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 						if h != "" && pt > 0 {
 							addr := fmt.Sprintf("%s:%d", h, pt)
 							pcli := primPeer.PoolClient(v.Pool)
+							rcli := repPeer.PoolClient(v.Pool)
 							volID := v.ID
+							volCopy := *v
 							primNode := v.PrimaryNode
 							repNode := rn
 							go func() {
@@ -1271,6 +1332,38 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 								defer rcancel()
 								res, rerr := pcli.ResyncPeer(rctx, volID, addr)
 								if rerr != nil {
+									if isCorruptEngineError(rerr) {
+										repErrs := uint64(0)
+										repChecked := false
+										if rcli != nil {
+											ictx, icancel := context.WithTimeout(ctx, 4*time.Second)
+											if pinfo, ierr := rcli.PoolInfo(ictx); ierr == nil {
+												repErrs = pinfo.ChecksumErrors
+												repChecked = true
+											}
+											icancel()
+										}
+										d.mu.Lock()
+										d.corruptPrimary[volID] = primNode
+										if d.metrics != nil {
+											d.metrics.SetCorruptPrimaries(len(d.corruptPrimary))
+										}
+										d.mu.Unlock()
+										var msg string
+										if repChecked && repErrs == 0 {
+											msg = fmt.Sprintf("primary %s returned corrupt/bitrot during resync while standby %s pool has 0 checksum errors (drift resync quarantined, failover from %s recommended)", primNode, repNode, repNode)
+										} else {
+											msg = fmt.Sprintf("primary %s returned corrupt/bitrot during resync (drift resync quarantined): %v", primNode, rerr)
+										}
+										log.Printf("ichor-witness: REFUSING further drift auto-resync %s (%s -> %s): %s", volID, primNode, repNode, msg)
+										_ = d.crds.UpsertVolume(ctx, volID, volCopy.toCRDSpec(), v1alpha1.IchorVolumeStatus{
+											Phase:           "Corrupt",
+											HealthyReplicas: []string{repNode},
+											Degraded:        true,
+											Message:         msg,
+										})
+										return
+									}
 									log.Printf("ichor-witness: drift auto-resync %s (%s -> %s) failed: %v", volID, primNode, repNode, rerr)
 								} else {
 									log.Printf("ichor-witness: drift auto-resync %s (%s -> %s) complete (extents=%d bytes=%d)",
@@ -1295,20 +1388,35 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 			continue
 		}
 
-		// Case 1: Primary confirmed down (>= 4 strikes / ~60s) while a replica is alive
+		// Case 1: Primary confirmed down (>= 4 strikes / ~60s) while a replica is alive.
+		// When multiple healthy standbys exist, prefer a replica whose pool has 0 checksum errors.
 		if primConfirmedDown && len(healthyReps) > 0 && v.QuorumPolicy == "auto-failover" {
 			d.refreshVolumeFromCRD(ctx, v.ID)
+			promoTarget := healthyReps[0]
+			if len(healthyReps) > 1 {
+				for _, cand := range healthyReps {
+					if cp, ok := peersCopy[cand]; ok && cp.Client != nil {
+						ictx, icancel := context.WithTimeout(ctx, 3*time.Second)
+						pinfo, ierr := cp.PoolClient(v.Pool).PoolInfo(ictx)
+						icancel()
+						if ierr == nil && pinfo.ChecksumErrors == 0 {
+							promoTarget = cand
+							break
+						}
+					}
+				}
+			}
 			_ = d.promoteVolumePrimary(
 				ctx,
 				v.ID,
-				healthyReps[0],
+				promoTarget,
 				peersCopy,
 				alive,
 				maxEpochByVol[v.ID],
 				len(deadReps) > 0 || !primAlive,
 				false,
 				false,
-				fmt.Sprintf("auto-failover promoted %s at epoch %d", healthyReps[0], v.Epoch+1),
+				fmt.Sprintf("auto-failover promoted %s at epoch %d", promoTarget, v.Epoch+1),
 			)
 			continue
 		}

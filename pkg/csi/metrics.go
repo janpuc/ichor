@@ -8,12 +8,13 @@ import (
 
 // Metrics exports lightweight Prometheus metrics for the CSI controller and node shim.
 type Metrics struct {
-	mu           sync.Mutex
-	csiCalls     map[string]uint64
-	csiErrors    map[string]uint64
-	volumes      int
-	snapshots    int
-	statusWrites func() uint64
+	mu               sync.Mutex
+	csiCalls         map[string]uint64
+	csiErrors        map[string]uint64
+	volumes          int
+	snapshots        int
+	corruptPrimaries int
+	statusWrites     func() uint64
 }
 
 func NewMetrics(statusWritesFn func() uint64) *Metrics {
@@ -40,6 +41,12 @@ func (m *Metrics) SetCounts(volumes, snapshots int) {
 	m.snapshots = snapshots
 }
 
+func (m *Metrics) SetCorruptPrimaries(n int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.corruptPrimaries = n
+}
+
 func (m *Metrics) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -50,6 +57,9 @@ func (m *Metrics) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 	fmt.Fprintf(w, "# HELP ichor_csi_snapshots_total Active CSI snapshots tracked by controller\n")
 	fmt.Fprintf(w, "# TYPE ichor_csi_snapshots_total gauge\n")
 	fmt.Fprintf(w, "ichor_csi_snapshots_total %d\n", m.snapshots)
+	fmt.Fprintf(w, "# HELP ichor_witness_corrupt_primaries Volumes whose primary hit corrupt/bitrot during drift resync and is quarantined\n")
+	fmt.Fprintf(w, "# TYPE ichor_witness_corrupt_primaries gauge\n")
+	fmt.Fprintf(w, "ichor_witness_corrupt_primaries %d\n", m.corruptPrimaries)
 	if m.statusWrites != nil {
 		fmt.Fprintf(w, "# HELP ichor_controller_crd_status_patches_total Total zero-churn CRD status patches\n")
 		fmt.Fprintf(w, "# TYPE ichor_controller_crd_status_patches_total counter\n")

@@ -100,6 +100,14 @@ spec:
           annotations:
             summary: "Ichor detected silent bitrot or checksum failure on {{ "{{" }} $labels.node {{ "}}" }}"
             description: "CRC32C or xxHash64 verification failed on node {{ "{{" }} $labels.node {{ "}}" }}. Run ichorctl scrub and inspect underlying media."
+        - alert: IchorPrimaryCorrupt
+          expr: ichor_witness_corrupt_primaries > 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Ichor witness quarantined {{ "{{" }} $value {{ "}}" }} corrupt primary volume(s)"
+            description: "A primary engine returned corrupt/bitrot during drift auto-resync. Witness halted resync to protect clean standby replicas. Inspect IchorVolume status and fail over from a healthy replica."
         - alert: IchorBitrotSelfHealed
           expr: increase(ichor_bitrot_heals_total[15m]) > 0
           labels:
