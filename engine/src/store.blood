@@ -838,26 +838,71 @@ priv fn PoolStore.recover_from_wal(mut s: PoolStore) needs { IchorSys } fails { 
     s.recompute_segment_accounting()
     s.evict_dead_block_segments()
 
-    // Always open a fresh active segment on recovery so we never collide with torn segment tails
-    let fresh_seg = if s.pool_mode == POOL_MODE_BLOCK {
-        s.pick_free_block_seg_id()?
+    // Always open a fresh active segment on recovery so we never collide with torn segment tails.
+    // In block mode, if every segment slot has at least one live extent (for example after heavy
+    // temp-file churn), never CrashLoop on startup: first compact low-live victims into the
+    // segment with the largest free tail space to reclaim full slots; if still 0 free slots,
+    // boot with the best-tail segment (or active_seg_id=0) so ublk devices recover and reads,
+    // discards, and deletes remain operational.
+    let fresh_opt: Option<u64> = if s.pool_mode == POOL_MODE_BLOCK {
+        match (try s.pick_free_block_seg_id()) {
+            .Ok(sid) => Option.Some(sid),
+            .Err(_) => {
+                let best_tail_sid: u64 = 0u64
+                let best_tail_rem: u64 = 0u64
+                for sid in s.segments.keys_view() {
+                    if s.segments.get_view(sid) is .Some(seg) {
+                        let rem = if seg.capacity > seg.write_pos { seg.capacity - seg.write_pos } else { 0u64 }
+                        if rem > best_tail_rem {
+                            best_tail_rem = rem
+                            best_tail_sid = sid
+                        }
+                    }
+                }
+                if best_tail_sid != 0u64 && best_tail_rem >= 131072u64 {
+                    s.active_seg_id = best_tail_sid
+                    if s.segments.remove(best_tail_sid) is .Some(seg) {
+                        s.segments.insert(best_tail_sid, SegmentInfo { closed: false, ..seg })
+                    }
+                    let _ = try s.compact_block_victims_into_active(0u64)
+                    s.recompute_segment_accounting()
+                    s.evict_dead_block_segments()
+                }
+                match (try s.pick_free_block_seg_id()) {
+                    .Ok(sid) => Option.Some(sid),
+                    .Err(_) => {
+                        if best_tail_sid != 0u64 && best_tail_rem >= 65536u64 {
+                            s.active_seg_id = best_tail_sid
+                            if s.segments.remove(best_tail_sid) is .Some(seg) {
+                                s.segments.insert(best_tail_sid, SegmentInfo { closed: false, ..seg })
+                            }
+                        } else {
+                            s.active_seg_id = 0u64
+                        }
+                        Option.None
+                    }
+                }
+            }
+        }
     } else {
-        s.superblock.next_seg_id
+        Option.Some(s.superblock.next_seg_id)
     }
-    s.superblock.next_seg_id = fresh_seg + 1u64
-    s.superblock.generation = s.superblock.generation + 1u64
-    s.active_seg_id = fresh_seg
-    s.ensure_segment_open(fresh_seg)?
-    if s.pool_mode == POOL_MODE_BLOCK {
-        if s.segments.remove(fresh_seg) is .Some(seg) {
-            s.segments.insert(fresh_seg, SegmentInfo {
-                write_pos: 0u64,
-                live_bytes: 0u64,
-                total_bytes: 0u64,
-                closed: false,
-                dirty: false,
-                ..seg
-            })
+    if fresh_opt is .Some(fresh_seg) {
+        s.superblock.next_seg_id = fresh_seg + 1u64
+        s.superblock.generation = s.superblock.generation + 1u64
+        s.active_seg_id = fresh_seg
+        s.ensure_segment_open(fresh_seg)?
+        if s.pool_mode == POOL_MODE_BLOCK {
+            if s.segments.remove(fresh_seg) is .Some(seg) {
+                s.segments.insert(fresh_seg, SegmentInfo {
+                    write_pos: 0u64,
+                    live_bytes: 0u64,
+                    total_bytes: 0u64,
+                    closed: false,
+                    dirty: false,
+                    ..seg
+                })
+            }
         }
     }
     s.recompute_segment_accounting()
@@ -916,7 +961,7 @@ priv fn PoolStore.compact_block_victims_into_active(mut s: PoolStore, reserve_by
     }
     let freed_any = false
     let passes: u64 = 0u64
-    while passes < 4u64 && s.segments.len() + 2u64 >= max_slots {
+    while passes < 8u64 && s.segments.len() + 4u64 >= max_slots {
         passes = passes + 1u64
         let active_rem: u64 = match s.segments.get_view(s.active_seg_id) {
             .Some(seg) => if seg.capacity > seg.write_pos { seg.capacity - seg.write_pos } else { 0u64 },
@@ -1427,6 +1472,10 @@ priv fn PoolStore.wal_append(
 
 priv fn PoolStore.allocate_segment_space(mut s: PoolStore, frame_len: u64) -> (u64, u64) needs { IchorSys } fails { EngineError } {
     if s.active_seg_id == 0u64 {
+        if s.pool_mode == POOL_MODE_BLOCK {
+            s.recompute_segment_accounting()
+            s.evict_dead_block_segments()
+        }
         let sid = if s.pool_mode == POOL_MODE_BLOCK {
             s.pick_free_block_seg_id()?
         } else {
@@ -1435,6 +1484,18 @@ priv fn PoolStore.allocate_segment_space(mut s: PoolStore, frame_len: u64) -> (u
         s.superblock.next_seg_id = sid + 1u64
         s.active_seg_id = sid
         s.ensure_segment_open(sid)?
+        if s.pool_mode == POOL_MODE_BLOCK {
+            if s.segments.remove(sid) is .Some(seg) {
+                s.segments.insert(sid, SegmentInfo {
+                    write_pos: 0u64,
+                    live_bytes: 0u64,
+                    total_bytes: 0u64,
+                    closed: false,
+                    dirty: false,
+                    ..seg
+                })
+            }
+        }
     }
     let need_rotate = match s.segments.get_view(s.active_seg_id) {
         .Some(seg) => seg.write_pos + frame_len > seg.capacity,

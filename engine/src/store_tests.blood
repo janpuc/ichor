@@ -510,3 +510,47 @@ test "block WAL sizing scales with drive capacity and streams checkpoint cleanly
         reopened.close()
     }
 }
+
+test "block pool recovery succeeds cleanly even when all segment slots have live extents" {
+    provide { std.sys.Host, IchorSys } {
+        let tmp = std.r#test.TempDir.with_prefix("ichor-bfull-")?
+        let dev = "${tmp.path()}/pool.img"
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        // 4 MiB block device with 1 MiB WAL + 3x 1 MiB segment slots
+        let fd = fd_open(dev, OPEN_RDWR | OPEN_CREAT | OPEN_TRUNC)?
+        fd_truncate(fd, 4194304u64 + 1048576u64)?
+        fd_close(fd)
+
+        let store = PoolStore.open_block(dev, 65536u32, 1048576u64)?
+        store.create_volume("vfull", 4194304u64, REPL_LOCAL, false)?
+        let blk = make_pseudo_random(65536u64, 99u64)
+        // Spread live extents across every single 1 MiB slot by rotating via writes + discards
+        for i in 0u64..42u64 {
+            let lba = i % 36u64
+            store.write_range("vfull", lba * 65536u64, blk.view_of(), false)?
+        }
+        store.flush()?
+        // Discard most extents while keeping 1 live extent per slot so all slots remain occupied
+        for i in 1u64..14u64 {
+            store.discard_range("vfull", i * 65536u64, 65536u64)?
+        }
+        for i in 17u64..30u64 {
+            store.discard_range("vfull", i * 65536u64, 65536u64)?
+        }
+        store.flush()?
+        store.close()
+
+        // Reopen MUST NOT fail with ENOSPC even if every slot had a live extent!
+        let reopened = PoolStore.open_block(dev, 65536u32, 1048576u64)?
+        let out = make_zero_vec(65536u64)
+        reopened.read_range("vfull", 0u64, mut out.view_of_mut())?
+        assert data_xxh64(out.view_of()) == data_xxh64(blk.view_of())
+        // And subsequent writes must succeed cleanly!
+        let blk2 = make_pseudo_random(65536u64, 123u64)
+        reopened.write_range("vfull", 10u64 * 65536u64, blk2.view_of(), true)?
+        reopened.read_range("vfull", 10u64 * 65536u64, mut out.view_of_mut())?
+        assert data_xxh64(out.view_of()) == data_xxh64(blk2.view_of())
+        reopened.close()
+    }
+}
