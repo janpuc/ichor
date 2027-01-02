@@ -1378,3 +1378,84 @@ test "hydrate_delta_from_peer syncs modified, added, and discarded extents and e
         match res { .Ok(_) => {}, .Err(e) => fail e }
     }
 }
+
+test "3-replica sync write, flush, and discard never stall on dead peer when quorum is met" {
+    provide { std.sys.Host, IchorSys, std.tasks.PoolTasks } {
+        // 1. Verify sync_peer_retry_budget policy matrix
+        let b_done = sync_peer_retry_budget(2u64, 2u64, 0u64, true)
+        assert !b_done.0 && b_done.1 == 0u64
+        let b_failover = sync_peer_retry_budget(1u64, 2u64, 1u64, false)
+        assert b_failover.0 && b_failover.1 == SYNC_FAILOVER_PEER_BUDGET_NS
+        let b_sole = sync_peer_retry_budget(1u64, 2u64, 0u64, false)
+        assert b_sole.0 && b_sole.1 == SYNC_RETRY_BUDGET_NS
+        assert SYNC_RETRY_BUDGET_NS >= 45000000000u64
+
+        // 2. End-to-end 3-replica sync with dead peer listed FIRST and healthy peer SECOND
+        let tmp_p = std.r#test.TempDir.with_prefix("ichor-3rep-p-")?
+        let root_p = tmp_p.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move tmp_p) }
+
+        let tmp_h = std.r#test.TempDir.with_prefix("ichor-3rep-h-")?
+        let root_h = tmp_h.path().clone()
+        defer { let _ = try std.r#test.TempDir.close(move tmp_h) }
+
+        let key_str = "3rep-sync-test-key-v0419"
+        let key32 = crypto_sha256(key_str)
+
+        let dp = EngineDaemon.open("node-p", root_p, "dir", DEFAULT_EXTENT_SIZE, 4194304u64)?
+        dp.set_cluster_key(key_str)
+        let dh = EngineDaemon.open("node-h", root_h, "dir", DEFAULT_EXTENT_SIZE, 4194304u64)?
+        dh.set_cluster_key(key_str)
+
+        let (lfd_h, port_h) = tcp_listen("127.0.0.1", 0u16)?
+        let (lfd_dead, port_dead) = tcp_listen("127.0.0.1", 0u16)?
+        fd_close(lfd_dead)
+
+        let esz = DEFAULT_EXTENT_SIZE.to_u64()
+        dp.store.create_volume("sync3", 4u64 * esz, REPL_SYNC, true)?
+        dh.store.create_volume("sync3", 4u64 * esz, REPL_SYNC, true)?
+        // Place dead peer FIRST so we prove healthy-first ordering + fast failover
+        dp.set_peers("sync3", move [
+            PeerEndpoint { host: "127.0.0.1", port: port_dead },
+            PeerEndpoint { host: "127.0.0.1", port: port_h },
+        ])
+
+        let mp = std.sync.Mutex.new(move dp)
+        let mh = std.sync.Mutex.new(move dh)
+        let payload = make_pseudo_random(esz, 777u64)
+
+        let res = scope {
+            let srv = fork { run_repl_server_pool_keyed(mh, lfd_h, key32.view_of()) }
+            let runner = fork {
+                // First write fails over from dead peer in <= 2.5s and succeeds via healthy peer
+                let t_first = monotonic_ns()
+                write_volume_concurrent_keyed(mp, "sync3", 0u64, payload.view_of(), true, key32.view_of())?
+                assert elapsed_ns(monotonic_ns(), t_first) < 4000000000u64
+
+                // Subsequent 5 writes + 5 flushes + 1 discard MUST complete in < 500ms total
+                // (proving dead peer in backoff is skipped in 0ms once quorum is met!)
+                let t_steady = monotonic_ns()
+                for i in 0u64..5u64 {
+                    write_volume_concurrent_keyed(mp, "sync3", esz, payload.view_of(), true, key32.view_of())?
+                    flush_volume_concurrent_keyed(mp, "sync3", key32.view_of())?
+                }
+                discard_volume_concurrent_keyed(mp, "sync3", 2u64 * esz, esz, key32.view_of())?
+                assert elapsed_ns(monotonic_ns(), t_steady) < 500000000u64
+
+                // Healthy replica must have the exact committed data
+                let got = read_volume_concurrent_keyed(mh, "sync3", esz, esz, key32.view_of())?
+                assert data_xxh64(got.view_of()) == data_xxh64(payload.view_of())
+            }
+            let rr = std.tasks.Task.join(move runner)
+            mh.with { mut d => d.shutting_down = true }
+            let _ = std.tasks.Task.join_ok(move srv)
+            rr
+        }
+
+        let dp_end = std.sync.Mutex.into_inner(move mp)
+        let dh_end = std.sync.Mutex.into_inner(move mh)
+        dp_end.store.close()
+        dh_end.store.close()
+        match res { .Ok(_) => {}, .Err(e) => fail e }
+    }
+}

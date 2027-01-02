@@ -275,8 +275,75 @@ priv fn mark_peer_dirty_locked(
     log_repl_err_throttled(dm, "vol=${vol_id} peer=${host}:${port} err=${reason}")
 }
 
-pub const SYNC_RETRY_BUDGET_NS: u64 = 20000000000u64
+pub const SYNC_RETRY_BUDGET_NS: u64 = 45000000000u64
+pub const SYNC_FAILOVER_PEER_BUDGET_NS: u64 = 2000000000u64
+pub const SYNC_NONBLOCKING_PEER_BUDGET_NS: u64 = 250000000u64
 pub const ASYNC_RETRY_BUDGET_NS: u64 = 500000000u64
+
+/// Orders sync replica peers so healthy (non-backoff) peers are tried before
+/// peers already known to be down in `peer_backoff`. Returns parallel slices
+/// `(ordered_peers, in_backoff_flags)`.
+priv fn order_peers_healthy_first(
+    dm: view std.sync.Mutex<EngineDaemon>,
+    peers: [PeerEndpoint],
+) -> (Vec<PeerEndpoint>, Vec<bool>) needs { IchorSys } {
+    let ordered: Vec<PeerEndpoint> = Vec.with_capacity<PeerEndpoint>(peers.len())
+    let flags: Vec<bool> = Vec.with_capacity<bool>(peers.len())
+    let backed_off: Vec<PeerEndpoint> = []
+    dm.with { mut d =>
+        let now = monotonic_ns()
+        for p in peers {
+            let pk = "${p.host}:${p.port}"
+            let down = match d.peer_backoff.lookup(pk) {
+                .Some(pb) => now < pb.next_retry_ns || pb.failures > 0u32,
+                .None => false,
+            }
+            if down {
+                backed_off.push(PeerEndpoint { host: p.host.clone(), port: p.port })
+            } else {
+                ordered.push(PeerEndpoint { host: p.host.clone(), port: p.port })
+                flags.push(false)
+            }
+        }
+    }
+    for p in backed_off {
+        ordered.push(PeerEndpoint { host: p.host.clone(), port: p.port })
+        flags.push(true)
+    }
+    (move ordered, move flags)
+}
+
+/// Decides whether to attempt a sync peer RPC and what retry budget to allow:
+/// - Once quorum is already satisfied (`acks >= quorum_needed`), known-down
+///   peers are skipped immediately in 0ms (marked dirty for background rebuild)
+///   and healthy peers get a short non-blocking budget (250ms).
+/// - While quorum is not yet met, if remaining peers after this one can still
+///   satisfy quorum (for example 3-replica sync with 1 dead peer), fail over
+///   quickly (2s) so healthy peers ack in sub-millisecond latency without
+///   stalling the ublk lane for 20-45s.
+/// - Only when this peer is strictly required for quorum (for example 2-replica
+///   sync awaiting witness degraded mode) use the full 45s `SYNC_RETRY_BUDGET_NS`
+///   so standby node crashes never surface -EIO to EXT4.
+pub fn sync_peer_retry_budget(
+    acks: u64,
+    quorum_needed: u64,
+    remaining_after: u64,
+    in_backoff: bool,
+) -> (bool, u64) {
+    if acks >= quorum_needed {
+        if in_backoff {
+            return (false, 0u64)
+        }
+        return (true, SYNC_NONBLOCKING_PEER_BUDGET_NS)
+    }
+    if acks + remaining_after >= quorum_needed {
+        if in_backoff {
+            return (false, 0u64)
+        }
+        return (true, SYNC_FAILOVER_PEER_BUDGET_NS)
+    }
+    (true, SYNC_RETRY_BUDGET_NS)
+}
 
 /// Sleeps with capped backoff for transient network/connect errors up to
 /// `max_wait_ns`, returning false immediately on shutdown, permanent/fenced
@@ -498,8 +565,22 @@ pub fn write_volume_concurrent_keyed(
     if prep_opt is .Some(prep) {
         let acks: u64 = 1u64
         let last_err = EngineError { code: "repl", message: "sync peer quorum not met" }
+        let (ordered_peers, backoff_flags) = order_peers_healthy_first(dm, prep.peers.view_of())
+        let total_peers = ordered_peers.len()
 
-        for peer in prep.peers {
+        for pi in 0u64..total_peers {
+            let peer = ordered_peers[pi]
+            let remaining_after = total_peers - 1u64 - pi
+            let (should_try, budget_ns) = sync_peer_retry_budget(
+                acks,
+                prep.quorum_needed,
+                remaining_after,
+                backoff_flags[pi],
+            )
+            if !should_try {
+                mark_peer_dirty_locked(dm, prep.vol_id, peer.host, peer.port, "peer in backoff (quorum already met)")
+                continue
+            }
             let sres = send_batch_to_peer_unlocked(
                 dm,
                 peer.host,
@@ -511,7 +592,7 @@ pub fn write_volume_concurrent_keyed(
                 prep.batch_bytes.view_of(),
                 prep.fua,
                 key,
-                SYNC_RETRY_BUDGET_NS,
+                budget_ns,
                 true,
             )
             match sres {
@@ -586,7 +667,21 @@ pub fn flush_volume_concurrent_keyed(
         let quorum_needed = (total_nodes / 2u64) + 1u64
         let acks: u64 = 1u64
         let last_err = EngineError { code: "repl", message: "sync peer flush failed" }
-        for peer in peers {
+        let (ordered_peers, backoff_flags) = order_peers_healthy_first(dm, peers.view_of())
+        let total_peers = ordered_peers.len()
+        for pi in 0u64..total_peers {
+            let peer = ordered_peers[pi]
+            let remaining_after = total_peers - 1u64 - pi
+            let (should_try, budget_ns) = sync_peer_retry_budget(
+                acks,
+                quorum_needed,
+                remaining_after,
+                backoff_flags[pi],
+            )
+            if !should_try {
+                mark_peer_dirty_locked(dm, vol_id, peer.host, peer.port, "peer in backoff (quorum already met)")
+                continue
+            }
             let t0 = monotonic_ns()
             let ok = false
             let attempt: u64 = 0u64
@@ -614,7 +709,7 @@ pub fn flush_volume_concurrent_keyed(
                     if is_vol_degraded_locked(dm, vol_id) {
                         break
                     }
-                    if !wait_transient_retry(attempt, t0, SYNC_RETRY_BUDGET_NS, last_err.code) {
+                    if !wait_transient_retry(attempt, t0, budget_ns, last_err.code) {
                         break
                     }
                     attempt = attempt + 1u64
@@ -1473,15 +1568,17 @@ pub fn discard_volume_concurrent_keyed(
                         .Some(ps) => ps,
                         .None => [],
                     }
-                    if peers.is_empty() {
+                    if peers.is_empty() || d.degraded_vols.contains(vol_id) {
+                        if !peers.is_empty() {
+                            for p in peers {
+                                d.dirty_peers.insert("${vol_id}\t${p.host}:${p.port}", true)
+                            }
+                            d.repl_metrics.dirty_extents = d.dirty_peers.len()
+                        }
                         Option.None
                     } else {
                         let total_nodes = 1u64 + peers.len()
-                        let quorum_needed: u64 = if d.degraded_vols.contains(vol_id) {
-                            1u64
-                        } else {
-                            (total_nodes / 2u64) + 1u64
-                        }
+                        let quorum_needed: u64 = (total_nodes / 2u64) + 1u64
                         Option.Some((vol_size, epoch, comp, quorum_needed, move peers, first_lba, last_lba))
                     }
                 } else if repl_mode == REPL_ASYNC {
@@ -1535,7 +1632,21 @@ pub fn discard_volume_concurrent_keyed(
             let packed = match packed_res { .Ok(v) => v, .Err(e) => fail e }
             let acks: u64 = 1u64
             let last_err = EngineError { code: "repl", message: "sync discard quorum not met" }
-            for peer in peers {
+            let (ordered_peers, backoff_flags) = order_peers_healthy_first(dm, peers.view_of())
+            let total_peers = ordered_peers.len()
+            for pi in 0u64..total_peers {
+                let peer = ordered_peers[pi]
+                let remaining_after = total_peers - 1u64 - pi
+                let (should_try, budget_ns) = sync_peer_retry_budget(
+                    acks,
+                    quorum_needed,
+                    remaining_after,
+                    backoff_flags[pi],
+                )
+                if !should_try {
+                    mark_peer_dirty_locked(dm, vol_id, peer.host, peer.port, "peer in backoff (quorum already met)")
+                    continue
+                }
                 let sres = send_batch_to_peer_unlocked(
                     dm,
                     peer.host,
@@ -1547,7 +1658,7 @@ pub fn discard_volume_concurrent_keyed(
                     packed.0.view_of(),
                     false,
                     key,
-                    SYNC_RETRY_BUDGET_NS,
+                    budget_ns,
                     true,
                 )
                 match sres {

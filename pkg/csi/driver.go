@@ -120,6 +120,7 @@ type Driver struct {
 	shareManager *rwx.ShareManager
 	metrics      *Metrics
 	server       *grpc.Server
+	stageSem     chan struct{}
 
 	mu               sync.RWMutex
 	nowFunc          func() time.Time
@@ -277,6 +278,7 @@ func NewDriver(cfg Config) *Driver {
 		localPools:     localPools,
 		crds:           cfg.CRDStore,
 		shareManager:   cfg.ShareManager,
+		stageSem:       make(chan struct{}, 2),
 		nowFunc:        time.Now,
 		peers:          make(map[string]NodePeer),
 		lastPromotedAt: make(map[string]time.Time),
@@ -578,14 +580,13 @@ func (d *Driver) HydrateFromCRDs(ctx context.Context) error {
 //   promotes the replica with epoch+1 (fencing the dead primary) and enables degraded writes.
 // - When a previously degraded replica returns, clears degraded mode and triggers delta resync.
 func (d *Driver) StartWitnessLoop(ctx context.Context) {
-	// Run an initial reconciliation shortly after startup so existing hydrated
-	// replicated volumes immediately register their peer lists after upgrades.
-	select {
-	case <-ctx.Done():
+	// Reconcile immediately upon acquiring leader lease (no startup sleep) so
+	// standby node crashes during a leader handoff enable degraded writes well
+	// inside the engine's sync retry budget.
+	if ctx.Err() != nil {
 		return
-	case <-time.After(3 * time.Second):
-		d.reconcileWitnessOnce(ctx)
 	}
+	d.reconcileWitnessOnce(ctx)
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -924,6 +925,90 @@ func (d *Driver) reconcileWitnessOnce(ctx context.Context) {
 			}
 		}
 		d.mu.Unlock()
+	}
+
+	// Fast-path parallel Case 1b: before iterating slow per-volume operations
+	// (SetPeers, CRD patches, promotions), immediately enable degraded single-node
+	// writes in parallel on every alive auto-failover sync primary whose standby
+	// replica(s) just dropped below quorum. This collapses multi-volume degraded
+	// activation from several seconds sequential to <50ms parallel so in-flight
+	// EXT4 writes never time out with -EIO.
+	type fastDegradeJob struct {
+		vol         *volumeRecord
+		healthyReps []string
+		deadReps    []string
+	}
+	var degradeJobs []fastDegradeJob
+	for _, v := range volsCopy {
+		if v.ReplMode != "sync" || v.Degraded || v.QuorumPolicy != "auto-failover" || len(v.ReplicaNodes) == 0 {
+			continue
+		}
+		if !alive[v.PrimaryNode] {
+			continue
+		}
+		var hReps, dReps []string
+		for _, rn := range v.ReplicaNodes {
+			if alive[rn] {
+				hReps = append(hReps, rn)
+			} else {
+				dReps = append(dReps, rn)
+			}
+		}
+		if len(dReps) == 0 {
+			continue
+		}
+		totalNodes := 1 + len(v.ReplicaNodes)
+		quorumNeeded := (totalNodes / 2) + 1
+		if 1+len(hReps) >= quorumNeeded {
+			continue
+		}
+		allDeadUnreachable := true
+		for _, dn := range dReps {
+			if !standbyDown[dn] {
+				allDeadUnreachable = false
+				break
+			}
+		}
+		if allDeadUnreachable {
+			degradeJobs = append(degradeJobs, fastDegradeJob{vol: v, healthyReps: hReps, deadReps: dReps})
+		}
+	}
+	if len(degradeJobs) > 0 {
+		var dg sync.WaitGroup
+		for _, job := range degradeJobs {
+			dg.Add(1)
+			go func(j fastDegradeJob) {
+				defer dg.Done()
+				primPeer, ok := peersCopy[j.vol.PrimaryNode]
+				if !ok || primPeer.Client == nil {
+					return
+				}
+				dctx, dcancel := context.WithTimeout(ctx, 5*time.Second)
+				err := primPeer.PoolClient(j.vol.Pool).SetDegraded(dctx, j.vol.ID, true)
+				dcancel()
+				if err != nil {
+					return
+				}
+				d.mu.Lock()
+				var recCopy volumeRecord
+				if cur, ok := d.volumes[j.vol.ID]; ok {
+					cur.Degraded = true
+					recCopy = *cur
+				}
+				d.mu.Unlock()
+				j.vol.Degraded = true
+				healthy := append([]string{j.vol.PrimaryNode}, j.healthyReps...)
+				msg := fmt.Sprintf("standby replica(s) %s down, degraded writes enabled on %s", strings.Join(j.deadReps, ","), j.vol.PrimaryNode)
+				log.Printf("ichor-witness: %s for %s", msg, j.vol.ID)
+				_ = d.crds.UpsertVolume(ctx, j.vol.ID, recCopy.toCRDSpec(), v1alpha1.IchorVolumeStatus{
+					Phase:           "Degraded",
+					HealthyReplicas: healthy,
+					Degraded:        true,
+					Message:         msg,
+				})
+			}(job)
+		}
+		dg.Wait()
 	}
 
 	for _, v := range volsCopy {

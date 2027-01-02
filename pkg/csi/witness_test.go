@@ -1344,3 +1344,76 @@ func TestDeleteVolumeHydratesAndSweepsAllNamedPoolsWhenUnknown(t *testing.T) {
 		t.Fatalf("expected unknown DeleteVolume to sweep both fast and slow pools, got %v", gotUnknown)
 	}
 }
+
+func TestWitnessFastPathEnablesDegradedInParallelAcrossSyncVolumes(t *testing.T) {
+	// Reproduces 08:43:39Z multi-volume standby crash: 6 auto-failover sync volumes
+	// on k8s-0 lose standby k8s-1. Witness must issue SetDegraded(true) in parallel
+	// before sequential per-volume work so all 6 flip degraded in ~1 RPC RTT.
+	var mu sync.Mutex
+	degradedVols := make(map[string]bool)
+
+	srv0 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		op, _ := req["op"].(string)
+		w.Header().Set("Content-Type", "application/json")
+		switch op {
+		case "list_volumes":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "data": []engineclient.VolumeInfo{}})
+		case "set_degraded":
+			time.Sleep(100 * time.Millisecond)
+			vid, _ := req["volume_id"].(string)
+			deg, _ := req["degraded"].(bool)
+			mu.Lock()
+			degradedVols[vid] = deg
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "data": map[string]any{"degraded": deg}})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "data": map[string]any{}})
+		}
+	}))
+	defer srv0.Close()
+
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := srv1.URL
+	srv1.Close()
+
+	drv := NewDriver(Config{
+		Mode: "controller",
+		StaticPeers: []NodePeer{
+			{NodeName: "k8s-0", AgentAddress: srv0.URL, ReplHost: "192.168.69.20", ReplPort: 7424, Client: engineclient.NewHTTP(srv0.URL)},
+			{NodeName: "k8s-1", AgentAddress: deadURL, ReplHost: "192.168.69.21", ReplPort: 7424, Client: engineclient.NewHTTP(deadURL)},
+		},
+	})
+	volIDs := []string{"vol-1", "vol-2", "vol-3", "vol-4", "vol-5", "vol-6"}
+	for _, vid := range volIDs {
+		drv.volumes[vid] = &volumeRecord{
+			ID:           vid,
+			Name:         vid,
+			Pool:         DefaultPoolName,
+			SizeBytes:    2 << 30,
+			ReplMode:     "sync",
+			Replicas:     2,
+			AccessMode:   "RWO",
+			QuorumPolicy: "auto-failover",
+			PrimaryNode:  "k8s-0",
+			ReplicaNodes: []string{"k8s-1"},
+			Epoch:        3,
+		}
+	}
+
+	start := time.Now()
+	drv.reconcileWitnessOnce(context.Background())
+	elapsed := time.Since(start)
+
+	if elapsed > 450*time.Millisecond {
+		t.Fatalf("expected 6 parallel SetDegraded calls (100ms each) to finish in <450ms, took %v", elapsed)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, vid := range volIDs {
+		if !degradedVols[vid] || !drv.volumes[vid].Degraded {
+			t.Fatalf("expected %s degraded immediately on strike 1, engine=%v rec=%v", vid, degradedVols[vid], drv.volumes[vid].Degraded)
+		}
+	}
+}

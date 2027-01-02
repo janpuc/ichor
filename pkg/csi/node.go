@@ -166,26 +166,42 @@ func (d *Driver) NodeStageVolume(ctx context.Context, req *csipb.NodeStageVolume
 			return nil, status.Errorf(codes.Internal, "mkdir staging path: %v", err)
 		}
 		if !isMountPoint(stagingPath) {
-			if err := formatIfNeeded(ctx, att.DevicePath, fsType); err != nil {
-				return nil, status.Errorf(codes.Internal, "format %s as %s: %v", att.DevicePath, fsType, err)
-			}
-			var mountOpts []string
-			hasDiscardOpt := false
-			if m := req.GetVolumeCapability().GetMount(); m != nil {
-				for _, opt := range m.GetMountFlags() {
-					mountOpts = append(mountOpts, opt)
-					if opt == "discard" || opt == "nodiscard" || strings.HasPrefix(opt, "discard=") {
-						hasDiscardOpt = true
-					}
+			// Bound concurrent blkid/mkfs/mount probes per node (max 2) so a
+			// thundering-herd failover of 10+ volumes never spikes iowait or kills
+			// blkid probes under heavy NVMe contention.
+			if d.stageSem != nil {
+				select {
+				case d.stageSem <- struct{}{}:
+					defer func() { <-d.stageSem }()
+				case <-ctx.Done():
+					return nil, status.Errorf(codes.DeadlineExceeded, "waiting to stage %s: %v", volID, ctx.Err())
 				}
 			}
-			// Enable online TRIM/DISCARD on ext4/xfs so deleted files automatically
-			// return thin-provisioned compressed extents to the ichor pool via GC.
-			if !hasDiscardOpt && (fsType == "ext4" || fsType == "xfs") {
-				mountOpts = append(mountOpts, "discard")
-			}
-			if err := mountDevice(att.DevicePath, stagingPath, fsType, mountOpts); err != nil {
-				return nil, status.Errorf(codes.Internal, "mount %s -> %s: %v", att.DevicePath, stagingPath, err)
+			if !isMountPoint(stagingPath) {
+				if err := formatIfNeeded(ctx, att.DevicePath, fsType); err != nil {
+					if errors.Is(err, errBlkidTransient) {
+						return nil, status.Errorf(codes.Unavailable, "format %s as %s: %v", att.DevicePath, fsType, err)
+					}
+					return nil, status.Errorf(codes.Internal, "format %s as %s: %v", att.DevicePath, fsType, err)
+				}
+				var mountOpts []string
+				hasDiscardOpt := false
+				if m := req.GetVolumeCapability().GetMount(); m != nil {
+					for _, opt := range m.GetMountFlags() {
+						mountOpts = append(mountOpts, opt)
+						if opt == "discard" || opt == "nodiscard" || strings.HasPrefix(opt, "discard=") {
+							hasDiscardOpt = true
+						}
+					}
+				}
+				// Enable online TRIM/DISCARD on ext4/xfs so deleted files automatically
+				// return thin-provisioned compressed extents to the ichor pool via GC.
+				if !hasDiscardOpt && (fsType == "ext4" || fsType == "xfs") {
+					mountOpts = append(mountOpts, "discard")
+				}
+				if err := mountDevice(att.DevicePath, stagingPath, fsType, mountOpts); err != nil {
+					return nil, status.Errorf(codes.Internal, "mount %s -> %s: %v", att.DevicePath, stagingPath, err)
+				}
 			}
 		}
 	}
@@ -438,7 +454,13 @@ func (d *Driver) NodeGetVolumeStats(_ context.Context, req *csipb.NodeGetVolumeS
 
 // Linux block formatting and mounting helpers
 
-const formatProbeHeaderBytes = 128 * 1024 // covers MBR/GPT, ext2/3/4 (1K), XFS (0), ISO/UDF (32K), btrfs (64K)
+const (
+	formatProbeHeaderBytes = 128 * 1024 // covers MBR/GPT, ext2/3/4 (1K), XFS (0), ISO/UDF (32K), btrfs (64K)
+	blkidProbeTimeout      = 30 * time.Second
+	blkidRetryDelay        = 500 * time.Millisecond
+)
+
+var errBlkidTransient = errors.New("blkid probe transient failure")
 
 type formatProbes interface {
 	findMount(device string) (string, error)
@@ -454,7 +476,7 @@ func (osFormatProbes) findMount(device string) (string, error) {
 }
 
 func (osFormatProbes) runBlkid(ctx context.Context, device string) (string, int, error) {
-	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	pctx, cancel := context.WithTimeout(ctx, blkidProbeTimeout)
 	defer cancel()
 	out, err := exec.CommandContext(pctx, "blkid", "-p", "-o", "value", "-s", "TYPE", device).CombinedOutput()
 	if err == nil {
@@ -551,15 +573,35 @@ func formatIfNeededWithProbes(ctx context.Context, device, fsType string, probes
 		return fmt.Errorf("refusing to format %s: device is already mounted at %s", device, mountPoint)
 	}
 
-	existingFS, exitCode, err := probes.runBlkid(ctx, device)
-	if err == nil {
-		if existingFS != "" {
-			return nil
+	var (
+		existingFS string
+		exitCode   int
+		err        error
+	)
+	for attempt := 0; attempt < 2; attempt++ {
+		existingFS, exitCode, err = probes.runBlkid(ctx, device)
+		if err == nil {
+			if existingFS != "" {
+				return nil
+			}
+			return fmt.Errorf("refusing to format %s: blkid exited 0 with empty filesystem type", device)
 		}
-		return fmt.Errorf("refusing to format %s: blkid exited 0 with empty filesystem type", device)
+		// Retry once on transient signal/timeout (exit=-1) while parent ctx is alive;
+		// still 100% fail-closed if both attempts fail.
+		if exitCode == -1 && attempt == 0 && ctx.Err() == nil {
+			select {
+			case <-ctx.Done():
+			case <-time.After(blkidRetryDelay):
+				continue
+			}
+		}
+		break
 	}
 	// blkid exit code 2 is the ONLY code meaning "device probed cleanly and no signature found".
 	if exitCode != 2 {
+		if exitCode == -1 {
+			return fmt.Errorf("refusing to format %s: %w (exit=%d, err=%v, out=%q)", device, errBlkidTransient, exitCode, err, existingFS)
+		}
 		return fmt.Errorf("refusing to format %s: blkid probe failed (exit=%d, err=%v, out=%q)", device, exitCode, err, existingFS)
 	}
 

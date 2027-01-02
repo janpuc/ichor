@@ -472,9 +472,9 @@ func runWitnessWithLeaderElection(
 		leaderelection.RunOrDie(ctx, leaderelection.LeaderElectionConfig{
 			Lock:            lock,
 			ReleaseOnCancel: true,
-			LeaseDuration:   15 * time.Second,
-			RenewDeadline:   10 * time.Second,
-			RetryPeriod:     3 * time.Second,
+			LeaseDuration:   10 * time.Second,
+			RenewDeadline:   7 * time.Second,
+			RetryPeriod:     2 * time.Second,
 			Callbacks: leaderelection.LeaderCallbacks{
 				OnStartedLeading: func(lctx context.Context) {
 					log.Printf("ichor-witness: acquired leader lease (%s)", identity)

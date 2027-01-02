@@ -13,9 +13,11 @@ type fakeFormatProbes struct {
 	mountPath string
 	mountErr  error
 
-	blkidFS   string
-	blkidExit int
-	blkidErr  error
+	blkidFS       string
+	blkidExit     int
+	blkidErr      error
+	blkidCalls    int
+	blkidFailOnce bool
 
 	header    []byte
 	headerErr error
@@ -29,6 +31,10 @@ func (f *fakeFormatProbes) findMount(_ string) (string, error) {
 }
 
 func (f *fakeFormatProbes) runBlkid(_ context.Context, _ string) (string, int, error) {
+	f.blkidCalls++
+	if f.blkidFailOnce && f.blkidCalls == 1 {
+		return "", -1, errors.New("signal: killed")
+	}
 	return f.blkidFS, f.blkidExit, f.blkidErr
 }
 
@@ -145,6 +151,35 @@ func TestFormatIfNeededRefusesMountedOrErroredOrNonZeroDevice(t *testing.T) {
 		}
 		if p.mkfsCalls != 1 {
 			t.Fatalf("expected exactly 1 mkfs call, got %d", p.mkfsCalls)
+		}
+	})
+
+	t.Run("transient blkid SIGKILL retries once and succeeds without formatting", func(t *testing.T) {
+		p := &fakeFormatProbes{
+			blkidFailOnce: true,
+			blkidFS:       "ext4",
+			blkidExit:     0,
+		}
+		if err := formatIfNeededWithProbes(ctx, "/dev/ublkb21", "ext4", p); err != nil {
+			t.Fatalf("expected retry to detect ext4 cleanly, got %v", err)
+		}
+		if p.blkidCalls != 2 || p.mkfsCalls != 0 {
+			t.Fatalf("expected 2 blkid calls and 0 mkfs calls, got blkid=%d mkfs=%d", p.blkidCalls, p.mkfsCalls)
+		}
+	})
+
+	t.Run("persistent blkid SIGKILL fails closed as transient error without formatting", func(t *testing.T) {
+		p := &fakeFormatProbes{
+			blkidExit: -1,
+			blkidErr:  errors.New("signal: killed"),
+			header:    zeroHdr,
+		}
+		err := formatIfNeededWithProbes(ctx, "/dev/ublkb21", "ext4", p)
+		if !errors.Is(err, errBlkidTransient) {
+			t.Fatalf("expected errBlkidTransient, got %v", err)
+		}
+		if p.blkidCalls != 2 || p.mkfsCalls != 0 {
+			t.Fatalf("expected 2 blkid attempts and 0 mkfs calls, got blkid=%d mkfs=%d", p.blkidCalls, p.mkfsCalls)
 		}
 	})
 }
