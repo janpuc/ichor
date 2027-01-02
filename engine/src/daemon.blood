@@ -1209,7 +1209,7 @@ pub fn EngineDaemon.handle_ipc_request(mut d: EngineDaemon, line: str) -> str ne
         }
         let retargeted = false
         if d.ublk_devices.remove(vol_id) is .Some(dev) {
-            if !dev.remote_host.is_empty() {
+            if !dev.remote_host.is_empty() || !d.store.volumes.contains(vol_id) {
                 let updated = UblkDevice {
                     remote_host: remote_host.clone(),
                     remote_port: remote_port,
@@ -1433,11 +1433,12 @@ pub fn EngineDaemon.handle_ipc_request(mut d: EngineDaemon, line: str) -> str ne
         let remote_port = json_u64_field(cur, "remote_port", 0u64).to_u16()
         let req_size = json_u64_field(cur, "size_bytes", 0u64)
 
-        let reuse_existing: Option<(u32, str, bool)> = match d.ublk_devices.get_view(vol_id) {
+        let reuse_existing: Option<(u32, str, bool, bool)> = match d.ublk_devices.get_view(vol_id) {
             .Some(existing) => {
                 let st = ublk_device_state(existing.dev_id)
                 if st == UBLK_STATE_LIVE || st == UBLK_STATE_QUIESCED {
-                    Option.Some((existing.dev_id, existing.device_path(), existing.recovered))
+                    let target_changed = existing.remote_host != remote_host || existing.remote_port != remote_port
+                    Option.Some((existing.dev_id, existing.device_path(), existing.recovered, target_changed))
                 } else {
                     Option.None
                 }
@@ -1445,11 +1446,28 @@ pub fn EngineDaemon.handle_ipc_request(mut d: EngineDaemon, line: str) -> str ne
             .None => Option.None,
         }
         if reuse_existing is .Some(info) {
+            if info.3 {
+                if !remote_host.is_empty() || d.store.volumes.contains(vol_id) {
+                    if d.ublk_devices.remove(vol_id) is .Some(dev) {
+                        let updated = UblkDevice {
+                            remote_host: remote_host.clone(),
+                            remote_port: remote_port,
+                            ..dev
+                        }
+                        d.ublk_devices.insert(vol_id.clone(), move updated)
+                        d.persist_ublk_state()
+                    }
+                }
+            }
             return ok_json("{\"volume_id\":\"${json_escape(vol_id)}\",\"dev_id\":${info.0},\"device_path\":\"${json_escape(info.1)}\",\"recovered\":${info.2}}")
         }
         if d.ublk_devices.remove(vol_id) is .Some(stale_dev) {
             ublk_close_raw(stale_dev.handle, true)
             d.persist_ublk_state()
+        }
+
+        if remote_host.is_empty() && !d.store.volumes.contains(vol_id) {
+            return err_json("not_found", "local volume ${vol_id} not found on node")
         }
 
         let sz = if req_size > 0u64 {
