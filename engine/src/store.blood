@@ -105,6 +105,8 @@ pub struct PoolStore {
     pub dirty_by_vol: Map<str, Map<u64, Vec<u8>>>
     pub dirty_count: u64
     pub active_readers: u64
+    pub in_block_compact: bool
+    pub pinned_segs: Map<u64, u64>
     pub extent_cache: Map<u64, Vec<u8>>
     pub cache_ring: Vec<u64>
     pub cache_ring_pos: u64
@@ -239,6 +241,8 @@ priv fn PoolStore.new_initialized(
         dirty_by_vol: Map.new<str, Map<u64, Vec<u8>>>(),
         dirty_count: 0u64,
         active_readers: 0u64,
+        in_block_compact: false,
+        pinned_segs: Map.new<u64, u64>(),
         extent_cache: Map.new<u64, Vec<u8>>(),
         cache_ring: Vec.with_capacity<u64>(EXTENT_CACHE_MAX),
         cache_ring_pos: 0u64,
@@ -836,7 +840,7 @@ priv fn PoolStore.recover_from_wal(mut s: PoolStore) needs { IchorSys } fails { 
         s.superblock.next_seg_id = max_seg + 1u64
     }
     s.recompute_segment_accounting()
-    s.evict_dead_block_segments()
+    s.evict_dead_block_segments()?
 
     // Always open a fresh active segment on recovery so we never collide with torn segment tails.
     // In block mode, if every segment slot has at least one live extent (for example after heavy
@@ -866,7 +870,7 @@ priv fn PoolStore.recover_from_wal(mut s: PoolStore) needs { IchorSys } fails { 
                     }
                     let _ = try s.compact_block_victims_into_active(0u64)
                     s.recompute_segment_accounting()
-                    s.evict_dead_block_segments()
+                    let _ = try s.evict_dead_block_segments()
                 }
                 match (try s.pick_free_block_seg_id()) {
                     .Ok(sid) => Option.Some(sid),
@@ -909,13 +913,39 @@ priv fn PoolStore.recover_from_wal(mut s: PoolStore) needs { IchorSys } fails { 
     write_superblock_durable(s.pool_mode, s.root_path, s.block_fd, s.superblock)?
 }
 
-priv fn PoolStore.evict_dead_block_segments(mut s: PoolStore) {
-    if s.pool_mode != POOL_MODE_BLOCK {
+priv fn PoolStore.pin_seg(mut s: PoolStore, sid: u64) {
+    if sid == 0u64 {
+        return
+    }
+    let cur = s.pinned_segs.lookup(sid) ?? 0u64
+    s.pinned_segs.insert(sid, cur + 1u64)
+}
+
+priv fn PoolStore.unpin_segs(mut s: PoolStore, sids: [u64]) {
+    for sid in sids {
+        if sid == 0u64 {
+            continue
+        }
+        let cur = s.pinned_segs.lookup(sid) ?? 0u64
+        if cur <= 1u64 {
+            let _ = s.pinned_segs.remove(sid)
+        } else {
+            s.pinned_segs.insert(sid, cur - 1u64)
+        }
+    }
+}
+
+/// Evicts unreferenced block segment slots only after ensuring no lock-free
+/// readers are active, no in-flight flush pins the segment, and any pending
+/// WAL unreferences are durable on disk so crash recovery can never point to
+/// an overwritten physical slot.
+priv fn PoolStore.evict_dead_block_segments(mut s: PoolStore) needs { IchorSys } fails { EngineError } {
+    if s.pool_mode != POOL_MODE_BLOCK || s.active_readers > 0u64 {
         return
     }
     let dead_ids: Vec<u64> = []
     for sid in s.segments.keys_view() {
-        if sid == s.active_seg_id {
+        if sid == s.active_seg_id || s.pinned_segs.contains(sid) {
             continue
         }
         if s.segments.get_view(sid) is .Some(seg) {
@@ -923,6 +953,12 @@ priv fn PoolStore.evict_dead_block_segments(mut s: PoolStore) {
                 dead_ids.push(sid)
             }
         }
+    }
+    if dead_ids.is_empty() {
+        return
+    }
+    if s.wal.dirty {
+        s.sync_storage_durable()?
     }
     for sid in dead_ids {
         let _ = s.segments.remove(sid)
@@ -954,50 +990,63 @@ priv fn PoolStore.pick_free_block_seg_id(s: PoolStore) -> u64 fails { EngineErro
 
 /// Proactively compacts low-utilization non-active block segments directly into the
 /// fresh active segment so block pool slot allocation never wraps onto live extents.
+/// Strictly non-reentrant and never flushes dirty write-back caches (preserving
+/// caller scratch/WAL buffers) and never drops slots while readers are active.
 priv fn PoolStore.compact_block_victims_into_active(mut s: PoolStore, reserve_bytes: u64) needs { IchorSys } fails { EngineError } {
+    if s.in_block_compact || s.active_readers > 0u64 {
+        return
+    }
     let max_slots = (s.superblock.total_device_bytes - s.superblock.data_region_offset) / s.segment_size
     if max_slots < 3u64 {
         return
     }
-    let freed_any = false
-    let passes: u64 = 0u64
-    while passes < 8u64 && s.segments.len() + 4u64 >= max_slots {
-        passes = passes + 1u64
-        let active_rem: u64 = match s.segments.get_view(s.active_seg_id) {
-            .Some(seg) => if seg.capacity > seg.write_pos { seg.capacity - seg.write_pos } else { 0u64 },
-            .None => 0u64,
-        }
-        let budget = if active_rem > reserve_bytes + 131072u64 {
-            active_rem - reserve_bytes - 131072u64
-        } else {
-            0u64
-        }
-        if budget == 0u64 {
-            break
-        }
-        // Pick non-active segment with lowest live_bytes that fits inside active_seg
-        let best_sid: u64 = 0u64
-        let best_live: u64 = budget + 1u64
-        for sid in s.segments.keys_view() {
-            if sid == s.active_seg_id {
-                continue
+    s.in_block_compact = true
+    let res: Result<(), EngineError> = try {
+        let freed_any = false
+        let passes: u64 = 0u64
+        while passes < 8u64 && s.segments.len() + 4u64 >= max_slots {
+            passes = passes + 1u64
+            let active_rem: u64 = match s.segments.get_view(s.active_seg_id) {
+                .Some(seg) => if seg.capacity > seg.write_pos { seg.capacity - seg.write_pos } else { 0u64 },
+                .None => 0u64,
             }
-            if s.segments.get_view(sid) is .Some(seg) {
-                if seg.live_bytes <= budget && seg.live_bytes < best_live {
-                    best_live = seg.live_bytes
-                    best_sid = sid
+            let budget = if active_rem > reserve_bytes + 131072u64 {
+                active_rem - reserve_bytes - 131072u64
+            } else {
+                0u64
+            }
+            if budget == 0u64 {
+                break
+            }
+            // Pick non-active, non-pinned segment with lowest live_bytes that fits inside active_seg
+            let best_sid: u64 = 0u64
+            let best_live: u64 = budget + 1u64
+            for sid in s.segments.keys_view() {
+                if sid == s.active_seg_id || s.pinned_segs.contains(sid) {
+                    continue
+                }
+                if s.segments.get_view(sid) is .Some(seg) {
+                    if seg.live_bytes <= budget && seg.live_bytes < best_live {
+                        best_live = seg.live_bytes
+                        best_sid = sid
+                    }
                 }
             }
+            if best_sid == 0u64 {
+                break
+            }
+            let _ = s.relocate_segment_and_drop_no_dirty_flush(best_sid)?
+            freed_any = true
         }
-        if best_sid == 0u64 {
-            break
+        if freed_any {
+            s.recompute_segment_accounting()
+            s.evict_dead_block_segments()?
         }
-        let _ = s.relocate_segment_and_drop(best_sid)?
-        freed_any = true
     }
-    if freed_any {
-        s.recompute_segment_accounting()
-        s.evict_dead_block_segments()
+    s.in_block_compact = false
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail e,
     }
 }
 
@@ -1006,7 +1055,11 @@ priv fn PoolStore.compact_block_victims_into_active(mut s: PoolStore, reserve_by
 /// Streams block-mode checkpoints in 4 MiB chunks with zero per-record heap
 /// allocations and validates capacity before overwriting offset 0.
 pub fn PoolStore.checkpoint_wal(mut s: PoolStore) needs { IchorSys } fails { EngineError } {
-    s.flush()?
+    if s.in_block_compact {
+        s.sync_storage_durable()?
+    } else {
+        s.flush()?
+    }
     if s.wal.is_block {
         let needed: u64 = WAL_HEADER_LEN
         for vn in s.volumes.keys_view() {
@@ -1474,7 +1527,7 @@ priv fn PoolStore.allocate_segment_space(mut s: PoolStore, frame_len: u64) -> (u
     if s.active_seg_id == 0u64 {
         if s.pool_mode == POOL_MODE_BLOCK {
             s.recompute_segment_accounting()
-            s.evict_dead_block_segments()
+            s.evict_dead_block_segments()?
         }
         let sid = if s.pool_mode == POOL_MODE_BLOCK {
             s.pick_free_block_seg_id()?
@@ -1511,7 +1564,7 @@ priv fn PoolStore.allocate_segment_space(mut s: PoolStore, frame_len: u64) -> (u
         }
         if s.pool_mode == POOL_MODE_BLOCK {
             s.recompute_segment_accounting()
-            s.evict_dead_block_segments()
+            s.evict_dead_block_segments()?
         }
         let next_id = if s.pool_mode == POOL_MODE_BLOCK {
             s.pick_free_block_seg_id()?
@@ -1889,8 +1942,7 @@ pub fn PoolStore.flush_volume_dirty(mut s: PoolStore, vol_id: str) needs { Ichor
         lbas.push(lba)
     }
     let written_refs: Vec<(u64, ExtentRef)> = Vec.with_capacity<(u64, ExtentRef)>(cnt)
-    s.wal_batch_buf.clear()
-    let wal_count: u64 = 0u64
+    let pinned_local: Vec<u64> = []
 
     // Fast path: if the active segment has headroom for the entire batch without
     // rotation, pack all extent frames into `s.frame_buf` and issue ONE pwrite
@@ -1912,160 +1964,186 @@ pub fn PoolStore.flush_volume_dirty(mut s: PoolStore, vol_id: str) needs { Ichor
     }
     if use_seg_batch {
         s.frame_buf.clear()
+        s.pin_seg(batch_seg_id)
+        pinned_local.push(batch_seg_id)
     }
 
-    for lba in lbas {
-        if dmap.remove(lba) is .Some(plain) {
-            let hash = data_xxh64(plain.view_of())
-            let (codec, clen) = compress_extent_into(plain.view_of(), vol_comp, mut s.scratch)
-            let eref = if use_seg_batch {
-                if codec == CODEC_ZERO {
-                    ExtentRef {
-                        seg_id: 0u64,
-                        offset: 0u64,
-                        stored_len: 0u32,
-                        plain_len: esz.to_u32(),
-                        codec: CODEC_ZERO,
-                        data_xxh64: hash,
-                    }
-                } else {
-                    let off = batch_base_off + s.frame_buf.len()
-                    if codec == CODEC_ZSTD {
-                        encode_extent_frame_into(
-                            mut s.frame_buf,
-                            vol_hash,
-                            lba,
-                            CODEC_ZSTD,
-                            0u8,
-                            esz.to_u32(),
-                            hash,
-                            s.scratch.c_out.view_of()[0u64..clen],
-                        )
+    let write_res: Result<(), EngineError> = try {
+        for lba in lbas {
+            if dmap.remove(lba) is .Some(plain) {
+                let hash = data_xxh64(plain.view_of())
+                let (codec, clen) = compress_extent_into(plain.view_of(), vol_comp, mut s.scratch)
+                let eref = if use_seg_batch {
+                    if codec == CODEC_ZERO {
+                        ExtentRef {
+                            seg_id: 0u64,
+                            offset: 0u64,
+                            stored_len: 0u32,
+                            plain_len: esz.to_u32(),
+                            codec: CODEC_ZERO,
+                            data_xxh64: hash,
+                        }
                     } else {
-                        encode_extent_frame_into(
-                            mut s.frame_buf,
-                            vol_hash,
-                            lba,
-                            CODEC_RAW,
-                            0u8,
-                            esz.to_u32(),
-                            hash,
+                        let off = batch_base_off + s.frame_buf.len()
+                        if codec == CODEC_ZSTD {
+                            encode_extent_frame_into(
+                                mut s.frame_buf,
+                                vol_hash,
+                                lba,
+                                CODEC_ZSTD,
+                                0u8,
+                                esz.to_u32(),
+                                hash,
+                                s.scratch.c_out.view_of()[0u64..clen],
+                            )
+                        } else {
+                            encode_extent_frame_into(
+                                mut s.frame_buf,
+                                vol_hash,
+                                lba,
+                                CODEC_RAW,
+                                0u8,
+                                esz.to_u32(),
+                                hash,
+                                plain.view_of(),
+                            )
+                        }
+                        ExtentRef {
+                            seg_id: batch_seg_id,
+                            offset: off,
+                            stored_len: clen.to_u32(),
+                            plain_len: esz.to_u32(),
+                            codec: codec,
+                            data_xxh64: hash,
+                        }
+                    }
+                } else if vol_enc && s.cluster_key.len() == 32u64 && codec != CODEC_ZERO {
+                    let nonce = make_zero_vec(12u64)
+                    crypto_random_bytes(mut nonce.view_of_mut())?
+                    let aad = build_extent_aad(vol_hash, lba, codec, esz.to_u32())
+                    let sealed = if codec == CODEC_ZSTD {
+                        crypto_aead_seal(
+                            s.cluster_key.view_of(),
+                            nonce.view_of(),
+                            aad.view_of(),
+                            s.scratch.c_out.view_of()[0u64..clen],
+                        )?
+                    } else {
+                        crypto_aead_seal(
+                            s.cluster_key.view_of(),
+                            nonce.view_of(),
+                            aad.view_of(),
                             plain.view_of(),
-                        )
+                        )?
                     }
-                    ExtentRef {
-                        seg_id: batch_seg_id,
-                        offset: off,
-                        stored_len: clen.to_u32(),
-                        plain_len: esz.to_u32(),
-                        codec: codec,
-                        data_xxh64: hash,
-                    }
-                }
-            } else if vol_enc && s.cluster_key.len() == 32u64 && codec != CODEC_ZERO {
-                let nonce = make_zero_vec(12u64)
-                crypto_random_bytes(mut nonce.view_of_mut())?
-                let aad = build_extent_aad(vol_hash, lba, codec, esz.to_u32())
-                let sealed = if codec == CODEC_ZSTD {
-                    crypto_aead_seal(
-                        s.cluster_key.view_of(),
-                        nonce.view_of(),
-                        aad.view_of(),
-                        s.scratch.c_out.view_of()[0u64..clen],
+                    let packed = std.bytes.Bytes.with_capacity(12u64 + sealed.len())
+                    packed.push_bytes(nonce.view_of())
+                    packed.push_bytes(sealed.view_of())
+                    let enc_bytes = packed.into_vec()
+                    s.append_extent_frame_flags(
+                        vol_hash,
+                        lba,
+                        codec,
+                        EXTENT_FLAG_ENCRYPTED,
+                        esz.to_u32(),
+                        hash,
+                        enc_bytes.view_of(),
                     )?
                 } else {
-                    crypto_aead_seal(
-                        s.cluster_key.view_of(),
-                        nonce.view_of(),
-                        aad.view_of(),
+                    s.append_extent_from_scratch(
+                        vol_hash,
+                        lba,
+                        codec,
+                        clen,
+                        esz.to_u32(),
+                        hash,
                         plain.view_of(),
                     )?
                 }
-                let packed = std.bytes.Bytes.with_capacity(12u64 + sealed.len())
-                packed.push_bytes(nonce.view_of())
-                packed.push_bytes(sealed.view_of())
-                let enc_bytes = packed.into_vec()
-                s.append_extent_frame_flags(
-                    vol_hash,
+                if eref.codec != CODEC_ZERO {
+                    if !use_seg_batch {
+                        s.pin_seg(eref.seg_id)
+                        pinned_local.push(eref.seg_id)
+                    }
+                    let cache_key = (eref.seg_id << 36u64) ^ eref.offset
+                    s.cache_insert(cache_key, move plain)
+                }
+                written_refs.push((lba, eref))
+            }
+        }
+
+        if use_seg_batch && s.frame_buf.len() > 0u64 {
+            let seg = match s.segments.remove(batch_seg_id) {
+                .Some(v) => v,
+                .None => fail EngineError { code: "internal", message: "active segment disappeared" },
+            }
+            let blen = s.frame_buf.len()
+            fd_pwrite_all(seg.fd, seg.slot_offset + batch_base_off, s.frame_buf.view_of())?
+            s.segments.insert(batch_seg_id, SegmentInfo {
+                write_pos: batch_base_off + blen,
+                live_bytes: seg.live_bytes + blen,
+                total_bytes: seg.total_bytes + blen,
+                dirty: true,
+                ..seg
+            })
+        }
+
+        // Build WAL batch in a single non-reentrant pass AFTER all extent frame
+        // writes and any block-pool segment rotations/compactions have settled,
+        // guaranteeing s.wal_batch_buf and s.wal.next_lsn can never be clobbered.
+        if !written_refs.is_empty() {
+            if s.wal.is_block && s.wal.write_pos + est_wal_bytes + 262144u64 > s.wal.region_len {
+                s.checkpoint_wal()?
+            }
+            s.wal_batch_buf.clear()
+            let base_lsn = s.wal.next_lsn
+            let wal_count: u64 = 0u64
+            for pair in written_refs.view_of() {
+                let lba = pair.0
+                let eref = pair.1
+                s.wal_payload_buf.clear()
+                encode_wal_put_extent_into(
+                    mut s.wal_payload_buf,
+                    vol_id,
                     lba,
-                    codec,
-                    EXTENT_FLAG_ENCRYPTED,
-                    esz.to_u32(),
-                    hash,
-                    enc_bytes.view_of(),
-                )?
-            } else {
-                s.append_extent_from_scratch(
-                    vol_hash,
-                    lba,
-                    codec,
-                    clen,
-                    esz.to_u32(),
-                    hash,
-                    plain.view_of(),
-                )?
+                    eref.seg_id,
+                    eref.offset,
+                    eref.stored_len,
+                    eref.plain_len,
+                    eref.codec,
+                    eref.data_xxh64,
+                )
+                encode_wal_record_into(
+                    mut s.wal_batch_buf,
+                    WAL_OP_PUT_EXTENT,
+                    0u16,
+                    base_lsn + wal_count,
+                    vol_epoch,
+                    s.wal_payload_buf.view_of(),
+                )
+                wal_count = wal_count + 1u64
             }
-            s.wal_payload_buf.clear()
-            encode_wal_put_extent_into(
-                mut s.wal_payload_buf,
-                vol_id,
-                lba,
-                eref.seg_id,
-                eref.offset,
-                eref.stored_len,
-                eref.plain_len,
-                eref.codec,
-                eref.data_xxh64,
-            )
-            encode_wal_record_into(
-                mut s.wal_batch_buf,
-                WAL_OP_PUT_EXTENT,
-                0u16,
-                s.wal.next_lsn + wal_count,
-                vol_epoch,
-                s.wal_payload_buf.view_of(),
-            )
-            wal_count = wal_count + 1u64
-            if eref.codec != CODEC_ZERO {
-                let cache_key = (eref.seg_id << 36u64) ^ eref.offset
-                s.cache_insert(cache_key, move plain)
+            s.wal.append_encoded_batch(s.wal_batch_buf.view_of(), wal_count, false)?
+        }
+
+        if s.volumes.remove(vol_id) is .Some(vol) {
+            let v = vol
+            for pair in written_refs {
+                let lba = pair.0
+                let eref = pair.1
+                if eref.codec == CODEC_ZERO {
+                    let _ = v.extents.remove(lba)
+                } else {
+                    v.extents.insert(lba, eref)
+                }
             }
-            written_refs.push((lba, eref))
+            s.volumes.insert(v.id.clone(), move v)
         }
     }
-
-    if use_seg_batch && s.frame_buf.len() > 0u64 {
-        let seg = match s.segments.remove(batch_seg_id) {
-            .Some(v) => v,
-            .None => fail EngineError { code: "internal", message: "active segment disappeared" },
-        }
-        let blen = s.frame_buf.len()
-        fd_pwrite_all(seg.fd, seg.slot_offset + batch_base_off, s.frame_buf.view_of())?
-        s.segments.insert(batch_seg_id, SegmentInfo {
-            write_pos: batch_base_off + blen,
-            live_bytes: seg.live_bytes + blen,
-            total_bytes: seg.total_bytes + blen,
-            dirty: true,
-            ..seg
-        })
-    }
-
-    if wal_count > 0u64 {
-        s.wal.append_encoded_batch(s.wal_batch_buf.view_of(), wal_count, false)?
-    }
-
-    if s.volumes.remove(vol_id) is .Some(vol) {
-        let v = vol
-        for pair in written_refs {
-            let lba = pair.0
-            let eref = pair.1
-            if eref.codec == CODEC_ZERO {
-                let _ = v.extents.remove(lba)
-            } else {
-                v.extents.insert(lba, eref)
-            }
-        }
-        s.volumes.insert(v.id.clone(), move v)
+    s.unpin_segs(pinned_local.view_of())
+    match write_res {
+        .Ok(_) => {}
+        .Err(e) => fail e,
     }
 }
 
@@ -2083,11 +2161,8 @@ pub fn PoolStore.flush_all_dirty(mut s: PoolStore) needs { IchorSys } fails { En
     }
 }
 
-/// Strictly ordered O(1) durability barrier: flushes all dirty cached extents,
-/// then fdatasyncs the active dirty data segment FIRST (rotated segments are
-/// already synced on rotation), then fdatasyncs the WAL SECOND.
-pub fn PoolStore.flush(mut s: PoolStore) needs { IchorSys } fails { EngineError } {
-    s.flush_all_dirty()?
+/// Syncs active dirty segment and WAL durably without re-entering dirty cache flush.
+priv fn PoolStore.sync_storage_durable(mut s: PoolStore) needs { IchorSys } fails { EngineError } {
     let active_dirty = false
     if s.active_seg_id != 0u64 {
         if s.segments.get_view(s.active_seg_id) is .Some(seg) {
@@ -2115,6 +2190,14 @@ pub fn PoolStore.flush(mut s: PoolStore) needs { IchorSys } fails { EngineError 
         }
         s.wal.sync()?
     }
+}
+
+/// Strictly ordered O(1) durability barrier: flushes all dirty cached extents,
+/// then fdatasyncs the active dirty data segment FIRST (rotated segments are
+/// already synced on rotation), then fdatasyncs the WAL SECOND.
+pub fn PoolStore.flush(mut s: PoolStore) needs { IchorSys } fails { EngineError } {
+    s.flush_all_dirty()?
+    s.sync_storage_durable()?
     s.flushes_total = s.flushes_total + 1u64
 }
 
@@ -2650,6 +2733,12 @@ pub fn PoolStore.create_snapshot(mut s: PoolStore, snap_id: str, vol_id: str) ne
     if s.snapshots.contains(snap_id) {
         fail EngineError { code: "exists", message: "snapshot ${snap_id} already exists" }
     }
+    if !s.volumes.contains(vol_id) {
+        fail EngineError { code: "not_found", message: "volume ${vol_id} not found" }
+    }
+    // Flush source volume dirty extents BEFORE cloning extents so in-memory
+    // snapshot metadata matches the durable WAL barrier identically.
+    s.flush()?
     let (sz, cloned_map) = match s.volumes.get_view(vol_id) {
         .Some(v) => {
             let m = Map.new<u64, ExtentRef>()
@@ -2662,8 +2751,6 @@ pub fn PoolStore.create_snapshot(mut s: PoolStore, snap_id: str, vol_id: str) ne
         }
         .None => fail EngineError { code: "not_found", message: "volume ${vol_id} not found" },
     }
-    // Flush source volume data before recording snapshot barrier
-    s.flush()?
     let now = realtime_secs()
     let payload = encode_wal_create_snap(snap_id, vol_id, now)
     let _ = s.wal.append(WAL_OP_CREATE_SNAP, 0u16, 0u64, payload.view_of(), true)?
@@ -2770,15 +2857,16 @@ pub fn PoolStore.pick_gc_victim(mut s: PoolStore, min_dead_pct: u64) -> Option<u
     let best_live: u64 = 18446744073709551615u64
     let found = false
     for sid in s.segments.keys_view() {
-        if sid == s.active_seg_id {
+        if sid == s.active_seg_id || s.pinned_segs.contains(sid) {
             continue
         }
         if s.segments.get_view(sid) is .Some(seg) {
-            let dead_pct: u64 = if seg.total_bytes == 0u64 {
+            let denom = if s.pool_mode == POOL_MODE_BLOCK { seg.capacity } else { seg.total_bytes }
+            let dead_pct: u64 = if denom == 0u64 {
                 100u64
             } else {
-                let dead = if seg.total_bytes > seg.live_bytes { seg.total_bytes - seg.live_bytes } else { 0u64 }
-                (dead * 100u64) / seg.total_bytes
+                let dead = if denom > seg.live_bytes { denom - seg.live_bytes } else { 0u64 }
+                (dead * 100u64) / denom
             }
             if dead_pct >= min_dead_pct {
                 if !found || dead_pct > best_dead_pct || (dead_pct == best_dead_pct && seg.live_bytes < best_live) {
@@ -2826,7 +2914,9 @@ pub fn PoolStore.collect_segment_relocations(
 }
 
 /// Relocates a small batch of volume extents with batched WAL append.
-/// Skips any extent already overwritten, discarded, or deleted concurrently.
+/// Skips any extent already overwritten, discarded, or deleted concurrently,
+/// and builds `s.wal_batch_buf` only after all segment allocations settle so
+/// nested block compaction can never clobber in-progress WAL records.
 pub fn PoolStore.relocate_vol_extent_batch(
     mut s: PoolStore,
     items: [(str, u64, ExtentRef)],
@@ -2834,65 +2924,82 @@ pub fn PoolStore.relocate_vol_extent_batch(
     if items.is_empty() {
         return 0u64
     }
-    if s.wal.is_block && s.wal.write_pos + items.len() * 192u64 + 262144u64 > s.wal.region_len {
-        s.checkpoint_wal()?
-    }
-    s.wal_batch_buf.clear()
-    let relocated: u64 = 0u64
-    let base_lsn = s.wal.next_lsn
+    let moved: Vec<(str, u64, u64, ExtentRef)> = Vec.with_capacity<(str, u64, u64, ExtentRef)>(items.len())
+    let pinned_local: Vec<u64> = []
 
-    for item in items {
-        let vn = item.0
-        let lba = item.1
-        let old_ref = item.2
-        if s.dirty_by_vol.get_view(vn) is .Some(dm) {
-            if dm.contains(lba) {
+    let res: Result<(), EngineError> = try {
+        for item in items {
+            let vn = item.0
+            let lba = item.1
+            let old_ref = item.2
+            if s.dirty_by_vol.get_view(vn) is .Some(dm) {
+                if dm.contains(lba) {
+                    continue
+                }
+            }
+            let check = match s.volumes.get_view(vn) {
+                .Some(v) => match v.extents.lookup(lba) {
+                    .Some(cur) => (cur == old_ref, v.vol_hash, v.epoch),
+                    .None => (false, 0u64, 0u64),
+                },
+                .None => (false, 0u64, 0u64),
+            }
+            if !check.0 {
                 continue
             }
+            let new_ref = s.relocate_extent_frame(check.1, lba, old_ref)?
+            s.pin_seg(new_ref.seg_id)
+            pinned_local.push(new_ref.seg_id)
+            if s.volumes.remove(vn) is .Some(vol) {
+                let v = vol
+                v.extents.insert(lba, new_ref)
+                s.volumes.insert(v.id.clone(), move v)
+            }
+            moved.push((vn.clone(), lba, check.2, new_ref))
         }
-        let check = match s.volumes.get_view(vn) {
-            .Some(v) => match v.extents.lookup(lba) {
-                .Some(cur) => (cur == old_ref, v.vol_hash, v.epoch),
-                .None => (false, 0u64, 0u64),
-            },
-            .None => (false, 0u64, 0u64),
-        }
-        if !check.0 {
-            continue
-        }
-        let new_ref = s.relocate_extent_frame(check.1, lba, old_ref)?
-        s.wal_payload_buf.clear()
-        encode_wal_put_extent_into(
-            mut s.wal_payload_buf,
-            vn,
-            lba,
-            new_ref.seg_id,
-            new_ref.offset,
-            new_ref.stored_len,
-            new_ref.plain_len,
-            new_ref.codec,
-            new_ref.data_xxh64,
-        )
-        encode_wal_record_into(
-            mut s.wal_batch_buf,
-            WAL_OP_GC_RELOCATE,
-            0u16,
-            base_lsn + relocated,
-            check.2,
-            s.wal_payload_buf.view_of(),
-        )
-        if s.volumes.remove(vn) is .Some(vol) {
-            let v = vol
-            v.extents.insert(lba, new_ref)
-            s.volumes.insert(v.id.clone(), move v)
-        }
-        relocated = relocated + 1u64
-    }
 
-    if relocated > 0u64 {
-        s.wal.append_encoded_batch(s.wal_batch_buf.view_of(), relocated, false)?
+        if !moved.is_empty() {
+            if s.wal.is_block && s.wal.write_pos + moved.len() * 192u64 + 262144u64 > s.wal.region_len {
+                s.checkpoint_wal()?
+            }
+            s.wal_batch_buf.clear()
+            let base_lsn = s.wal.next_lsn
+            let relocated: u64 = 0u64
+            for m in moved.view_of() {
+                let vn = m.0
+                let lba = m.1
+                let epoch = m.2
+                let new_ref = m.3
+                s.wal_payload_buf.clear()
+                encode_wal_put_extent_into(
+                    mut s.wal_payload_buf,
+                    vn,
+                    lba,
+                    new_ref.seg_id,
+                    new_ref.offset,
+                    new_ref.stored_len,
+                    new_ref.plain_len,
+                    new_ref.codec,
+                    new_ref.data_xxh64,
+                )
+                encode_wal_record_into(
+                    mut s.wal_batch_buf,
+                    WAL_OP_GC_RELOCATE,
+                    0u16,
+                    base_lsn + relocated,
+                    epoch,
+                    s.wal_payload_buf.view_of(),
+                )
+                relocated = relocated + 1u64
+            }
+            s.wal.append_encoded_batch(s.wal_batch_buf.view_of(), relocated, false)?
+        }
     }
-    relocated
+    s.unpin_segs(pinned_local.view_of())
+    match res {
+        .Ok(_) => moved.len(),
+        .Err(e) => fail e,
+    }
 }
 
 /// Relocates a small batch of snapshot extents with batched WAL append.
@@ -2904,73 +3011,88 @@ pub fn PoolStore.relocate_snap_extent_batch(
     if items.is_empty() {
         return 0u64
     }
-    if s.wal.is_block && s.wal.write_pos + items.len() * 192u64 + 262144u64 > s.wal.region_len {
-        s.checkpoint_wal()?
-    }
-    s.wal_batch_buf.clear()
-    let relocated: u64 = 0u64
-    let base_lsn = s.wal.next_lsn
+    let moved: Vec<(str, u64, ExtentRef)> = Vec.with_capacity<(str, u64, ExtentRef)>(items.len())
+    let pinned_local: Vec<u64> = []
 
-    for item in items {
-        let sk = item.0
-        let lba = item.1
-        let old_ref = item.2
-        let still_live = match s.snapshots.get_view(sk) {
-            .Some(sn) => match sn.extents.lookup(lba) {
-                .Some(cur) => cur == old_ref,
+    let res: Result<(), EngineError> = try {
+        for item in items {
+            let sk = item.0
+            let lba = item.1
+            let old_ref = item.2
+            let still_live = match s.snapshots.get_view(sk) {
+                .Some(sn) => match sn.extents.lookup(lba) {
+                    .Some(cur) => cur == old_ref,
+                    .None => false,
+                },
                 .None => false,
-            },
-            .None => false,
+            }
+            if !still_live {
+                continue
+            }
+            let new_ref = s.relocate_extent_frame(vol_id_hash(sk), lba, old_ref)?
+            s.pin_seg(new_ref.seg_id)
+            pinned_local.push(new_ref.seg_id)
+            if s.snapshots.remove(sk) is .Some(sn) {
+                let sn_mut = sn
+                sn_mut.extents.insert(lba, new_ref)
+                s.snapshots.insert(sn_mut.id.clone(), move sn_mut)
+            }
+            moved.push((sk.clone(), lba, new_ref))
         }
-        if !still_live {
-            continue
-        }
-        let new_ref = s.relocate_extent_frame(vol_id_hash(sk), lba, old_ref)?
-        s.wal_payload_buf.clear()
-        encode_wal_put_extent_into(
-            mut s.wal_payload_buf,
-            sk,
-            lba,
-            new_ref.seg_id,
-            new_ref.offset,
-            new_ref.stored_len,
-            new_ref.plain_len,
-            new_ref.codec,
-            new_ref.data_xxh64,
-        )
-        encode_wal_record_into(
-            mut s.wal_batch_buf,
-            WAL_OP_GC_RELOCATE_SNAP,
-            0u16,
-            base_lsn + relocated,
-            0u64,
-            s.wal_payload_buf.view_of(),
-        )
-        if s.snapshots.remove(sk) is .Some(sn) {
-            let sn_mut = sn
-            sn_mut.extents.insert(lba, new_ref)
-            s.snapshots.insert(sn_mut.id.clone(), move sn_mut)
-        }
-        relocated = relocated + 1u64
-    }
 
-    if relocated > 0u64 {
-        s.wal.append_encoded_batch(s.wal_batch_buf.view_of(), relocated, false)?
+        if !moved.is_empty() {
+            if s.wal.is_block && s.wal.write_pos + moved.len() * 192u64 + 262144u64 > s.wal.region_len {
+                s.checkpoint_wal()?
+            }
+            s.wal_batch_buf.clear()
+            let base_lsn = s.wal.next_lsn
+            let relocated: u64 = 0u64
+            for m in moved.view_of() {
+                let sk = m.0
+                let lba = m.1
+                let new_ref = m.2
+                s.wal_payload_buf.clear()
+                encode_wal_put_extent_into(
+                    mut s.wal_payload_buf,
+                    sk,
+                    lba,
+                    new_ref.seg_id,
+                    new_ref.offset,
+                    new_ref.stored_len,
+                    new_ref.plain_len,
+                    new_ref.codec,
+                    new_ref.data_xxh64,
+                )
+                encode_wal_record_into(
+                    mut s.wal_batch_buf,
+                    WAL_OP_GC_RELOCATE_SNAP,
+                    0u16,
+                    base_lsn + relocated,
+                    0u64,
+                    s.wal_payload_buf.view_of(),
+                )
+                relocated = relocated + 1u64
+            }
+            s.wal.append_encoded_batch(s.wal_batch_buf.view_of(), relocated, false)?
+        }
     }
-    relocated
+    s.unpin_segs(pinned_local.view_of())
+    match res {
+        .Ok(_) => moved.len(),
+        .Err(e) => fail e,
+    }
 }
 
-/// Finalizes GC for `vsid`: relocates any straggler refs (e.g. from a snapshot
-/// created mid-compaction), flushes WAL + active segment, and reclaims `vsid`.
-pub fn PoolStore.finish_gc_victim(
+priv fn PoolStore.finish_gc_victim_inner(
     mut s: PoolStore,
     vsid: u64,
     record_gc_run: bool,
+    flush_dirty: bool,
 ) -> (u64, u64) needs { IchorSys } fails { EngineError } {
-    if vsid == s.active_seg_id || !s.segments.contains(vsid) {
+    if vsid == s.active_seg_id || s.pinned_segs.contains(vsid) || !s.segments.contains(vsid) {
         return (0u64, 0u64)
     }
-    if s.dirty_count > 0u64 {
+    if flush_dirty && s.dirty_count > 0u64 {
         s.flush_all_dirty()?
     }
     let (rem_vols, rem_snaps) = s.collect_segment_relocations(vsid)
@@ -2982,8 +3104,19 @@ pub fn PoolStore.finish_gc_victim(
         extra = extra + s.relocate_snap_extent_batch(rem_snaps.view_of())?
     }
     // Flush relocated data + WAL before unlinking or releasing old segment slot
-    s.flush()?
+    if flush_dirty {
+        s.flush()?
+    } else {
+        s.sync_storage_durable()?
+    }
     if s.active_readers > 0u64 {
+        return (extra, 0u64)
+    }
+    // Verify zero live references remain in vsid before reclaiming its slot
+    // (critical when flush_dirty == false and a dirty volume still has an LBA
+    // pointing into vsid before its overwrite is flushed).
+    let (check_vols, check_snaps) = s.collect_segment_relocations(vsid)
+    if !check_vols.is_empty() || !check_snaps.is_empty() {
         return (extra, 0u64)
     }
     let reclaimed: u64 = 0u64
@@ -2995,12 +3128,30 @@ pub fn PoolStore.finish_gc_victim(
         }
     }
     s.recompute_segment_accounting()
-    s.evict_dead_block_segments()
+    s.evict_dead_block_segments()?
     if record_gc_run {
         s.gc_runs = s.gc_runs + 1u64
         s.gc_reclaimed_bytes = s.gc_reclaimed_bytes + reclaimed
     }
     (extra, reclaimed)
+}
+
+/// Finalizes GC for `vsid`: relocates any straggler refs (e.g. from a snapshot
+/// created mid-compaction), flushes WAL + active segment, and reclaims `vsid`.
+pub fn PoolStore.finish_gc_victim(
+    mut s: PoolStore,
+    vsid: u64,
+    record_gc_run: bool,
+) -> (u64, u64) needs { IchorSys } fails { EngineError } {
+    s.finish_gc_victim_inner(vsid, record_gc_run, true)?
+}
+
+priv fn PoolStore.relocate_segment_and_drop_no_dirty_flush(mut s: PoolStore, vsid: u64) -> (u64, u64) needs { IchorSys } fails { EngineError } {
+    let (vol_items, snap_items) = s.collect_segment_relocations(vsid)
+    let r1 = s.relocate_vol_extent_batch(vol_items.view_of())?
+    let r2 = s.relocate_snap_extent_batch(snap_items.view_of())?
+    let (r3, reclaimed) = s.finish_gc_victim_inner(vsid, false, false)?
+    (r1 + r2 + r3, reclaimed)
 }
 
 priv fn PoolStore.relocate_segment_and_drop(mut s: PoolStore, vsid: u64) -> (u64, u64) needs { IchorSys } fails { EngineError } {
@@ -3020,15 +3171,16 @@ pub fn PoolStore.compact_gc(mut s: PoolStore, min_dead_pct: u64) -> GcReport nee
     s.recompute_segment_accounting()
     let victims: Vec<u64> = []
     for sid in s.segments.keys_view() {
-        if sid == s.active_seg_id {
+        if sid == s.active_seg_id || s.pinned_segs.contains(sid) {
             continue
         }
         if s.segments.get_view(sid) is .Some(seg) {
-            if seg.total_bytes == 0u64 {
+            let denom = if s.pool_mode == POOL_MODE_BLOCK { seg.capacity } else { seg.total_bytes }
+            if denom == 0u64 {
                 victims.push(sid)
             } else {
-                let dead = if seg.total_bytes > seg.live_bytes { seg.total_bytes - seg.live_bytes } else { 0u64 }
-                let dead_pct = (dead * 100u64) / seg.total_bytes
+                let dead = if denom > seg.live_bytes { denom - seg.live_bytes } else { 0u64 }
+                let dead_pct = (dead * 100u64) / denom
                 if dead_pct >= min_dead_pct {
                     victims.push(sid)
                 }
@@ -3048,7 +3200,7 @@ pub fn PoolStore.compact_gc(mut s: PoolStore, min_dead_pct: u64) -> GcReport nee
     }
 
     s.recompute_segment_accounting()
-    s.evict_dead_block_segments()
+    s.evict_dead_block_segments()?
     s.gc_runs = s.gc_runs + 1u64
     s.gc_reclaimed_bytes = s.gc_reclaimed_bytes + reclaimed
     GcReport {
@@ -3093,6 +3245,20 @@ pub fn PoolStore.scrub_all(mut s: PoolStore) -> ScrubReport needs { IchorSys } {
         bytes_checked: bytes,
         errors_found: errs,
     }
+}
+
+/// Returns `(occupied_slots, max_slots)` in block mode, or `(0, 0)` in dir mode.
+pub fn PoolStore.block_slot_occupancy(s: PoolStore) -> (u64, u64) {
+    if s.pool_mode != POOL_MODE_BLOCK || s.segment_size == 0u64 {
+        return (0u64, 0u64)
+    }
+    let usable = if s.superblock.total_device_bytes > s.superblock.data_region_offset {
+        s.superblock.total_device_bytes - s.superblock.data_region_offset
+    } else {
+        0u64
+    }
+    let max_slots = usable / s.segment_size
+    (s.segments.len(), max_slots)
 }
 
 /// Returns O(1) `(total_capacity_bytes, available_bytes)` without scanning extents.

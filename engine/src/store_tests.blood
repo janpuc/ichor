@@ -554,3 +554,97 @@ test "block pool recovery succeeds cleanly even when all segment slots have live
         reopened.close()
     }
 }
+
+test "block pool heavy multi-volume churn with nested compaction preserves WAL and zstd integrity across reopen" {
+    provide { std.sys.Host, IchorSys } {
+        let tmp = std.r#test.TempDir.with_prefix("ichor-bchurn-")?
+        let dev = "${tmp.path()}/pool.img"
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        // 8 MiB block device: 2 MiB header/WAL + 6x 1 MiB segment slots
+        let fd = fd_open(dev, OPEN_RDWR | OPEN_CREAT | OPEN_TRUNC)?
+        fd_truncate(fd, 8388608u64)?
+        fd_close(fd)
+
+        let store = PoolStore.open_block(dev, 65536u32, 1048576u64)?
+        // Long-lived volume (like Plex) with zstd compression enabled
+        store.create_volume("plex", 4194304u64, REPL_LOCAL, true)?
+        // High-churn temp volume (like tdarr-temp) with zstd compression enabled
+        store.create_volume("tdarr", 4194304u64, REPL_LOCAL, true)?
+
+        // Write compressible patterned extents to plex LBAs 0..8 and flush
+        let plex_hashes: Vec<u64> = []
+        for lba in 0u64..8u64 {
+            let buf = make_zero_vec(65536u64)
+            let fill: u8 = ((lba + 1u64) * 17u64 % 251u64).to_u8()
+            for k in 0u64..4096u64 {
+                buf[k * 16u64] = fill
+                buf[k * 16u64 + 1u64] = (k % 251u64).to_u8()
+            }
+            plex_hashes.push(data_xxh64(buf.view_of()))
+            store.write_range("plex", lba * 65536u64, buf.view_of(), false)?
+        }
+        store.flush()?
+
+        // Churn tdarr across many segment rotations while keeping plex dirty
+        // on some iterations so compact_block_victims_into_active runs mid-flush.
+        let tdarr_hashes: Vec<u64> = []
+        for _ in 0u64..20u64 {
+            tdarr_hashes.push(0u64)
+        }
+        for round in 0u64..10u64 {
+            // Leave a dirty compressible extent on plex while flushing a large
+            // multi-segment tdarr batch to verify s.scratch.c_out and
+            // s.wal_batch_buf are never clobbered by nested block compaction.
+            let plex_lba = 8u64 + (round % 4u64)
+            let pbuf = make_zero_vec(65536u64)
+            for k in 0u64..2048u64 {
+                pbuf[k * 32u64] = ((round + 3u64) * 13u64 % 251u64).to_u8()
+                pbuf[k * 32u64 + 1u64] = (k % 251u64).to_u8()
+            }
+            store.write_range("plex", plex_lba * 65536u64, pbuf.view_of(), false)?
+
+            // Write 20 incompressible extents (> 1.25 MiB -> forces segment rotation inside flush_volume_dirty!)
+            for lba in 0u64..20u64 {
+                let blk = make_pseudo_random(65536u64, round * 100u64 + lba + 1u64)
+                tdarr_hashes[lba] = data_xxh64(blk.view_of())
+                store.write_range("tdarr", lba * 65536u64, blk.view_of(), false)?
+            }
+            store.flush_volume_dirty("tdarr")?
+            // Discard half of tdarr each round to fragment block slots
+            if round % 2u64 == 0u64 {
+                for lba in 10u64..20u64 {
+                    store.discard_range("tdarr", lba * 65536u64, 65536u64)?
+                    tdarr_hashes[lba] = 0u64
+                }
+            }
+            store.flush()?
+        }
+
+        // Scrub BEFORE reboot
+        let sc1 = store.scrub_all()
+        assert sc1.errors_found == 0u64
+        store.close()
+
+        // Reopen (WAL replay!) and verify EVERY extent of BOTH volumes is intact
+        let reopened = PoolStore.open_block(dev, 65536u32, 1048576u64)?
+        let sc2 = reopened.scrub_all()
+        assert sc2.errors_found == 0u64
+        assert reopened.checksum_errors == 0u64
+
+        let out = make_zero_vec(65536u64)
+        for lba in 0u64..8u64 {
+            reopened.read_range("plex", lba * 65536u64, mut out.view_of_mut())?
+            assert data_xxh64(out.view_of()) == plex_hashes[lba]
+        }
+        for lba in 0u64..20u64 {
+            reopened.read_range("tdarr", lba * 65536u64, mut out.view_of_mut())?
+            if tdarr_hashes[lba] == 0u64 {
+                assert is_all_zero(out.view_of())
+            } else {
+                assert data_xxh64(out.view_of()) == tdarr_hashes[lba]
+            }
+        }
+        reopened.close()
+    }
+}

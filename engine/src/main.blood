@@ -188,22 +188,39 @@ priv fn run_daemon(args: [str]) needs { IchorSys, std.sys.Fs, std.sys.Stdio, std
                     last_rebuild_ns = now
                 }
                 if elapsed_ns(now, last_gc_ns) > gc_interval_ns {
-                    let (cap_total, cap_avail) = dm.with { mut d => d.store.capacity_bytes() }
-                    let min_dead: u64 = if cap_total > 0u64 {
-                        let free_pct = (cap_avail * 100u64) / cap_total
-                        if free_pct < 10u64 {
-                            5u64
-                        } else if free_pct < 20u64 {
-                            20u64
-                        } else {
-                            50u64
-                        }
+                    let (cap_total, cap_avail, used_slots, max_slots) = dm.with { mut d =>
+                        let (ct, ca) = d.store.capacity_bytes()
+                        let (us, ms) = d.store.block_slot_occupancy()
+                        (ct, ca, us, ms)
+                    }
+                    let free_byte_pct: u64 = if cap_total > 0u64 { (cap_avail * 100u64) / cap_total } else { 100u64 }
+                    let free_slot_pct: u64 = if max_slots > 0u64 {
+                        let fs = if max_slots > used_slots { max_slots - used_slots } else { 0u64 }
+                        (fs * 100u64) / max_slots
+                    } else {
+                        100u64
+                    }
+                    let eff_free_pct = if free_slot_pct < free_byte_pct { free_slot_pct } else { free_byte_pct }
+                    let min_dead: u64 = if eff_free_pct < 10u64 {
+                        5u64
+                    } else if eff_free_pct < 20u64 {
+                        15u64
                     } else {
                         50u64
                     }
                     let did_gc = compact_gc_incremental_concurrent(dm, min_dead) catch { _ => false }
-                    // Pace smoothly: 1 segment every 10s while backlog exists, 60s when clean
-                    gc_interval_ns = if did_gc { 10000000000u64 } else { 60000000000u64 }
+                    // Pace smoothly: faster when block segment slots are tight, 10s normal backlog, 60s clean
+                    gc_interval_ns = if did_gc {
+                        if free_slot_pct < 10u64 {
+                            250000000u64
+                        } else if free_slot_pct < 20u64 {
+                            1000000000u64
+                        } else {
+                            10000000000u64
+                        }
+                    } else {
+                        60000000000u64
+                    }
                     last_gc_ns = monotonic_ns()
                 }
                 if elapsed_ns(now, last_ckpt_ns) > 60000000000u64 {
@@ -444,7 +461,7 @@ pub fn main() {
             return
         }
         if args[0u64] == "--version" || args[0u64] == "version" {
-            print_out("ichor-engine 0.4.21\n")
+            print_out("ichor-engine 0.4.22\n")
             return
         }
         if args[0u64] == "daemon" {
